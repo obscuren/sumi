@@ -988,6 +988,8 @@ dependencies = [
 name = "sumi-ai"
 version = "0.1.0"
 dependencies = [
+ "serde_core",
+ "serde_json",
  "sumi-abi",
  "sumi-exchange",
  "sumi-proto",

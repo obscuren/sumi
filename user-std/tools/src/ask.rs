@@ -10,7 +10,9 @@
 //!
 //! What is piped in is not what the person said, so beside their words it goes as a part of its own
 //! ([`sumi_ai::with_input`]), with rules that say so. Without words the piped text is the question. As
-//! long as nothing was piped beside words, the words go alone and without rules.
+//! long as nothing was piped beside words, the words go without rules.
+//!
+//! Before all of it goes a text that says who the model is here, and what `ask` is ([`first`]).
 //!
 //! The lines around such a part have a [`Code`] that no text has. A conversation keeps its code as long
 //! as no text and no answer has it. It is never printed.
@@ -23,8 +25,8 @@ use std::fmt::Display;
 use std::io::{self, ErrorKind, Read, Write};
 
 use sumi_ai::{
-    Code, Context, Conversation, Error, Hiding, Listing, Model, Models, Piece, RULES_FOR_INPUT,
-    Stop, To, visible, with_input,
+    About, Code, Context, Conversation, Error, Hiding, Listing, Model, Models, Piece,
+    RULES_FOR_INPUT, Stop, To, Tools, itself, visible, with_input,
 };
 
 use crate::specs::ASK;
@@ -39,6 +41,11 @@ pub use waiting::{Clock, Monotonic};
 
 /// What is asked of a model that the list does not have, only to learn why.
 const STAND_IN: &str = "?";
+
+/// What `ask` is, for the model. It stands after [`itself`].
+const HERE: &str = "The question comes from the command `ask`, in a terminal or in a script. Each `ask` \
+                    begins a new conversation, and you remember nothing of the one before. Only `ask -c` \
+                    goes on with the last one.";
 
 /// Why there is no answer, if the model was at a limit before its first word.
 const NO_ROOM: &str =
@@ -190,9 +197,10 @@ fn run_with(
             return 1;
         }
     };
-    let (conversation, dropped) = match conversation(turns, &question, code.as_ref()) {
+    let (conversation, dropped) = match conversation(&first(model), turns, &question, code.as_ref())
+    {
         Ok(made) => made,
-        // It has room as text, but not with the marks of piped text, the rules and `\u{3c}`.
+        // It has room as text, but not with what goes first, the marks of piped text, the rules and `\u{3c}`.
         Err(Error::TooLong) => return too_long(" in the form in which it is sent", said),
         Err(e) => return failed(&e, said),
     };
@@ -288,13 +296,24 @@ fn code(last: Option<&Last>, question: &Question, random: Source) -> Result<Opti
         .ok_or(())
 }
 
-/// The earlier `turns` and then `question`, without the oldest turns if that is too long: how many
+/// What goes before all else: what `model` is here, that it has no tools, and how `ask` works.
+fn first(model: &Model) -> String {
+    let place = model.place.to_string();
+    let about = About {
+        place: &place,
+        called: model.called(),
+    };
+    format!("{} {HERE}", itself(&about, Tools::default()))
+}
+
+/// The text `first`, the earlier `turns` and then `question`, without the oldest turns if that is too long: how many
 /// questions, each with its answer, are left out.
 ///
 /// If a text was piped in beside the words of one of them, the rules go along that say what that is.
 /// By these nothing is the person's without the line that says so, and then every question has it, with
 /// this `code`.
 fn conversation(
+    first: &str,
     turns: &[Turn],
     question: &Question,
     code: Option<&Code>,
@@ -310,9 +329,10 @@ fn conversation(
             Some(code) => with_input(code, piped, words),
         };
         let mut conversation = Conversation::default();
-        if let Some(code) = code {
-            conversation.system(RULES_FOR_INPUT.with(code));
-        }
+        conversation.system(match code {
+            None => first.into(),
+            Some(code) => format!("{first}\n\n{}", RULES_FOR_INPUT.with(code)),
+        });
         for turn in going {
             conversation.user(form(&turn.words, &turn.piped));
             conversation.assistant(&turn.answer);

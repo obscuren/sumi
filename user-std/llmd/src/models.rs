@@ -10,6 +10,8 @@
 //! place = "My Mac"
 //! plain_http = true
 //! effort = "low"
+//! tools = true
+//! called = "Qwen3.8 27B"
 //! ```
 //!
 //! - The name (`mac`) is 1 to [`NAME_MAX`] small letters, digits and hyphens.
@@ -23,6 +25,10 @@
 //!   machine: `localhost`, 127.0.0.0/8, or 10.0.2.2, which is QEMU's host.
 //! - `effort`, `temperature`, `top_p` and `top_k` go to the server with every question, and only if
 //!   they are there: [`Settings`]. No client can choose them.
+//! - `tools` (false unless given) says that the model and its server can call tools. `llmd` only tells
+//!   it to clients, which then offer some.
+//! - `called` is what the model is, for the person and for the model itself: 1 to [`CALLED_MAX`]
+//!   letters, none of which cannot be shown.
 //!
 //! A model that is listed wrongly is kept with the reason and leaves the others alone. A key that
 //! is not known is an error, so that nobody believes that a password in this file is used, or safe.
@@ -32,7 +38,9 @@
 
 use sumi_http::Url;
 use sumi_http::host_port::Target;
-use sumi_proto::llm::{MODELS_MAX, Model, NAME_MAX, PLACE_MAX, Unusable, is_unseen};
+use sumi_proto::llm::{
+    CALLED_MAX, Details, MODELS_MAX, Model, NAME_MAX, PLACE_MAX, Unusable, is_unseen,
+};
 use toml::de::{DeTable, DeValue};
 
 use crate::marks::Marks;
@@ -105,6 +113,10 @@ pub struct Entry {
     pub here: bool,
     /// What goes along with every question.
     pub settings: Settings,
+    /// It can call tools.
+    pub tools: bool,
+    /// What it is, for a person.
+    pub called: Option<String>,
 }
 
 /// The administrator's list. An empty one is that of a missing file.
@@ -209,6 +221,19 @@ impl List {
             .collect()
     }
 
+    /// What else there is to tell of the models that can be asked, in the same order.
+    #[must_use]
+    pub fn details(&self) -> Vec<Details> {
+        self.entries
+            .iter()
+            .map(|entry| Details {
+                name: entry.name.clone(),
+                tools: entry.tools,
+                called: entry.called.clone(),
+            })
+            .collect()
+    }
+
     /// The entries that cannot be asked, in the file's order: as many as fit in a
     /// [`Models`](sumi_proto::llm::Models) beside the models. One whose name is none is not among
     /// them: [`trouble`](List::trouble) tells of it.
@@ -307,7 +332,8 @@ fn is_name(name: &str) -> bool {
 fn read_entry(name: &str, value: &DeValue, line: &dyn Fn(usize) -> usize) -> Result<Entry, String> {
     let keys = value.as_table().ok_or("it is not a table of keys")?;
     let (mut kind, mut address, mut model, mut place) = (None, None, None, None);
-    let mut plain_http = false;
+    let mut called = None;
+    let (mut plain_http, mut tools) = (false, false);
     let mut settings = Settings::default();
     for (key, value) in keys {
         let (name, value) = (key.get_ref().as_ref(), value.get_ref());
@@ -316,10 +342,15 @@ fn read_entry(name: &str, value: &DeValue, line: &dyn Fn(usize) -> usize) -> Res
             "address" => &mut address,
             "model" => &mut model,
             "place" => &mut place,
+            "called" => &mut called,
             "plain_http" => {
                 plain_http = value
                     .as_bool()
                     .ok_or("plain_http is neither true nor false")?;
+                continue;
+            }
+            "tools" => {
+                tools = value.as_bool().ok_or("tools is neither true nor false")?;
                 continue;
             }
             "effort" | "temperature" | "top_p" | "top_k" => {
@@ -346,6 +377,9 @@ fn read_entry(name: &str, value: &DeValue, line: &dyn Fn(usize) -> usize) -> Res
     if model.is_some_and(|model| model.trim().is_empty()) {
         return Err("model is empty".into());
     }
+    if called.is_some_and(|called| called.trim().is_empty()) {
+        return Err("called is empty".into());
+    }
     let place = given(place, "place")?;
 
     if kind != CHAT_COMPLETIONS {
@@ -354,8 +388,13 @@ fn read_entry(name: &str, value: &DeValue, line: &dyn Fn(usize) -> usize) -> Res
     if place.len() > PLACE_MAX {
         return Err(format!("place is longer than {PLACE_MAX} bytes"));
     }
-    if place.contains(|c: char| c.is_control() || is_unseen(c)) {
-        return Err("place has characters that cannot be shown".into());
+    if called.is_some_and(|called| called.chars().count() > CALLED_MAX) {
+        return Err(format!("called is longer than {CALLED_MAX} letters"));
+    }
+    for (key, text) in [("place", Some(&*place)), ("called", called)] {
+        if text.is_some_and(|text| text.contains(|c: char| c.is_control() || is_unseen(c))) {
+            return Err(format!("{key} has characters that cannot be shown"));
+        }
     }
     if address.contains(['?', '#']) {
         return Err("address cannot have a ? or a #".into());
@@ -383,6 +422,8 @@ fn read_entry(name: &str, value: &DeValue, line: &dyn Fn(usize) -> usize) -> Res
         place,
         here,
         settings,
+        tools,
+        called: called.map(str::to_owned),
     })
 }
 
@@ -435,7 +476,7 @@ fn is_here(host: &Target) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use sumi_proto::llm::{LIST_MAX, Models, WHY_MAX};
+    use sumi_proto::llm::{LIST_MAX, ModelDetails, Models, WHY_MAX};
 
     use super::*;
 
@@ -511,6 +552,8 @@ plain_http = true
             place: "My Mac".into(),
             here: false,
             settings: Settings::default(),
+            tools: false,
+            called: None,
         };
         assert_eq!(list.find("mac"), Found::Good(&mac));
         assert_eq!(list.find(""), Found::Good(&mac));
@@ -903,6 +946,68 @@ plain_http = true
         }
     }
 
+    /// `tools` and `called` of the entry `m` with the lines `more`, and of the one beside it, as a
+    /// client is told them.
+    fn details(more: &str) -> Vec<Details> {
+        let details = ModelDetails(with_settings(more).details());
+        let mut buf = vec![0; LIST_MAX];
+        let n = details.encode(&mut buf).expect("details always encode");
+        assert_eq!(ModelDetails::decode(&buf[..n]), Ok(details.clone()));
+        details.0
+    }
+
+    #[test]
+    fn tools_and_called_are_read() {
+        let detail = |name: &str, tools, called: Option<&str>| Details {
+            name: name.into(),
+            tools,
+            called: called.map(str::to_owned),
+        };
+        let longest = "\u{1f58b}".repeat(CALLED_MAX);
+        for (more, tools, called) in [
+            ("", false, None),
+            ("tools = false", false, None),
+            ("tools = true", true, None),
+            ("called = \"Qwen3.8 27B\"", false, Some("Qwen3.8 27B")),
+            ("tools = true\ncalled = 'é'", true, Some("é")),
+            (&format!("called = \"{longest}\""), false, Some(&longest)),
+        ] {
+            assert_eq!(
+                details(more),
+                [detail("m", tools, called), detail("other", false, None)],
+                "{more}"
+            );
+            // They are no settings: the request is the same with them.
+            assert_eq!(settings(more), Settings::default());
+        }
+    }
+
+    #[test]
+    fn tools_with_a_word_refuses_only_that_entry() {
+        const TOOLS: &str = "m: tools is neither true nor false";
+        const UNSEEN: &str = "m: called has characters that cannot be shown";
+        let long = format!("called = \"{}\"", "a".repeat(CALLED_MAX + 1));
+        for (more, told) in [
+            ("tools = \"true\"", TOOLS),
+            ("tools = \"yes\"", TOOLS),
+            ("tools = 1", TOOLS),
+            ("called = 5", "m: called is not a text"),
+            ("called = \"\"", "m: called is empty"),
+            ("called = \" \"", "m: called is empty"),
+            (&long, "m: called is longer than 64 letters"),
+            ("called = \"a\\u001b[31m\"", UNSEEN),
+            ("called = \"a\\nb\"", UNSEEN),
+            ("called = \"a\u{202e}b\"", UNSEEN),
+        ] {
+            let list = with_settings(more);
+            assert_eq!(why(&list, "m"), told, "{more}");
+            assert_eq!(names(&list), ["other"], "{more}");
+            // Only what can be asked has details.
+            let details = details(more);
+            assert_eq!((details.len(), &*details[0].name), (1, "other"));
+        }
+    }
+
     #[test]
     fn a_number_prints_as_it_was_written() {
         for thousandths in 0..=2000 {
@@ -1005,7 +1110,7 @@ plain_http = true
     fn damaged_files_are_only_refused() {
         let text = format!(
             "default = \"m\"\n{}plain_http = false\neffort = \"low\"\ntemperature = 0.8\n\
-             top_p = 0.95\ntop_k = 20\n{}",
+             top_p = 0.95\ntop_k = 20\ntools = true\ncalled = \"Q\"\n{}",
             good("m"),
             good("n")
         );

@@ -17,6 +17,8 @@ pub(crate) mod kokoro;
 /// Installs Print Shop from a terminal. The only place that knows how an app is installed.
 const INSTALL: &str =
     "cp -r /sys/share/test/Shop.app applications/ && /sys/share/test/signal 310 210\n";
+/// The same from any folder, and opens it.
+const INSTALL_AND_OPEN: &str = "cp -r /sys/share/test/Shop.app ~/applications/ && open -a Shop\n";
 /// What to type for it in Kokoro, and what the log says of its window.
 const PRINT_SHOP: (&str, &str) = ("print\n", "size=800x600 serial=1");
 /// Seconds for the boot and the walk on one screen. Each step has its own limit, and this one is only for

@@ -16,9 +16,9 @@ use kami::keys::{DOWN, ESCAPE, F2, RETURN, SPACE, UP};
 use kami::prelude::*;
 use sumi_ai::RULES;
 
-use crate::Window;
 use crate::apps::What;
 use crate::window::{Face, Found, Text as Its};
+use crate::{Window, trail};
 
 // Kami finds an element by its key wherever it is, so no two of them have the same one.
 pub(crate) const FIELD: u64 = 1;
@@ -194,7 +194,7 @@ pub fn view(window: &Window, env: &kami::Environment) -> View {
         let room = frame + listed + stop + size.lines(&face.notice) + size.line() <= height;
         let (above, inside) = if room { (notice, None) } else { (None, notice) };
         let page: Vec<View> = inside.into_iter().chain([talk(window, &face)]).collect();
-        all.push(scroll(Column::new(page).grow(0), TALK, window).follow_end(true));
+        all.push(talks(Column::new(page).grow(0), window, &face));
         all.extend(doing.filter(|_| face.runs));
         all.extend(above);
     } else if let Fits::Nothing = fits {
@@ -216,7 +216,7 @@ pub fn view(window: &Window, env: &kami::Environment) -> View {
         all.push(scroll(Column::new(page).grow(0), SMALL, window));
         all.extend(below);
     } else {
-        all.push(scroll(talk(window, &face), TALK, window).follow_end(true));
+        all.push(talks(talk(window, &face), window, &face));
         if face.open {
             all.push(scroll(going(window, &face, size), PARTS + 6, window));
         }
@@ -259,7 +259,12 @@ pub(crate) fn escapes(view: View, window: &Window) -> View {
     })
 }
 
-fn button(name: &str, key: u64, window: &Window, act: impl Fn(&Window) + 'static) -> View {
+pub(crate) fn button(
+    name: &str,
+    key: u64,
+    window: &Window,
+    act: impl Fn(&Window) + 'static,
+) -> View {
     let its = window.clone();
     // It can get into another row, and Return has to stay with it.
     let button = Button::new(name, move || act(&its));
@@ -273,6 +278,14 @@ pub(crate) fn scroll(view: View, key: u64, window: &Window) -> View {
 /// A click on a text takes the keys there, as the person can copy it.
 pub(crate) fn paragraph(text: impl Into<std::rc::Rc<str>>, window: &Window) -> View {
     escapes(Paragraph::new(text), window)
+}
+
+/// The area with the conversation. It goes to its end as more comes, but not while a step of the last answer
+/// is open.
+fn talks(inside: View, window: &Window, face: &Face) -> View {
+    let last = (0..).zip(&face.turns).last();
+    let is_open = last.is_some_and(|(at, said)| trail::is_open(window, at, said));
+    scroll(inside, TALK + (window.area() << 40), window).follow_end(!is_open)
 }
 
 /// The whole conversation, also what no longer goes along.
@@ -294,9 +307,11 @@ fn talk(window: &Window, face: &Face) -> View {
         }
         let text = |who, its, key| text(window, who, its, key);
         all.push(text("You", &said.question, TEXTS + 2 * at));
+        all.extend(trail::steps(window, at, said));
         if !said.answer.text.is_empty() {
             all.push(text("Kokoro", &said.answer, TEXTS + 2 * at + 1));
         }
+        all.extend(trail::did(window, at, said));
     }
     Column::new(all).grow(0).key(PARTS + 7)
 }
@@ -326,6 +341,9 @@ fn going(window: &Window, face: &Face, size: Size) -> View {
 
 /// All that goes and is not in the window anyway.
 pub(crate) fn goes(window: &Window, face: &Face) -> Vec<View> {
+    if let Some(rules) = &face.rules {
+        return can_ask(window, face, rules);
+    }
     let mut all = if face.going.text.is_empty() {
         vec![paragraph("Nothing of your windows goes along.", window)]
     } else {
@@ -340,6 +358,29 @@ pub(crate) fn goes(window: &Window, face: &Face) -> Vec<View> {
         window,
     ));
     all.push(paragraph(RULES.text(), window));
+    all
+}
+
+/// The same for a model with tools: what it can look up, and its rules.
+fn can_ask(window: &Window, face: &Face, rules: &std::rc::Rc<str>) -> Vec<View> {
+    let mut all = if face.going.text.is_empty() {
+        vec![paragraph("The model can look at no window.", window)]
+    } else {
+        vec![
+            paragraph(
+                "No window goes along with your question. The model can ask for these names, and you see \
+                 each time what it gets:",
+                window,
+            ),
+            paragraph(face.going.text.clone(), window).key(GOING),
+        ]
+    };
+    all.push(paragraph(
+        "These rules go along. CODE stands for four signs that the computer chooses at random and does \
+         not show, so that no text can know them:",
+        window,
+    ));
+    all.push(paragraph(rules.clone(), window));
     all
 }
 

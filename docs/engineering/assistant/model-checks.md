@@ -64,6 +64,22 @@ first one counts:
 | `silent`, also with more text | The line `wait`, and then nothing until the client leaves. The log then has the length of the question, which tells several clients apart. |
 | Anything else | `This model does not know that question.` |
 
+**If the request offers tools,** it can call one, whichever they are. Without tools these are questions that it
+does not know. Once all results are there, it answers `Got: ` and the first line of the last one:
+
+| Question | What it calls |
+| --- | --- |
+| `call windows` | `windows` |
+| `call look WORD` | `windows`, and then `look` at the first `@name` in a line with `WORD` |
+| `call find WORD` | The same two, and then `find` in the first `@name` in a line with `WORD` of what `look` gave |
+| `call wrong` | `nothing`, a tool that nobody has |
+| `call broken` | Half a call, and then an error in the stream |
+| `call again` | `windows`, after each result too, without end |
+| `call many` | `windows`, five times in one answer |
+
+Its log line then ends with what the request had, as in `answered a call, 2 tools, 1 results`. It names no tool
+and no argument.
+
 It lists one model, `fake`, at `/v1/models`, and does not look at the name in a question.
 
 It refuses a question of more than 100 KiB with `413 Payload Too Large` before it has
@@ -72,7 +88,8 @@ and in the images made from it (`llmfake_is_in_the_login_image_only`), and `koko
 own disk. No image for users has it (`llmfake_probe_and_signal_are_in_no_shipped_image`).
 
 **With `--keep DIR`** it writes each question into a file of its own, `DIR/1`, `DIR/2` and so on, before
-it answers. A file has all messages of the question, each after a line with its role, such as `user:`. It
+it answers. A file has all messages of the question, each after a line with its role, such as `user:`. The result of a call is a message of `tool:`. The tools that were
+offered and the calls are not in the file. It
 replaces no file: if a name is taken, it takes the next. Everybody on that system can read the files, so
 this is for made-up questions only. A question that it cannot keep gets `500` and no answer.
 
@@ -120,6 +137,9 @@ other. The lines of `n54.out` are compared with `LIST` in that file, and the mes
 `n57.out`, `n61.out` and `n62.out` with the sources (`ask_steps_say_what_the_programs_say` in
 `net_tools.rs`).
 
+`a_looking_question_goes_round` there takes a question with tools from the loop in `sumi-ai` through `llmd`'s
+worker to `llmfake` and back, and looks in the kept files for what the last step of `kokoro-check` looks for.
+
 The tests of `ask` have the waiting line, with a clock of their own, and the file of `ask -c`: its
 rights, links, other users' files, damage, and what is said before an earlier part goes elsewhere. The
 number of a terminal is in those of `logind`.
@@ -164,16 +184,16 @@ that goes away.
 [`elements-check`](../kami/element-checks.md#guest-boots), with the same disk, accounts, limits and
 memory, on the screen of 1280x800. It adds:
 
-- **`llmfake --keep /tmp/asked`** as a service, and an `/etc/models.toml` with this one model at `The test
-  server`. So `/tmp/asked` shows what Kokoro sent, and that it sent nothing else. `/tmp` is empty at each
+- **`llmfake --keep /tmp/asked`** as a service, and an `/etc/models.toml` with this server at `The test
+  server`, twice: as `fake`, the default, and as `calls`, with `tools = true`. So `/tmp/asked` shows what Kokoro sent, and that it sent nothing else. `/tmp` is empty at each
   start.
 - **A Kokoro that looks for the network.** The sealed one of this boot image alone has the feature
   `guest-check`: once, when it starts with the desktop, it tries to connect to `llmfake`. The title says what came
   of it: `no network service` if the program has no network in its view, which is right, or `connected`,
   `refused` or `no answer`. xtask refuses to put such a Kokoro into any other image
   (`the_shipped_kokoro_has_no_guest_check`).
-- **What Kokoro shows, in `/tmp/asked/shown`.** That Kokoro also sends its title, the model, the labels and the
-  notice to `llmfake`, in one line and each time that one of them changes, from the first time that Kokoro is in front. The message begins with `Kokoro shows: `.
+- **What Kokoro shows, in `/tmp/asked/shown`.** That Kokoro also sends its title, the model, the labels, the
+  notice and the line of what was done for the last answer to `llmfake`, in one line and each time that one of them changes, from the first time that Kokoro is in front. The message begins with `Kokoro shows: `.
   `llmfake` adds it to this file and gives it no number, so it is not among the questions. A real question of
   Kokoro has more than one line and is never taken for this. A sealed app has no other way to tell a check
   something: it has no log and no file, and it [cannot export an action](../../invariants.md) (D7j).
@@ -182,7 +202,7 @@ memory, on the screen of 1280x800. It adds:
   for one window and shows both answers, Print Shop, and `signal W H TITLE`, a window with any title that
   stays open.
 
-**Today it has the first steps only:**
+**Its steps:**
 
 1. `llmfake` is ready and was asked nothing.
 2. The shell in the terminal goes to `/tmp`, which changes the title of the terminal. Then it reads the last line
@@ -211,6 +231,24 @@ memory, on the screen of 1280x800. It adds:
    the question `silent` and the answer `wait` have to be there. **Escape** stops the answer, which `llmfake` says with
    `left during the silence`, and the next one closes the panel. That it is closed shows left of the terminal, where the
    screen has to be as it was before the panel opened. The shell then opens one more small window.
+6. **A model that looks things up.** The shell installs Print Shop and opens it. Kokoro asks the default model and
+   has no way to choose another, so the shell makes `calls` the default with `sudo tee /etc/models.toml`. The
+   box for the password comes, and a window of 370x270 says that the file was written. The panel opens again, and gets
+   87 lines high (`size=1280x87`): above the field stands that the model may have changed, and that the earlier part
+   goes to it too. The person saw the answer before, so there is no room to read yet. `call windows` is typed, and
+   Enter asks. Only now the panel gets higher, `size=1280x222`. `llmfake` logs `answered a call, 1 tools, 0 results`, and then
+   `answered a result, 1 tools, 1 results`: Kokoro gave the names and asked again. **Escape** closes the panel. Then
+   the shell looks into the files, and a window of 380x280 says that all of this holds:
+   - `shown` has `calls on this computer`, `2 window names` and `1 step. Nothing was changed.`
+   - `/tmp/asked/3`, the first request, has neither `Print Shop` nor `Suzuri`: no name goes before the model asks.
+   - `/tmp/asked/4` has `Print Shop` and `Suzuri — /sys`, and not the word `signal`, which stands in the terminal
+     several times. So the names went, and nothing of what the terminal shows.
+   - There is no `/tmp/asked/5`.
+
+   Look at `looked-up.png`: above the answer stands `Looked which windows are open`, and below it the line.
+
+**State of step 6:** it passed on emulated x86 and ARM on 26 December 2026. Kokoro's part was also replayed on the host
+(`a_new_default_model_is_asked_with_one_enter`), with the same heights.
 
 If the shipped Kokoro ran in place of the checked one, there would be no `shown`, and step 2 would not end. The same if
 one of the messages does not arrive: then that Kokoro sends no more of them.
@@ -221,7 +259,7 @@ again. In the second case it does so by itself after a second, once in each time
 all is well also if the first try to read a window never works. For this `llmfake` counts in the boot log how
 often Kokoro said it: `kept what Kokoro shows; windows it could not see so far: 1`. **Look for this line also when
 the check passed.** On a slow machine it can be there now and then. If it comes in every boot, and at the same
-place, something is wrong. Kokoro comes to the front six times before step 5 and four times in it, and with the sixth such line the boot
+place, something is wrong. Kokoro comes to the front six times before step 5, four times in it and once in step 6, where it reads no window that goes along. With the sixth such line the boot
 fails: then most first tries failed, or the machine is too slow. One time in front can give two such lines, if the
 window is refused, then the list, and then the window again. "Cannot look" in step 2 is a fault, or `windowd` took more
 than 500 ms for the list. Kokoro asks for the list once more after a second, so a person would hardly see it, and the
@@ -232,7 +270,7 @@ What Kokoro sends comes from the state that the picture is made of, and not from
 before step 2 ended. No step uses Probe yet.
 
 **Failure criteria.** Those of `elements-check`, `llmfake: FAIL …`, `llmfake crashed`,
-`windows it could not see so far: 6`, and no window of 330x208 or 340x240: then the shell did not read what it waits for, or it read `cannot look`. The boot ends when the
+`windows it could not see so far: 6`, and no window of 330x208, 340x240 or 380x280: then the shell did not read what it waits for, or it read `cannot look`. The boot ends when the
 step has waited too long, and `first.png` or `terminal-again.png` is the last picture. If the desktop has left Kokoro out, `sheet shortcuts registered`
 never comes, and the sign-in ends the boot. No line says why: the log does not get what `appd` writes in a
 session.
@@ -302,6 +340,31 @@ it is not, the limit is wrong for this server.
 disk and the worktree that you made. Check with `git status --short` that nothing is
 left.
 
+### The words of the rules and tools
+
+Most of the rules and all descriptions of the tools in `sumi-ai` are those that were tried with a real model. The test
+`the_tools_are_the_tried_ones` holds the descriptions to [`tried.json`](../../../frameworks/ai/src/tools/tried.json).
+`the_rules_are_the_tried_ones` holds the rules to
+[`tried-words.json`](../../../frameworks/ai/src/tools/tried-words.json), but for two things:
+
+- **The first paragraph,** which says what the model is and where it runs. `itself` writes it in the place of the tried
+  one, in other words. The test has its words too, but they do not come from that file.
+- **The lines on `act` and `save` and on the web.** They were tried, and `sumi-ai` leaves them out, as nobody can offer
+  these tools yet.
+
+Another word can change what a model does, so ask a real model again before you change one. This prints the rules and
+the three tools of `sumi-ai`, `windows`, `look` and `find`, as one JSON object with `code`, `rules` and `tools`. A
+program for a trial can send these bytes:
+
+```sh
+cargo run -q --manifest-path frameworks/Cargo.toml -p sumi-ai --example tools
+```
+
+It is not what a model gets from Kokoro. Kokoro offers only `windows`, so its rules have no line on the other two.
+The example sends nothing. The program of the trial is not in the repository. Its results are in the
+[design](../../superpowers/specs/2026-12-26-kokoro-tools-design.md#1-what-the-trial-showed). Kokoro itself has not asked
+a real model with tools.
+
 ## Observations
 
 | Date | Revision | Level | Result |
@@ -319,6 +382,7 @@ left.
 | 24 December 2026 | The same | The desktop login alone, on x86 | Passed |
 | 25 December 2026 | `4ac46ee4` | Guest boots: the complete `test` on x86, `test --boots` on aarch64 | Passed on both. `fude-net` ran with `n64.out` to `n69.out`: a slow answer and `ask -c`. |
 | 25 December 2026 | The code of `6a0e8c78`, before its commit | `kokoro-check` on x86 and aarch64, with step 5: a question in the panel, closed by its edge, and opened again | Passed on both. `back.png` shows the question, its answer and the label. |
+| 26 December 2026 | A model that asks which windows are open, before its commit | `kokoro-check` on x86 and aarch64, with step 6, and `fude-net` on aarch64 | Passed. `looked-up.png` shows the step, the answer and the line below it. |
 
 ### The trial with a real model
 

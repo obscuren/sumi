@@ -33,11 +33,13 @@ use std::time::{Duration, Instant};
 use sumi_abi::Error;
 use sumi_proto::header::{HEADER_LEN, Header, set_txid};
 use sumi_proto::llm::{
-    ASK, Announced, Ask, LIST, List as ListModels, Models, NEXT, Next, Piece, QUESTION_MAX,
-    REPLY_MAX, Role, TURN, TURNS_MAX, Turn,
+    ASK, Announced, Ask, CALLED, CALLS_MAX, Call, CallResult, Called, DETAILS, LIST,
+    List as ListModels, ListDetails, ModelDetails, Models, NEXT, Next, Piece, QUESTION_CALLS_MAX,
+    QUESTION_MAX, REPLY_MAX, RESULT, Role, TOOL, TOOLS_MAX, TURN, TURNS_MAX, Tool, Turn,
 };
 use sumi_proto::{BUSY, CHANGED, NOT_FOUND, OK, Status, UNSUPPORTED, from_error};
 
+use crate::chat::{self, Asked};
 use crate::marks::Marks;
 use crate::models::{Entry, Found, List};
 use crate::pipe::{Pipe, Put};
@@ -50,9 +52,9 @@ use crate::why;
 pub const SILENCE: Duration = Duration::from_secs(300);
 /// How long an answer waits for its client to ask for the next piece.
 pub const UNREAD: Duration = Duration::from_secs(300);
-/// How long after its first `Turn` a question must be asked. Its bytes count until then, and enough
-/// such questions would keep every other user from asking. A later `Turn` does not start the time
-/// again: a client could then hold them for as long as it likes.
+/// How long after its first `Tool` or `Turn` a question must be asked. Its bytes count until then,
+/// and enough such questions would keep every other user from asking. A later message does not start
+/// the time again: a client could then hold them for as long as it likes.
 pub const UNASKED: Duration = Duration::from_secs(60);
 /// The most connections one user may have. More than one is for questions typed while an answer
 /// comes, and for asking which models there are.
@@ -84,7 +86,7 @@ pub struct Work {
     /// The client's connection. Never used again for another, so it also names the answer.
     pub conn: u64,
     pub entry: Entry,
-    pub turns: Vec<(Role, String)>,
+    pub asked: Asked,
     pub pipe: Arc<Pipe>,
     /// How many bytes of the answer the worker has read, for the log.
     pub told: Arc<AtomicUsize>,
@@ -109,19 +111,142 @@ enum State {
 
 #[derive(Default)]
 struct Question {
-    turns: Vec<(Role, String)>,
-    /// The last turn goes on in the next message.
+    asked: Asked,
+    /// The last turn, or the last result, goes on in the next message.
     unfinished: bool,
     /// The bytes of its text, all of them counted in [`Waiting`].
     bytes: usize,
-    /// When its first `Turn` came, if there was one.
+    /// When its first `Tool` or `Turn` came, if there was one.
     since: Option<Instant>,
 }
 
 impl Question {
-    /// When to end it if it is not asked. Without a turn it holds nothing, and may stay.
+    /// When to end it if it is not asked. Without a message it holds nothing, and may stay.
     fn deadline(&self) -> Option<Instant> {
         self.since.map(|since| since + UNASKED)
+    }
+
+    /// How many turns there are. A result is none.
+    fn turns(&self) -> usize {
+        let turn = |entry: &&chat::Entry| matches!(entry, chat::Entry::Said(..));
+        self.asked.entries.iter().filter(turn).count()
+    }
+
+    fn calls(&self) -> impl Iterator<Item = &Call> {
+        let calls = self.asked.entries.iter().map(|entry| match entry {
+            chat::Entry::Calls(calls) => &calls[..],
+            _ => &[],
+        });
+        calls.flatten()
+    }
+
+    /// Whether a result may come for the call `number`: it is one of the last answer's, no turn has
+    /// come since, and it has none yet.
+    fn waits_for(&self, number: u16) -> bool {
+        for entry in self.asked.entries.iter().rev() {
+            match entry {
+                chat::Entry::Result(other, _) if *other != number => {}
+                chat::Entry::Calls(calls) => return calls.iter().any(|call| call.number == number),
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// Takes in what is `new`, if the order allows it.
+    fn add(&mut self, new: New) -> Result<(), Status> {
+        let turns = self.turns();
+        let unfinished = self.unfinished;
+        let last = self.asked.entries.last_mut();
+        match (new, last) {
+            (New::Turn(turn), Some(chat::Entry::Said(role, text))) if unfinished => {
+                if *role != turn.role {
+                    return Err(INVALID);
+                }
+                text.push_str(&turn.text);
+                self.unfinished = turn.more;
+            }
+            (New::Result(result), Some(chat::Entry::Result(number, text))) if unfinished => {
+                if *number != result.number {
+                    return Err(INVALID);
+                }
+                text.push_str(&result.text);
+                self.unfinished = result.more;
+            }
+            _ if unfinished => return Err(INVALID),
+            (New::Tool(tool), None) => {
+                let tools = &mut self.asked.tools;
+                if tools.len() == TOOLS_MAX
+                    || tools.iter().any(|other| other.name == tool.name)
+                    || !chat::is_schema(&tool.schema)
+                {
+                    return Err(INVALID);
+                }
+                tools.push(tool);
+            }
+            (New::Tool(_), Some(_)) => return Err(INVALID),
+            (New::Turn(turn), _) => {
+                if turns == TURNS_MAX {
+                    return Err(INVALID);
+                }
+                self.unfinished = turn.more;
+                let said = chat::Entry::Said(turn.role, turn.text);
+                self.asked.entries.push(said);
+            }
+            (New::Call(call), _) => {
+                if self.calls().count() == QUESTION_CALLS_MAX
+                    || self.calls().any(|other| other.number == call.number)
+                {
+                    return Err(INVALID);
+                }
+                match self.asked.entries.last_mut() {
+                    Some(chat::Entry::Said(Role::Assistant, _)) => {
+                        self.asked.entries.push(chat::Entry::Calls(vec![call]));
+                    }
+                    Some(chat::Entry::Calls(calls)) if calls.len() < CALLS_MAX => calls.push(call),
+                    _ => return Err(INVALID),
+                }
+            }
+            (New::Result(result), _) => {
+                if !self.waits_for(result.number) {
+                    return Err(INVALID);
+                }
+                self.unfinished = result.more;
+                let result = chat::Entry::Result(result.number, result.text);
+                self.asked.entries.push(result);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A message with a part of a question.
+enum New {
+    Tool(Tool),
+    Turn(Turn),
+    Call(Call),
+    Result(CallResult),
+}
+
+impl New {
+    fn decode(ordinal: u32, msg: &[u8]) -> Result<New, Status> {
+        match ordinal {
+            TOOL => Tool::decode(msg).map(New::Tool),
+            TURN => Turn::decode(msg).map(New::Turn),
+            CALLED => Called::decode(msg).map(|Called(call)| New::Call(call)),
+            RESULT => CallResult::decode(msg).map(New::Result),
+            _ => Err(UNSUPPORTED),
+        }
+    }
+
+    /// The bytes of text that count.
+    fn bytes(&self) -> usize {
+        match self {
+            New::Tool(tool) => tool.name.len() + tool.text.len() + tool.schema.len(),
+            New::Turn(turn) => turn.text.len(),
+            New::Call(call) => call.name.len() + call.arguments.len(),
+            New::Result(result) => result.text.len(),
+        }
     }
 }
 
@@ -235,7 +360,15 @@ impl Questions {
                 });
                 return acts;
             }
-            TURN => self.turn(conn, msg, now),
+            DETAILS => {
+                let reply = ListDetails::decode(msg).map(|_| details(&listed()));
+                acts.push(match reply {
+                    Ok(details) => reply_with(conn, header.txid, |buf| details.encode(buf)),
+                    Err(status) => bare(conn, &header, status),
+                });
+                return acts;
+            }
+            TOOL | TURN | CALLED | RESULT => self.add(conn, header.ordinal, msg, now),
             ASK => self.ask(conn, msg, listed, now, &mut acts),
             NEXT => self.next(conn, msg, header.txid, now, &mut acts),
             _ => {
@@ -263,8 +396,8 @@ impl Questions {
         acts
     }
 
-    /// A [`Turn`].
-    fn turn(&mut self, conn: u64, msg: &[u8], now: Instant) -> Result<(), Status> {
+    /// The part `msg` of a question. If it is refused, the caller drops the question.
+    fn add(&mut self, conn: u64, ordinal: u32, msg: &[u8], now: Instant) -> Result<(), Status> {
         let Some(Connection {
             uid,
             state: State::Asking(question),
@@ -272,25 +405,14 @@ impl Questions {
         else {
             return Err(INVALID);
         };
-        let Turn { role, more, text } = Turn::decode(msg)?;
-        let full = question.turns.len() == TURNS_MAX;
-        let too_long = text.len() > QUESTION_MAX - question.bytes;
-        let begun = if question.unfinished {
-            question.turns.last_mut()
-        } else {
-            None
-        };
-        let allowed = begun.as_ref().map_or(!full, |(from, _)| *from == role);
-        if !allowed || too_long {
+        let new = New::decode(ordinal, msg)?;
+        let bytes = new.bytes();
+        if bytes > QUESTION_MAX - question.bytes {
             return Err(INVALID);
         }
-        self.waiting.add(*uid, text.len())?;
-        question.bytes += text.len();
-        match begun {
-            Some((_, begun)) => begun.push_str(&text),
-            None => question.turns.push((role, text)),
-        }
-        question.unfinished = more;
+        question.add(new)?;
+        self.waiting.add(*uid, bytes)?;
+        question.bytes += bytes;
         question.since.get_or_insert(now);
         Ok(())
     }
@@ -311,7 +433,7 @@ impl Questions {
             return Err(INVALID);
         };
         let ask = Ask::decode(msg)?;
-        if question.turns.is_empty() || question.unfinished {
+        if question.asked.entries.is_empty() || question.unfinished {
             return Err(INVALID);
         }
         let listed = listed();
@@ -351,7 +473,7 @@ impl Questions {
                 acts.push(Act::Start(Work {
                     conn,
                     entry: entry.clone(),
-                    turns: std::mem::take(&mut question.turns),
+                    asked: std::mem::take(&mut question.asked),
                     pipe: pipe.clone(),
                     told,
                 }));
@@ -540,6 +662,11 @@ fn models(listed: &Result<List, String>, marks: &Marks) -> Models {
     }
 }
 
+/// What else a client is told of the models that can be asked.
+fn details(listed: &Result<List, String>) -> ModelDetails {
+    ModelDetails(listed.as_ref().map(List::details).unwrap_or_default())
+}
+
 /// Whether `entry`, whose mark is `mark`, is the model that a person was `told` of: at the same
 /// place, by its words, and with the same server behind it.
 fn is_at(entry: &Entry, mark: u64, told: &Announced) -> bool {
@@ -585,7 +712,8 @@ fn bare(conn: u64, header: &Header, status: Status) -> Act {
 mod tests {
     use sumi_proto::BAD_MESSAGE;
     use sumi_proto::llm::{
-        ANSWER_MAX, MODELS_MAX, Model, NAME_MAX, PLACE_MAX, TURN_TEXT_MAX, Unusable, WHY_MAX,
+        ANSWER_MAX, CALLS_MAX, Details, MODELS_MAX, Model, NAME_MAX, PLACE_MAX, SCHEMA_MAX,
+        TOOL_TEXT_MAX, TOOLS_MAX, TURN_TEXT_MAX, Unusable, WHY_MAX,
     };
 
     use super::*;
@@ -697,6 +825,39 @@ place = "Afar"
 
         fn send_ask(&mut self, conn: u64, model: &str) {
             self.send(conn, asking(model, None));
+        }
+
+        /// Sends what `encode` writes. The status of the reply.
+        fn sent(
+            &mut self,
+            conn: u64,
+            encode: impl Fn(&mut [u8]) -> Result<usize, Status>,
+        ) -> Option<Status> {
+            let mut bytes = vec![0; HEADER_LEN + TURN_TEXT_MAX + 8];
+            let n = encode(&mut bytes).unwrap();
+            self.send(conn, bytes[..n].to_vec());
+            self.status()
+        }
+
+        fn tool(&mut self, conn: u64, name: &str) -> Option<Status> {
+            let tool = tool(name, "t", "{}");
+            self.sent(conn, |buf| tool.encode(buf))
+        }
+
+        fn called(&mut self, conn: u64, number: u16) -> Option<Status> {
+            let called = Called(call(number));
+            self.sent(conn, |buf| called.encode(buf))
+        }
+
+        fn result(&mut self, conn: u64, number: u16, more: bool, text: &str) -> Option<Status> {
+            let text = text.into();
+            let result = CallResult { number, more, text };
+            self.sent(conn, |buf| result.encode(buf))
+        }
+
+        fn details(&mut self, conn: u64) -> Vec<Details> {
+            self.send(conn, bare(DETAILS));
+            ModelDetails::decode(&self.reply().unwrap()).unwrap().0
         }
 
         /// An `Ask` of somebody who was told that the model runs at `place`. The mark is the one that
@@ -826,6 +987,27 @@ place = "Afar"
         Piece::Failed(why.into())
     }
 
+    fn said(role: Role, text: &str) -> chat::Entry {
+        chat::Entry::Said(role, text.into())
+    }
+
+    fn tool(name: &str, text: &str, schema: &str) -> Tool {
+        Tool {
+            name: name.into(),
+            text: text.into(),
+            schema: schema.into(),
+        }
+    }
+
+    /// A call of 4 bytes.
+    fn call(number: u16) -> Call {
+        Call {
+            number,
+            name: "ab".into(),
+            arguments: "{}".into(),
+        }
+    }
+
     #[test]
     fn a_question_and_its_answer() {
         let mut s = Service::new();
@@ -836,13 +1018,14 @@ place = "Afar"
         assert_eq!(s.turn(1, Role::User, false, "e"), Some(OK));
         assert_eq!(s.ask(1, ""), Some(OK));
         assert_eq!(
-            s.work[0].turns,
+            s.work[0].asked.entries,
             [
-                (Role::System, "short".to_owned()),
-                (Role::User, String::new()),
-                (Role::User, "one".to_owned())
+                said(Role::System, "short"),
+                said(Role::User, ""),
+                said(Role::User, "one")
             ]
         );
+        assert_eq!(s.work[0].asked.tools, []);
         assert_eq!(s.work[0].entry.name, "mac");
         // A `Next` before there is a piece waits; one after has it at once.
         assert_eq!(s.next(1), None);
@@ -879,7 +1062,7 @@ place = "Afar"
         assert_eq!(s.list(1), mac);
         assert_eq!(s.turn(1, Role::User, false, "b"), Some(OK));
         assert_eq!(s.ask(1, "mac"), Some(OK));
-        assert_eq!(s.work[0].turns, [(Role::User, "ab".to_owned())]);
+        assert_eq!(s.work[0].asked.entries, [said(Role::User, "ab")]);
         assert_eq!(s.list(1), mac);
         assert_eq!(s.next(1), None);
         let waits = s.txid;
@@ -1210,6 +1393,8 @@ place = "Afar"
             format!("default = \"m\"\n{entry}{other}"),
             // It has no meaning for `https`.
             format!("{entry}plain_http = true\n"),
+            // What it can do, and not where it is.
+            format!("{entry}tools = true\ncalled = \"Q\"\n"),
         ] {
             let after = Rc::new(List::parse(&after));
             let (s, status) = told_before(&before, &after);
@@ -1588,8 +1773,10 @@ place = "Afar"
         // The models can be asked for again: that is no part of the question. Nor is an ordinal
         // that the service does not know.
         let mut s = Service::with_turns(&[1]);
-        s.send(1, short(LIST));
-        assert_eq!(s.status(), Some(BAD_MESSAGE));
+        for ordinal in [LIST, DETAILS] {
+            s.send(1, short(ordinal));
+            assert_eq!(s.status(), Some(BAD_MESSAGE));
+        }
         s.send(1, short(LIST + 0x100));
         assert_eq!(s.status(), Some(UNSUPPORTED));
         assert_eq!(s.ask(1, ""), Some(OK));
@@ -1597,7 +1784,7 @@ place = "Afar"
         assert_eq!(s.status(), Some(BAD_MESSAGE));
         assert!(s.work[0].pipe.cancelled());
         over(&mut s, 1);
-        for ordinal in [TURN, ASK] {
+        for ordinal in [TURN, ASK, TOOL, CALLED, RESULT] {
             let mut s = Service::with_turns(&[1]);
             s.send(1, short(ordinal));
             assert_eq!(s.status(), Some(BAD_MESSAGE));
@@ -1864,13 +2051,16 @@ place = "Afar"
             }
             for _ in 0..random(12) {
                 let conn = open[random(open.len() as u64) as usize];
-                let role = [Role::User, Role::System][random(8) as usize / 7];
-                match random(12) {
+                let role = [Role::User, Role::Assistant, Role::System][random(8) as usize / 3];
+                match random(16) {
+                    12 => drop(s.tool(conn, ["a", "b"][random(2) as usize])),
+                    13 | 14 => drop(s.called(conn, random(4) as u16)),
+                    15 => drop(s.result(conn, random(4) as u16, random(4) == 0, "abc")),
                     0..4 => s.send_turn(conn, role, random(4) == 0, "abc"),
                     4..6 => s.send_ask(conn, ["", "bad", "none"][random(5) as usize / 2]),
                     6..9 => s.send_next(conn),
                     9 => {
-                        let mut bytes = bare(LIST + random(5) as u32);
+                        let mut bytes = bare(LIST + random(9) as u32);
                         bytes.extend((0..random(6)).map(|_| random(256) as u8));
                         s.send(conn, bytes);
                     }
@@ -1923,5 +2113,254 @@ place = "Afar"
         }
         s.listed = Rc::new(List::parse(&listed));
         assert_eq!(s.list(1).len(), MODELS_MAX);
+    }
+
+    #[test]
+    fn a_question_with_calls_and_results() {
+        let mut s = Service::new();
+        s.questions.open(1, 1).unwrap();
+        assert_eq!(s.tool(1, "windows"), Some(OK));
+        assert_eq!(s.tool(1, "look"), Some(OK));
+        assert_eq!(s.turn(1, Role::User, false, "hi"), Some(OK));
+        // Two calls of one answer, whose results come in another order, one of them in parts.
+        assert_eq!(s.turn(1, Role::Assistant, false, ""), Some(OK));
+        assert_eq!(s.called(1, 7), Some(OK));
+        assert_eq!(s.called(1, 2), Some(OK));
+        assert_eq!(s.result(1, 2, true, "on"), Some(OK));
+        assert_eq!(s.result(1, 2, false, "e"), Some(OK));
+        assert_eq!(s.result(1, 7, false, "two"), Some(OK));
+        assert_eq!(s.turn(1, Role::Assistant, false, "a"), Some(OK));
+        assert_eq!(s.called(1, 1), Some(OK));
+        assert_eq!(s.result(1, 1, false, ""), Some(OK));
+        assert_eq!(s.ask(1, ""), Some(OK));
+        let asked = &s.work[0].asked;
+        let names: Vec<_> = asked.tools.iter().map(|tool| tool.name.as_str()).collect();
+        assert_eq!(names, ["windows", "look"]);
+        assert_eq!(
+            asked.entries,
+            [
+                said(Role::User, "hi"),
+                said(Role::Assistant, ""),
+                chat::Entry::Calls(vec![call(7), call(2)]),
+                chat::Entry::Result(2, "one".into()),
+                chat::Entry::Result(7, "two".into()),
+                said(Role::Assistant, "a"),
+                chat::Entry::Calls(vec![call(1)]),
+                chat::Entry::Result(1, String::new()),
+            ]
+        );
+        s.end(0, Some(END));
+        // Tools of 10 and 7 bytes, calls of 4, and the texts.
+        assert_eq!(s.log, ["llmd: mac: 38 bytes, 0 bytes, 0 s, whole"]);
+        s.holds_nothing(&[1]);
+    }
+
+    /// The order of tools, calls and results. Each step is refused after those before it.
+    #[test]
+    fn a_result_without_its_call_is_refused() {
+        type Step = fn(&mut Service) -> Option<Status>;
+        const USER: Step = |s| s.turn(1, Role::User, false, "a");
+        const MODEL: Step = |s| s.turn(1, Role::Assistant, false, "a");
+        const TOOL: Step = |s| s.tool(1, "a");
+        const CALL: Step = |s| s.called(1, 1);
+        const OTHER: Step = |s| s.called(1, 2);
+        const RESULT: Step = |s| s.result(1, 1, false, "a");
+        const OTHERS: Step = |s| s.result(1, 2, false, "a");
+        const PART: Step = |s| s.result(1, 1, true, "a");
+        const ASK: Step = |s| s.ask(1, "");
+        let cases: [(&[Step], Step); 20] = [
+            // No call, another one, one of an earlier answer, and a second result.
+            (&[], RESULT),
+            (&[USER, MODEL], RESULT),
+            (&[USER, MODEL, CALL], OTHERS),
+            (&[USER, MODEL, CALL, USER], RESULT),
+            (&[USER, MODEL, CALL, MODEL, OTHER], RESULT),
+            (&[USER, MODEL, CALL, RESULT], RESULT),
+            (&[USER, MODEL, CALL, OTHER, RESULT, OTHERS], RESULT),
+            // A result that goes on, and what is not its next part.
+            (&[USER, MODEL, CALL, OTHER, PART], OTHERS),
+            (&[USER, MODEL, CALL, PART], USER),
+            (&[USER, MODEL, CALL, PART], ASK),
+            // A call that belongs to no answer, comes after a result, or has a number again.
+            (&[], CALL),
+            (&[USER], CALL),
+            (&[|s| s.turn(1, Role::Assistant, true, "a")], CALL),
+            (&[USER, MODEL, CALL, RESULT], OTHER),
+            (&[USER, MODEL, CALL], CALL),
+            (&[USER, MODEL, CALL, RESULT, MODEL], CALL),
+            // A tool after a turn, one name twice, and tools without a question.
+            (&[USER], TOOL),
+            (&[TOOL], TOOL),
+            (&[TOOL], ASK),
+            (&[|s| s.turn(1, Role::User, true, "a")], RESULT),
+        ];
+        for (at, (before, step)) in cases.into_iter().enumerate() {
+            let mut s = Service::new();
+            s.questions.open(1, 1).unwrap();
+            for before in before {
+                assert_eq!(before(&mut s), Some(OK), "{at}");
+            }
+            assert_eq!(step(&mut s), Some(INVALID), "{at}");
+            over(&mut s, 1);
+            assert!(s.work.is_empty());
+            s.holds_nothing(&[1]);
+        }
+        // Once the question was asked there is no more of any.
+        for step in [TOOL, CALL, RESULT] {
+            let mut s = Service::with_turns(&[1]);
+            assert_eq!(s.ask(1, ""), Some(OK));
+            assert_eq!(step(&mut s), Some(INVALID));
+            assert!(s.work[0].pipe.cancelled());
+        }
+    }
+
+    #[test]
+    fn a_schema_that_is_no_object_ends_the_question() {
+        for schema in ["", "[]", "{", "\"SECRET\"", "{} {}"] {
+            let mut s = Service::new();
+            s.questions.open(1, 1).unwrap();
+            let bad = tool("a", "t", schema);
+            assert_eq!(s.sent(1, |buf| bad.encode(buf)), Some(INVALID), "{schema}");
+            over(&mut s, 1);
+            assert!(s.log.is_empty());
+            s.holds_nothing(&[1]);
+        }
+    }
+
+    #[test]
+    fn tools_count_in_the_length() {
+        // As much as tools can be, which is less than a question.
+        let schema = format!("{{\"a\":\"{}\"}}", "s".repeat(SCHEMA_MAX - 8));
+        let text = "t".repeat(TOOL_TEXT_MAX);
+        let mut s = Service::new();
+        s.questions.open(1, 1).unwrap();
+        for i in 0..TOOLS_MAX {
+            let tool = tool(&format!("{i:02}"), &text, &schema);
+            assert_eq!(s.sent(1, |buf| tool.encode(buf)), Some(OK));
+        }
+        let mut left = QUESTION_MAX - TOOLS_MAX * (2 + TOOL_TEXT_MAX + SCHEMA_MAX);
+        // A call of 4 bytes and its result count too. The rest is one turn.
+        assert_eq!(s.turn(1, Role::Assistant, false, ""), Some(OK));
+        assert_eq!(s.called(1, 1), Some(OK));
+        assert_eq!(s.result(1, 1, false, "abc"), Some(OK));
+        left -= 7;
+        while left > 0 {
+            let part = "a".repeat(left.min(TURN_TEXT_MAX));
+            left -= part.len();
+            assert_eq!(s.turn(1, Role::User, true, &part), Some(OK));
+        }
+        assert_eq!(s.turn(1, Role::User, true, ""), Some(OK));
+        assert_eq!(s.turn(1, Role::User, false, "a"), Some(INVALID));
+        over(&mut s, 1);
+        // All of it was counted for the user, and is not any more.
+        assert_eq!(s.questions.waiting.add(1, WAITING_PER_USER), Ok(()));
+        s.questions.waiting.remove(1, WAITING_PER_USER);
+
+        // One tool more than there may be.
+        s.questions.open(2, 1).unwrap();
+        for i in 0..TOOLS_MAX {
+            assert_eq!(s.tool(2, &format!("t{i}")), Some(OK));
+        }
+        assert_eq!(s.tool(2, "more"), Some(INVALID));
+        // One call more after one turn, and in all.
+        s.questions.open(3, 1).unwrap();
+        s.turn(3, Role::Assistant, false, "");
+        for number in 0..CALLS_MAX as u16 {
+            assert_eq!(s.called(3, number), Some(OK));
+        }
+        assert_eq!(s.called(3, 99), Some(INVALID));
+        s.questions.open(4, 1).unwrap();
+        for number in 0..QUESTION_CALLS_MAX as u16 {
+            if number % 10 == 0 {
+                assert_eq!(s.turn(4, Role::Assistant, false, ""), Some(OK));
+            }
+            assert_eq!(s.called(4, number), Some(OK));
+        }
+        assert_eq!(s.called(4, 999), Some(INVALID));
+        s.holds_nothing(&[1, 2, 3, 4]);
+    }
+
+    /// The time starts with the first tool, whose bytes are held from then on.
+    #[test]
+    fn tools_that_are_not_asked_with_are_dropped() {
+        let mut s = Service::new();
+        s.questions.open(1, 1).unwrap();
+        assert_eq!(s.tool(1, "a"), Some(OK));
+        assert_eq!(s.questions.next_wake(), Some(s.now + UNASKED));
+        s.wait(UNASKED / 2);
+        assert_eq!(s.turn(1, Role::User, false, "a"), Some(OK));
+        s.wait(UNASKED / 2);
+        over(&mut s, 1);
+        s.holds_nothing(&[1]);
+    }
+
+    /// The server calls a tool all the same.
+    #[test]
+    fn a_client_without_tools_gets_no_call() {
+        const STREAM: &[u8] = b"data: {\"choices\":[{\"delta\":{\"content\":\"a\",\"tool_calls\":\
+            [{\"index\":0,\"function\":{\"name\":\"ab\",\"arguments\":\"{}\"}}]},\
+            \"finish_reason\":\"tool_calls\"}]}\n\n";
+        for tools in [false, true] {
+            let mut s = Service::new();
+            s.questions.open(1, 1).unwrap();
+            if tools {
+                assert_eq!(s.tool(1, "ab"), Some(OK));
+            }
+            s.turn(1, Role::User, false, "hi");
+            assert_eq!(s.ask(1, ""), Some(OK));
+            let offered = s.work[0].asked.offers_tools();
+            let mut told = Vec::new();
+            let mut reader = chat::Reader::new(offered, |piece| {
+                told.push(piece);
+                true
+            });
+            let _ = std::io::Write::write(&mut reader, STREAM);
+            let last = told.pop();
+            told.into_iter().for_each(|piece| s.put(0, piece));
+            s.end(0, last);
+            let mut came = Vec::new();
+            while came.last() != Some(&END) {
+                came.push(s.next(1).unwrap().unwrap());
+            }
+            came.retain(|piece| *piece != Piece::Thinking);
+            let expected = match tools {
+                false => vec![text("a"), END],
+                true => vec![text("a"), Piece::Call(call(1)), END],
+            };
+            assert_eq!(came, expected);
+        }
+    }
+
+    #[test]
+    fn details_are_told_at_any_time() {
+        let listed = LISTED.replace(
+            "[model.bad]",
+            "tools = true\ncalled = \"Qwen\"\n[model.bad]",
+        );
+        let mut s = Service::with_turns(&[1]);
+        let plain = Details {
+            name: "mac".into(),
+            tools: false,
+            called: None,
+        };
+        // One that cannot be asked has none.
+        assert_eq!(s.details(1), [plain]);
+        s.listed = Rc::new(List::parse(&listed));
+        let mac = [Details {
+            name: "mac".into(),
+            tools: true,
+            called: Some("Qwen".into()),
+        }];
+        assert_eq!(s.details(1), mac);
+        assert_eq!(s.turn(1, Role::User, true, "a"), Some(OK));
+        assert_eq!(s.details(1), mac);
+        assert_eq!(s.turn(1, Role::User, false, "a"), Some(OK));
+        assert_eq!(s.ask(1, ""), Some(OK));
+        assert_eq!(s.details(1), mac);
+        s.end(0, Some(END));
+        assert_eq!(s.next(1), Some(Ok(END)));
+        assert_eq!(s.details(1), mac);
+        s.listed = Rc::new(Err("line 1".into()));
+        assert_eq!(s.details(1), []);
     }
 }

@@ -715,9 +715,11 @@ pub const FUDE: &[Step] = &[
     LIMIT,
     out("n43.out: ask: asking fake on this computer, with 9 bytes of piped text"),
     LIMIT,
-    // The rules, the piped line as a part from outside, and then the words. `ask` prints `…` for the
-    // code in them.
-    out("n43.out: system: Only what follows the line \"From the user …:\" is from the user."),
+    // Who the model is, the rules, the piped line as a part from outside, and then the words. `ask` prints
+    // `…` for the code in them.
+    out("n43.out: system: You are Kokoro, the assistant of Sumi"),
+    LIMIT,
+    out("n43.out: Only what follows the line \"From the user …:\" is from the user."),
     LIMIT,
     out("n43.out: user: From outside …:"),
     LIMIT,
@@ -801,16 +803,14 @@ pub const FUDE: &[Step] = &[
     LIMIT,
     out("n50.out: wait"),
     Step::Monitor("sendkey ctrl-c"),
+    // A new line of `llmd`: that of the end of `endless` is in the log already. How long the question was
+    // is not looked at, as `ask` sends a text of its own before it. `llmfake` counts the words alone.
     Step::Within(FREED_S),
-    Step::Expect {
-        tag: "llmfake",
-        text: "llmfake: left during the silence, asked 6 bytes",
-    },
-    // By its sizes: the end of `endless` is in the log already.
+    CANCELLED,
     Step::Within(FREED_S),
     Step::Await {
-        tag: "llmd",
-        text: "llmd: fake: 6 bytes, 5 bytes, ",
+        tag: "llmfake",
+        text: "llmfake: left during the silence, asked 6 bytes",
     },
     Step::Type("ask hello > n51.out 2>&1; echo $? >> n51.out\n"),
     LIMIT,
@@ -938,6 +938,8 @@ pub const FUDE: &[Step] = &[
     LIMIT,
     out("n66.out: ask: asking fake on this computer"),
     LIMIT,
+    out("n66.out: system: You are Kokoro, the assistant of Sumi"),
+    LIMIT,
     out("n66.out: user: echo one"),
     LIMIT,
     out("n66.out: 0"),
@@ -945,9 +947,14 @@ pub const FUDE: &[Step] = &[
     LIMIT,
     out("n67.out: ask: asking fake on this computer, with 1 earlier question"),
     LIMIT,
+    out("n67.out: system: You are Kokoro, the assistant of Sumi"),
+    LIMIT,
     out("n67.out: user: echo one"),
     LIMIT,
-    out("n67.out: assistant: user: echo one"),
+    // The answer before, which was an echo too.
+    out("n67.out: assistant: system: You are Kokoro, the assistant of Sumi"),
+    LIMIT,
+    out("n67.out: user: echo one"),
     LIMIT,
     out("n67.out: user: echo two"),
     LIMIT,
@@ -1940,7 +1947,7 @@ mod tests {
         let awaited = rest
             .iter()
             .filter(|s| matches!(s, Step::Await { tag: "llmd", .. }));
-        assert_eq!(awaited.count(), 3);
+        assert_eq!(awaited.count(), 2);
     }
 
     /// After Ctrl+C the next question is typed only when the server has seen `llmd` leave and
@@ -1950,19 +1957,15 @@ mod tests {
     /// answers, so it would come beside one that has not ended.
     #[test]
     fn a_broken_off_answer_frees_its_place() {
-        for (line, said, left, ended, next) in [
+        for (line, said, next) in [
             (
                 "ask endless > n47.out 2>&1\n",
                 "n47.out: more",
-                "llmfake: client left",
-                ", cancelled",
                 "ask hello > n48.out 2>&1; echo $? >> n48.out\n",
             ),
             (
                 "ask silent > n50.out 2>&1\n",
                 "n50.out: wait",
-                "llmfake: left during the silence, asked 6 bytes",
-                "llmd: fake: 6 bytes, 5 bytes, ",
                 "ask hello > n51.out 2>&1; echo $? >> n51.out\n",
             ),
         ] {
@@ -1973,18 +1976,27 @@ mod tests {
                     .position(|s| *s == Step::Monitor("sendkey ctrl-c"))
                     .unwrap();
             assert_eq!(FUDE[ctrl_c - 1], out(said));
-            let left = Step::Expect {
-                tag: "llmfake",
-                text: left,
-            };
-            let ended = Step::Await {
-                tag: "llmd",
-                text: ended,
-            };
-            let freed = Step::Within(FREED_S);
-            assert_eq!(FUDE[ctrl_c + 1..ctrl_c + 5], [freed, left, freed, ended]);
-            // An `Await` is met by an earlier line too, and no answer before this one ended so.
-            assert_eq!(FUDE.iter().filter(|s| **s == ended).count(), 1);
+            let steps = &FUDE[ctrl_c + 1..];
+            if line.starts_with("ask silent ") {
+                ends(
+                    steps,
+                    "llmfake: left during the silence, asked 6 bytes",
+                    "silent",
+                );
+            } else {
+                let left = Step::Expect {
+                    tag: "llmfake",
+                    text: "llmfake: client left",
+                };
+                let ended = Step::Await {
+                    tag: "llmd",
+                    text: ", cancelled",
+                };
+                let freed = Step::Within(FREED_S);
+                assert_eq!(steps[..4], [freed, left, freed, ended]);
+                // An `Await` is met by an earlier line too, and no answer before this one ended so.
+                assert_eq!(FUDE.iter().filter(|s| **s == ended).count(), 1);
+            }
             let after = FUDE[ctrl_c..].iter().find(|s| matches!(s, Step::Type(_)));
             assert_eq!(after, Some(&Step::Type(next)));
         }
@@ -2005,23 +2017,27 @@ mod tests {
             ("llmd", "llmd: serving /svc/llm".to_owned()),
             ("llmfake", "llmfake: ready".to_owned()),
         ];
+        // So long was the text that `ask` sends before the question in a boot. Any number has to do, as it has
+        // the place of the model in it. `asktest` sends none.
+        const OF_ASK: usize = 457;
         let mut returns = 0;
         for (line, said) in files() {
             let said = said.iter().map(|text| ("checker", text.to_string()));
             // The later steps: what the services log comes first, since the next step waits for it.
-            let left = |asked: usize| {
-                let left = format!("llmfake: left during the silence, asked {asked} bytes");
+            let left = |words: usize, before: usize| {
+                let left = format!("llmfake: left during the silence, asked {words} bytes");
+                let asked = before + words;
                 let ended = format!("llmd: fake: {asked} bytes, 5 bytes, 3 s, cancelled");
                 vec![("llmfake", left), ("llmd", ended)]
             };
             let services = if line.starts_with("kill $p ") {
-                left("silent one".len())
+                left("silent one".len(), OF_ASK)
             } else if line.starts_with("kill $q ") {
-                left("silent other".len())
+                left("silent other".len(), OF_ASK)
             } else if line == "\n" {
                 returns += 1;
                 if returns == 1 {
-                    left("silent until stopped".len())
+                    left("silent until stopped".len(), 0)
                 } else {
                     vec![]
                 }
@@ -2076,7 +2092,7 @@ mod tests {
                 .split(' ')
                 .next_back()
                 .unwrap();
-            let asked = words.len();
+            let asked = OF_ASK + words.len();
             log.push(("llmd", format!("llmd: fake: {asked} bytes, {llmd}")));
         }
         let passes = |log: &[(&str, String)]| {
@@ -2134,6 +2150,11 @@ mod tests {
                 "n67.out: ask: asking fake on this computer",
             ),
             ("n68.out: -rw-------", "n68.out: -rw-r--r--"),
+            // Ctrl+C ended the program, and not the answer.
+            (
+                "llmd: fake: 463 bytes, 5 bytes, 0 s, cancelled",
+                "llmd: fake: 463 bytes, 5 bytes, 0 s, whole",
+            ),
             // The stop ended the program's wait, and not the answer.
             (
                 "llmd: fake: 20 bytes, 5 bytes, 3 s, cancelled",

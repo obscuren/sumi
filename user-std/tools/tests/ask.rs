@@ -15,8 +15,8 @@ use std::time::Duration;
 
 use sumi_ai::fake::Fake;
 use sumi_ai::{
-    Answer, Code, Conversation, Error, Listing, Model, Models, Piece, Place, RULES_FOR_INPUT, Role,
-    Stop, To,
+    About, Answer, Code, Conversation, Error, Listing, Model, Models, NAME, Piece, Place,
+    RULES_FOR_INPUT, Role, Stop, To, Tools, itself,
 };
 use tools::ask::{Clock, Monotonic, Options, Terminal, parse};
 use tools::platform;
@@ -85,22 +85,41 @@ fn with_input(piped: &str, words: &str) -> String {
     sumi_ai::with_input(&Code::kept("K7QD").unwrap(), piped, words)
 }
 
+/// What goes first to the default model of [`Fake::new`].
+fn first() -> String {
+    first_to("this computer", None)
+}
+
+fn first_to(place: &str, called: Option<&str>) -> String {
+    let about = About { place, called };
+    itself(&about, Tools::default())
+        + " The question comes from the command `ask`, in a terminal or in a script. Each `ask` begins a \
+           new conversation, and you remember nothing of the one before. Only `ask -c` goes on with the \
+           last one."
+}
+
 /// The code that the rules of this question name, if it has rules.
 fn code_of(conversation: &Conversation) -> Option<Code> {
-    let (role, rules) = conversation.turns().next().unwrap();
-    if role != Role::System {
+    let (role, all) = conversation.turns().next().unwrap();
+    if role == Role::User {
+        // The service refuses this one, and no model gets it.
+        assert_eq!(all, "?");
         return None;
     }
+    assert!(all.starts_with("You are "), "{all}");
+    let (_, rules) = all.split_once("\n\n")?;
     let (_, rest) = rules.split_once("\"From the user ").unwrap();
     let code = Code::kept(&rest[..4]).unwrap();
     assert_eq!(rules, RULES_FOR_INPUT.with(&code));
     Some(code)
 }
 
-/// The turns, without the rules and with `K7QD` in the place of the code.
+/// The turns, without the first text and with `K7QD` in the place of the code.
 fn shown(conversation: &Conversation) -> Vec<(Role, String)> {
     let code = code_of(conversation);
-    let turns = conversation.turns().skip(usize::from(code.is_some()));
+    let turns = conversation
+        .turns()
+        .filter(|(role, _)| *role != Role::System);
     let text = |text: &str| match &code {
         Some(code) => text.replace(code.secret(), "K7QD"),
         None => text.to_owned(),
@@ -174,9 +193,31 @@ fn asks_with_words_and_piped_text() {
     );
 }
 
-/// All of it is the person's then, so the model gets the same as without any rules.
+/// It says who the model is here, that it has no tools, and what `-c` does. The rules for a piped text
+/// come after it.
 #[test]
-fn without_a_pipe_ask_sends_what_it_sent() {
+fn the_first_text_says_what_it_is() {
+    let fake = mac()
+        .answers(vec![text("a"), END])
+        .answers(vec![text("b"), END]);
+    ask(&fake, &words("why"), None);
+    ask(&fake, &words("why"), Some(b"the log"));
+    let first = first_to("another computer (My Mac)", None);
+    assert!(first.starts_with(&format!("You are {NAME}, the assistant of Sumi")));
+    assert!(first.contains("You have no tools here."));
+    let asked = fake.asked();
+    let system = |n: usize| asked[n].turns().next().unwrap();
+    assert_eq!(system(0), (Role::System, first.as_str()));
+    let code = code_of(&asked[1]).unwrap();
+    let both = format!("{first}\n\n{}", RULES_FOR_INPUT.with(&code));
+    assert_eq!(system(1), (Role::System, both.as_str()));
+    // It offers none either.
+    assert!(asked.iter().all(|c| c.entries().count() == 2));
+}
+
+/// All of it is the person's then, so no rules and no marks go along.
+#[test]
+fn without_a_pipe_no_rules_go() {
     let kept = Kept::new();
     let question = "why is a < b\nin Vec<String> and <div>?\u{200b}";
     let fake = Fake::new()
@@ -187,6 +228,7 @@ fn without_a_pipe_ask_sends_what_it_sent() {
     kept.ask(&fake, &go_on("From the user:"), Some(b""));
     kept.ask(&fake, &go_on("five"), None);
     let mut conversation = Conversation::default();
+    conversation.system(first());
     let mut expected = Vec::new();
     for (question, answer) in [(question, "two"), ("From the user:", "four"), ("five", "")] {
         conversation.user(question);
@@ -194,7 +236,7 @@ fn without_a_pipe_ask_sends_what_it_sent() {
         conversation.assistant(answer);
     }
     assert_eq!(fake.asked(), expected);
-    let plain: Vec<_> = expected[2].turns().map(|(_, text)| text).collect();
+    let plain: Vec<_> = expected[2].turns().skip(1).map(|(_, text)| text).collect();
     assert_eq!(plain, [question, "two", "From the user:", "four", "five"]);
 }
 
@@ -299,13 +341,29 @@ fn the_page_and_the_guest_check_have_the_rules() {
     );
 
     let steps = include_str!("../../../xtask/src/net_tools.rs");
-    let (_, rest) = steps.split_once("out(\"n43.out: system: ").unwrap();
+    let (_, rest) = steps.split_once("out(\"n43.out: Only ").unwrap();
     let (first, _) = rest.split_once("\"),\n").unwrap();
     // `ask` prints this sign for the code.
-    let first = first.replace("\\\"", "\"").replace('…', "CODE");
+    let first = format!("Only {first}").replace("\\\"", "\"");
+    let first = first.replace('…', "CODE");
     assert!(
         !first.is_empty() && RULES_FOR_INPUT.text().starts_with(&first),
         "{first}"
+    );
+    // And of how the first text begins.
+    let (_, rest) = steps.split_once("out(\"n43.out: system: ").unwrap();
+    let (begins, _) = rest.split_once("\"),\n").unwrap();
+    assert!(
+        begins.contains(NAME) && self::first().starts_with(begins),
+        "{begins}"
+    );
+    let (_, rest) = page
+        .split_once("`itself` of `sumi-ai`:\n\n```text\n")
+        .unwrap();
+    let (block, _) = rest.split_once("\n```").unwrap();
+    assert_eq!(
+        block.split_whitespace().collect::<Vec<_>>().join(" "),
+        first_to("PLACE", Some("CALLED"))
     );
 }
 
@@ -393,7 +451,8 @@ fn ask_sends_only_the_words_and_the_input() {
     ask(&fake, &words("what failed"), Some(b"the log\n"));
     let mut conversation = Conversation::default();
     let code = code_of(&fake.asked()[0]).unwrap();
-    conversation.system(RULES_FOR_INPUT.with(&code));
+    let first = first_to("another computer (My Mac)", None);
+    conversation.system(format!("{first}\n\n{}", RULES_FOR_INPUT.with(&code)));
     conversation.user(sumi_ai::with_input(&code, "the log\n", "what failed"));
     assert_eq!(fake.asked(), [conversation]);
 }
@@ -1095,7 +1154,8 @@ fn a_long_question_is_refused_before_it_is_sent() {
     let long = "a".repeat(Conversation::MAX_BYTES + 1);
     assert_eq!(ask(&fake, &words(&long), None).2, too_long);
     assert!(fake.asked().is_empty());
-    let most = vec![b'a'; Conversation::MAX_BYTES];
+    // What goes first needs room too.
+    let most = vec![b'a'; Conversation::MAX_BYTES - first().len()];
     assert_eq!(ask(&fake, &words(""), Some(&most)).0, 0);
 }
 
@@ -1103,7 +1163,8 @@ fn a_long_question_is_refused_before_it_is_sent() {
 #[test]
 fn a_question_that_grows_too_long_says_so() {
     let too_long = "ask: the question is longer than 256 KiB in the form in which it is sent\n";
-    let around = RULES_FOR_INPUT.text().len() + with_input("a", "why").len() - 1;
+    let rules = first().len() + "\n\n".len() + RULES_FOR_INPUT.text().len();
+    let around = rules + with_input("a", "why").len() - 1;
     let room = Conversation::MAX_BYTES - around;
     let fake = Fake::new()
         .answers(vec![text("yes"), END])
@@ -1118,6 +1179,8 @@ fn a_question_that_grows_too_long_says_so() {
     }
     let signs = "<|".repeat(Conversation::MAX_BYTES / 4);
     assert_eq!(ask(&fake, &words(&signs), None).2, too_long);
+    let one_more = "a".repeat(Conversation::MAX_BYTES - first().len() + 1);
+    assert_eq!(ask(&fake, &words(&one_more), None).2, too_long);
     assert!(fake.asked().is_empty());
     assert_eq!(ask(&fake, &words("why"), Some(&vec![b'a'; room])).0, 0);
 
@@ -1129,7 +1192,7 @@ fn a_question_that_grows_too_long_says_so() {
         .answers(vec![text("yes"), END]);
     kept.ask(&fake, &words("one"), None);
     kept.ask(&fake, &go_on("three"), Some(b"the log"));
-    let most = "a".repeat(Conversation::MAX_BYTES);
+    let most = "a".repeat(Conversation::MAX_BYTES - first().len());
     let (code, _, said) = kept.ask(&fake, &go_on(&most), None);
     assert_eq!(
         (code, said.as_str()),
@@ -1528,7 +1591,10 @@ fn go_on(with: &str) -> Options {
 
 /// The turns of the last question, by turns the person's and the model's. No rules go with it.
 fn turns(fake: &Fake) -> Vec<String> {
-    by_turns(fake.asked().last().expect("nothing was asked").turns())
+    let asked = fake.asked();
+    let last = asked.last().expect("nothing was asked");
+    assert_eq!(code_of(last), None);
+    by_turns(last.turns().skip(1))
 }
 
 /// The same for a question with rules, which come first.
@@ -1842,7 +1908,7 @@ fn what_is_too_long_goes_from_the_oldest_on() {
     );
 
     // A long question leaves room for the last of them only.
-    let long = "b".repeat(Conversation::MAX_BYTES - 100);
+    let long = "b".repeat(Conversation::MAX_BYTES - first().len() - 100);
     let said = kept.ask(&fake, &go_on(&long), None).2;
     assert_eq!(
         said,
@@ -1855,8 +1921,8 @@ fn what_is_too_long_goes_from_the_oldest_on() {
 #[test]
 fn a_question_without_room_for_the_earlier_part_goes_alone() {
     let kept = Kept::new();
-    // As long as a question and its answer can be.
-    let most = "a".repeat(Conversation::MAX_BYTES);
+    // As long as a question can be.
+    let most = "a".repeat(Conversation::MAX_BYTES - first().len());
     let fake = Fake::new()
         .answers(vec![text(&most), END])
         .answers(vec![text("c"), END])

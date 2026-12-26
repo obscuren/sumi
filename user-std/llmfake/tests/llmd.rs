@@ -14,15 +14,22 @@ use std::sync::mpsc::{Receiver, channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use llmd::chat::{Asked, Entry};
 use llmd::file::ModelsFile;
 use llmd::models::{Found, List};
 use llmd::pipe::Pipe;
 use llmd::questions::{Act, Listed, Questions, Work};
 use llmd::worker;
 use sumi_ai::fake::Fake;
-use sumi_ai::{Answer, Conversation, RULES_FOR_INPUT, Stop, To};
+use sumi_ai::{
+    About, Answer, Code, Context, Conversation, Ended, Entry as Kept, Listed as Window, Looking,
+    Names, Next, Outcome, RULES_FOR_INPUT, Request, Stop, To, Tools,
+};
 use sumi_proto::header::{Header, set_txid};
-use sumi_proto::llm::{Announced, Ask, List as ListModels, Models, Piece, Role, Turn};
+use sumi_proto::llm::{
+    Announced, Ask, Call, CallResult, Called, List as ListModels, ListDetails, ModelDetails,
+    Models, Piece, Role, Tool, Turn,
+};
 use sumi_proto::{BUSY, CHANGED, OK, Status};
 use tools::ask::Options;
 
@@ -55,7 +62,10 @@ fn work(list: &List, name: &str, question: &str) -> Work {
     Work {
         conn: 1,
         entry: entry.clone(),
-        turns: vec![(Role::User, question.into())],
+        asked: Asked {
+            tools: Vec::new(),
+            entries: vec![Entry::Said(Role::User, question.into())],
+        },
         pipe: Arc::new(Pipe::default()),
         told: Arc::new(AtomicUsize::new(0)),
     }
@@ -65,9 +75,9 @@ fn work(list: &List, name: &str, question: &str) -> Work {
 fn asked(conversation: &Conversation) -> (Vec<Piece>, String) {
     let (list, line) = server(1);
     let mut work = work(&list, "", "");
-    work.turns = conversation
+    work.asked.entries = conversation
         .turns()
-        .map(|(role, text)| (role, text.to_owned()))
+        .map(|(role, text)| Entry::Said(role, text.to_owned()))
         .collect();
     assert_eq!(work.entry.name, "fake");
     let pipe = work.pipe.clone();
@@ -102,6 +112,7 @@ impl sumi_ai::Models for Served {
             Piece::Thinking => Ok(sumi_ai::Piece::Thinking),
             Piece::End { cut_short } => Ok(sumi_ai::Piece::End { cut_short }),
             Piece::Failed(why) => Err(sumi_ai::Error::Failed(why)),
+            Piece::Call(_) | Piece::BrokenCall => panic!("no tool was offered"),
         });
         Fake::new().answers(pieces.collect()).ask(to, asks, stop)
     }
@@ -139,6 +150,11 @@ const ASKING: &str = "ask: asking fake on this computer\n";
 
 #[test]
 fn the_files_of_the_boot() {
+    let about = About {
+        place: "this computer",
+        called: None,
+    };
+    let first = sumi_ai::itself(&about, Tools::default());
     for (words, piped, file, code, log) in [
         (
             "hello",
@@ -154,7 +170,9 @@ fn the_files_of_the_boot() {
             Some("log line\n"),
             &format!(
                 // `ask` does not print the code.
-                "system: {}\nuser: From outside …:\npiped text, 1 line\n| log line\n\
+                "system: {first} The question comes from the command `ask`, in a terminal or in a \
+                 script. Each `ask` begins a new conversation, and you remember nothing of the one \
+                 before. Only `ask -c` goes on with the last one.\n\n{}\nuser: From outside …:\npiped text, 1 line\n| log line\n\
                  End of this part ….\nFrom the user …:\necho\n",
                 RULES_FOR_INPUT.text().replace("CODE", "…")
             ),
@@ -184,9 +202,9 @@ fn the_files_of_the_boot() {
 fn an_earlier_question_goes_along() {
     let (list, line) = server(1);
     let mut work = work(&list, "", "echo one");
-    work.turns.extend([
-        (Role::Assistant, "user: echo one".into()),
-        (Role::User, "echo two".into()),
+    work.asked.entries.extend([
+        Entry::Said(Role::Assistant, "user: echo one".into()),
+        Entry::Said(Role::User, "echo two".into()),
     ]);
     let pipe = work.pipe.clone();
     worker::run(work, || {}, |_| {});
@@ -496,6 +514,215 @@ fn the_changed_list_of_the_boot_moves_the_model() {
         message(|buf| ask.encode(buf)),
     ];
     assert_eq!(told(&mut questions, &new, &mut msgs).0, CHANGED);
+}
+
+/// Asks the default model of `listed` as a client does, with one tool, `question` and what has come of
+/// it so far. The pieces of the answer but for the signs of life.
+fn asked_with_a_tool(listed: &Listed, question: &str, since: &[(Call, &str)]) -> Vec<Piece> {
+    let tool = Tool {
+        name: "windows".into(),
+        text: "Lists the open windows.".into(),
+        schema: r#"{"type":"object","properties":{}}"#.into(),
+    };
+    let turn = |role, text: &str| Turn {
+        role,
+        more: false,
+        text: text.into(),
+    };
+    let mut msgs = vec![
+        message(|buf| tool.encode(buf)),
+        message(|buf| turn(Role::User, question).encode(buf)),
+    ];
+    for (call, result) in since {
+        let result = CallResult {
+            number: call.number,
+            more: false,
+            text: (*result).into(),
+        };
+        msgs.push(message(|buf| turn(Role::Assistant, "").encode(buf)));
+        msgs.push(message(|buf| Called(call.clone()).encode(buf)));
+        msgs.push(message(|buf| result.encode(buf)));
+    }
+    let ask = Ask {
+        model: "".into(),
+        place: None,
+    };
+    let mut questions = one_client();
+    assert_eq!(told(&mut questions, listed, &mut msgs).0, OK);
+    let mut msg = message(|buf| ask.encode(buf));
+    set_txid(&mut msg, 1).unwrap();
+    let acts = questions.request(1, &msg, &mut || listed.clone(), Instant::now());
+    let work = acts.into_iter().find_map(|act| match act {
+        Act::Start(work) => Some(work),
+        _ => None,
+    });
+    let work = work.expect("the question was taken");
+    let pipe = work.pipe.clone();
+    let mut end = None;
+    worker::run(work, || {}, |last| end = last);
+    let pieces = iter::from_fn(|| pipe.take()).chain(end);
+    pieces.filter(|piece| *piece != Piece::Thinking).collect()
+}
+
+/// A model calls a tool, gets what came of it, and answers: from the client's messages to the server
+/// and back, twice.
+#[test]
+fn a_call_and_its_result_go_round() {
+    const END: Piece = Piece::End { cut_short: false };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let here = listener.local_addr().unwrap();
+    let list = List::parse(&format!(
+        "default = \"m\"\n[model.m]\nkind = \"chat-completions\"\nmodel = \"fake\"\n\
+         address = \"http://{here}/v1\"\nplace = \"Here\"\nplain_http = true\n\
+         tools = true\ncalled = \"The fake one\"\n"
+    ));
+    let listed: Listed = Rc::new(list);
+    let (log, line) = channel();
+    thread::spawn(move || {
+        for client in listener.incoming().take(3) {
+            log.send(llmfake::serve(client.unwrap(), None)).unwrap();
+        }
+    });
+    // The client learns from the details that it may offer some.
+    let ask = message(|buf| ListDetails.encode(buf));
+    let (status, reply) = told(&mut one_client(), &listed, &mut [ask]);
+    assert_eq!(status, OK);
+    let ModelDetails(details) = ModelDetails::decode(&reply).unwrap();
+    assert!(details[0].tools);
+    assert_eq!(details[0].called.as_deref(), Some("The fake one"));
+
+    let first = asked_with_a_tool(&listed, "call windows", &[]);
+    let [Piece::Call(call), END] = &first[..] else {
+        panic!("{first:?}");
+    };
+    assert_eq!((&*call.name, &*call.arguments), ("windows", "{}"));
+    // The number in the next question is the client's own.
+    let mut call = call.clone();
+    call.number = 300;
+    let result = "2 windows\n@abc1 \"Orders\"";
+    let then = asked_with_a_tool(&listed, "call windows", &[(call, result)]);
+    assert_eq!(then, [Piece::Text("Got: 2 windows".into()), END]);
+    let broken = asked_with_a_tool(&listed, "call broken", &[]);
+    assert_eq!(broken, [Piece::BrokenCall, END]);
+    let logged: Vec<_> = (0..3).map(|_| line.recv_timeout(LONG).unwrap()).collect();
+    assert_eq!(
+        logged,
+        [
+            "answered a call, 1 tools, 0 results",
+            "answered a result, 1 tools, 1 results",
+            "answered a broken call, 1 tools, 0 results",
+        ]
+    );
+}
+
+/// Sends `conversation` as `llmd` has it from the service, with the tools offered, and gives each piece of
+/// the answer to `looking`. What it wants after the last one.
+fn hears(list: &List, conversation: &Conversation, looking: &mut Looking) -> Next {
+    let mut work = work(list, "", "");
+    work.asked.tools = Tools::WINDOWS.list();
+    let entries = conversation.entries().map(|entry| match entry {
+        Kept::Said(role, text) => Entry::Said(role, text.into()),
+        Kept::Calls(calls) => Entry::Calls(calls.to_vec()),
+        Kept::Result(number, text) => Entry::Result(number, text.into()),
+    });
+    work.asked.entries = entries.collect();
+    let (pipe, mut end) = (work.pipe.clone(), None);
+    worker::run(work, || {}, |last| end = last);
+    let mut next = Next::Wait;
+    for piece in iter::from_fn(|| pipe.take()).chain(end) {
+        next = looking.heard(match piece {
+            Piece::Text(text) => Ok(sumi_ai::Piece::Text(text)),
+            Piece::Thinking => Ok(sumi_ai::Piece::Thinking),
+            Piece::Call(call) => Ok(sumi_ai::Piece::Call(call)),
+            Piece::BrokenCall => Ok(sumi_ai::Piece::BrokenCall),
+            Piece::End { cut_short } => Ok(sumi_ai::Piece::End { cut_short }),
+            Piece::Failed(why) => Err(sumi_ai::Error::Failed(why)),
+        });
+    }
+    next
+}
+
+/// The question of `kokoro-check` to a model with tools, from the loop that Kokoro runs to the server and
+/// back. What the server keeps is what the walk looks for in the files (`LOOKED` in
+/// `xtask/src/sdk/shop/kokoro.rs`).
+#[test]
+fn a_looking_question_goes_round() {
+    let dir = std::env::temp_dir().join(format!("llmfake-looking-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let keep = llmfake::Keep::new(dir.clone()).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let here = listener.local_addr().unwrap().to_string();
+    let listed = LISTED.replace(&format!("127.0.0.1:{}", llmfake::PORT), &here);
+    let list = List::parse(&listed).unwrap();
+    let (log, line) = channel();
+    thread::spawn(move || {
+        for client in listener.incoming().take(2) {
+            log.send(llmfake::serve(client.unwrap(), Some(&keep)))
+                .unwrap();
+        }
+    });
+
+    let code = Code::kept("K7QD").unwrap();
+    let mut names = Names::begin(&["call windows"], &mut || [0, 1, 2]).unwrap();
+    let about = About {
+        place: "this computer",
+        called: None,
+    };
+    let mut conversation = Conversation::default();
+    conversation.system(Tools::WINDOWS.rules(&about, &code));
+    conversation.user(Context::default().question(&code, "call windows"));
+    let (mut looking, next) = Looking::begin(conversation, Tools::WINDOWS, &code);
+    let Next::Ask(first) = next else {
+        panic!("{next:?}")
+    };
+    let next = hears(&list, &first, &mut looking);
+    let Next::Run {
+        number,
+        what: Request::Windows,
+    } = next
+    else {
+        panic!("{next:?}")
+    };
+    let window = |window, app, title| Window {
+        window,
+        app,
+        title,
+        front: window == 0,
+        selected: None,
+    };
+    let windows = [
+        window(0, "Suzuri", "Suzuri — /sys"),
+        window(1, "Print Shop", "Print Shop"),
+    ];
+    let text = sumi_ai::list(&windows, &mut names, &code);
+    let next = looking.ran(number, Outcome::Good(text));
+    let Next::Ask(second) = next else {
+        panic!("{next:?}")
+    };
+    let next = hears(&list, &second, &mut looking);
+    assert!(matches!(next, Next::Over(Ended::Answered)), "{next:?}");
+    assert!(looking.text().starts_with("Got: "), "{}", looking.text());
+
+    let logged: Vec<_> = (0..2).map(|_| line.recv_timeout(LONG).unwrap()).collect();
+    assert_eq!(
+        logged,
+        [
+            "answered a call, 1 tools, 0 results",
+            "answered a result, 1 tools, 1 results",
+        ]
+    );
+    let kept = |n: &str| fs::read_to_string(dir.join(n)).unwrap();
+    let (one, two) = (kept("1"), kept("2"));
+    assert!(!one.contains("Suzuri") && !one.contains("Print Shop"));
+    assert!(two.lines().any(|line| line.contains("Print Shop")));
+    // `grep 'Suzuri.*/sys'` wants both in one line.
+    let has = |line: &str| {
+        line.split_once("Suzuri")
+            .is_some_and(|(_, l)| l.contains("/sys"))
+    };
+    assert!(two.lines().any(has));
+    assert!(!two.contains("signal"));
+    fs::remove_dir_all(&dir).unwrap();
 }
 
 /// The other two models of the list: one is there, for `https`, and one cannot be used.

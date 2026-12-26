@@ -10,10 +10,12 @@ use std::result::Result as StdResult;
 use kami::semantics::Snapshot;
 use kami::{ReadError, WindowRow};
 use sumi_ai::{
-    Code, Context, Conversation, Error, Hiding, Listing, Model, Piece, RULES, Stop, visible,
+    Code, Context, Conversation, Ended, Error, Hiding, Listing, Model, Next, Piece, RULES, Request,
+    Stop, visible,
 };
 
 use crate::shown::{self, Choice, Goes, Identity, Part, Shown, Windows, identity};
+use crate::steps::{self, Did, Search, StepState, TOOLS};
 use crate::text::{self, because, sentence};
 
 const PLACE_CHANGED: &str = "The model may have changed or moved.";
@@ -41,7 +43,10 @@ pub enum Act {
     Read(Ticket, WindowRow),
     /// Ask the model service which models there are.
     ListModels(Ticket),
-    /// Send this question. It is the only act with which anything leaves Kokoro, and it only comes
+    /// Do this for a step of a model with tools, and give the answer to [`Kokoro::windows`]. So far a model
+    /// can only ask which windows are open.
+    Run { ticket: Ticket, what: Request },
+    /// Send this question, or for a step of it all that is known by then. It is the only act with which anything leaves Kokoro, and it only comes
     /// after [`Kokoro::enter`].
     Ask {
         ticket: Ticket,
@@ -61,6 +66,7 @@ impl fmt::Debug for Act {
             Act::ListWindows(_) => "ListWindows",
             Act::Read(..) => "Read",
             Act::ListModels(_) => "ListModels",
+            Act::Run { .. } => "Run",
             Act::Ask { .. } => "Ask",
         })
     }
@@ -79,6 +85,9 @@ pub enum Doing {
     Waiting,
     /// The model has said that it thinks, and nothing else yet. What it thinks is not told.
     Thinking,
+    /// The model looks something up, and the last of the [`steps`](Turn::steps) runs. It can wait for the
+    /// person to come back to the front.
+    LookingUp,
     /// The answer is coming.
     Answering,
 }
@@ -90,7 +99,7 @@ impl Doing {
     #[must_use]
     pub fn words(self, seconds: u64) -> String {
         match self {
-            Doing::Nothing | Doing::Answering => String::new(),
+            Doing::Nothing | Doing::Answering | Doing::LookingUp => String::new(),
             Doing::Looking | Doing::Comparing => "Looking at the windows…".into(),
             Doing::Waiting => format!("Waiting for the model: {seconds} s"),
             Doing::Thinking => format!("The model is thinking: {seconds} s"),
@@ -107,6 +116,10 @@ pub struct Turn {
     /// Whether the two go along with the next question. The windows that went with this one never
     /// do.
     pub goes: bool,
+    /// What the model looked up for this, in the order in which it did. They do not go along later.
+    pub steps: Vec<steps::Step>,
+    /// What came of them. `None` while the question runs, and for a model without tools.
+    pub did: Option<Did>,
 }
 
 /// A window that is not in front.
@@ -140,6 +153,8 @@ pub struct Kokoro {
     unseen: Option<Vec<String>>,
     /// It is closed.
     away: bool,
+    /// It has the keys, so the desktop lets it look.
+    in_front: bool,
     /// Where the last question went, and with it all before it.
     last: Option<Model>,
     /// The last look got no list for now, and it was only to show what there is.
@@ -151,6 +166,8 @@ pub struct Kokoro {
     /// or an answer has it. No person sees it.
     code: Option<Code>,
     pub(crate) random: Source,
+    /// The question that nobody has [`taken`](Kokoro::taken) yet. It is the last one of the last turn.
+    sent: Option<Ticket>,
     tickets: u64,
 }
 
@@ -244,8 +261,14 @@ struct Asked {
     ticket: Ticket,
     stop: Stop,
     thinks: bool,
-    /// Takes the code out of the answer.
-    hiding: Hiding,
+    how: How,
+}
+
+/// What an answer goes through.
+enum How {
+    /// The model has no tools. This takes the code out of the answer.
+    Plain(Hiding),
+    Tools(Box<Search>),
 }
 
 impl Drop for Asked {
@@ -258,17 +281,27 @@ impl Drop for Asked {
 /// What the person does.
 impl Kokoro {
     /// Kokoro came to the front: look at the windows, and show what would go along. Nothing is sent.
-    /// While an answer runs this does nothing. A question that is still being compared is called off,
+    /// While an answer runs this only goes on with a step that waited for it. A question that is still being compared is called off,
     /// and the person has to press Enter again.
     pub fn front(&mut self) -> Vec<Act> {
         self.away = false;
+        self.in_front = true;
         if let Step::Asked(_) = self.step {
-            return Vec::new();
+            return self.runs_again();
         }
         if !self.call_off() {
             self.say(self.unseen.clone().unwrap_or_default());
         }
         self.look(None, self.choice(), true)
+    }
+
+    /// Another window has the keys now. A step that has to look waits for the next
+    /// [`front`](Kokoro::front).
+    pub fn behind(&mut self) {
+        self.in_front = false;
+        if let Some((search, turn)) = self.search() {
+            search.shows_wait(false, &mut turn.steps);
+        }
     }
 
     /// **Read again**: the same as [`front`](Kokoro::front). What the person took away stays away.
@@ -328,7 +361,13 @@ impl Kokoro {
         match &mut self.step {
             Step::Asked(asked) => {
                 if let Some(turn) = self.turns.last_mut() {
-                    text::append(&mut turn.answer, &asked.hiding.end());
+                    match &mut asked.how {
+                        How::Plain(hiding) => text::append(&mut turn.answer, &hiding.end()),
+                        How::Tools(search) => {
+                            search.end(&mut turn.answer);
+                            search.stops(&mut turn.steps);
+                        }
+                    }
                 }
                 self.over([]);
             }
@@ -356,6 +395,7 @@ impl Kokoro {
             _ => None,
         };
         self.away = true;
+        self.behind();
         self.call_off();
         self.say([]);
         self.news.windows.clear();
@@ -376,6 +416,7 @@ impl Kokoro {
         *self = Kokoro {
             words: std::mem::take(&mut self.words),
             open: self.open,
+            in_front: self.in_front,
             // What still comes for the old one must not fit the new one.
             tickets: self.tickets,
             random: self.random,
@@ -408,6 +449,9 @@ impl Kokoro {
         let Some(window) = shown.windows.find(window) else {
             return Vec::new();
         };
+        if shown.tools.is_some() {
+            return Vec::new();
+        }
         if !yes {
             if shown.windows.is_front(window) {
                 self.choose(|choice| choice.remove(Part::Window(window)));
@@ -441,6 +485,10 @@ impl Kokoro {
         ticket: Ticket,
         rows: StdResult<Vec<WindowRow>, ReadError>,
     ) -> Vec<Act> {
+        if let Step::Asked(asked) = &self.step {
+            let its = asked.ticket == ticket;
+            return if its { self.ran(rows) } else { Vec::new() };
+        }
         let Step::Look(look) = &mut self.step else {
             return Vec::new();
         };
@@ -498,39 +546,71 @@ impl Kokoro {
         self.go_on()
     }
 
+    /// The model service took the question of this [`Act::Ask`]. Its first piece says the same, but that can
+    /// take a minute, and until then the steps say that nobody knows. It can come after
+    /// [`stop`](Kokoro::stop).
+    pub fn taken(&mut self, ticket: Ticket) {
+        if self.sent.take_if(|its| *its == ticket).is_some()
+            && let Some(turn) = self.turns.last_mut()
+        {
+            steps::taken(&mut turn.steps);
+        }
+    }
+
     /// The next piece of the answer. It starts nothing, whatever the text says. Only if the model
     /// was not where it was said to be, Kokoro looks again, to show where it is.
     pub fn piece(&mut self, ticket: Ticket, piece: sumi_ai::Result<Piece>) -> Vec<Act> {
+        if piece.is_ok() {
+            self.taken(ticket);
+        }
         let (Step::Asked(asked), Some(turn)) = (&mut self.step, self.turns.last_mut()) else {
             return Vec::new();
         };
         if asked.ticket != ticket {
             return Vec::new();
         }
+        let hiding = match &mut asked.how {
+            How::Plain(hiding) => hiding,
+            How::Tools(search) => {
+                asked.thinks |= matches!(piece, Ok(Piece::Thinking));
+                let next = search.heard(piece, &mut turn.answer);
+                return self.follow(next);
+            }
+        };
         let text = match &piece {
-            Ok(Piece::Text(text)) => asked.hiding.push(&visible(text)),
-            Ok(Piece::End { .. }) | Err(_) => asked.hiding.end(),
+            Ok(Piece::Text(text)) => hiding.push(&visible(text)),
+            Ok(Piece::End { .. }) | Err(_) => hiding.end(),
             Ok(_) => String::new(),
         };
         text::append(&mut turn.answer, &text);
-        if asked.hiding.found() {
+        if hiding.found() {
             // It is no secret any more, so the next question gets another one.
             self.code = None;
         }
         match piece {
+            Ok(Piece::End { cut_short: false }) => return self.ended(Ended::Answered),
+            Ok(Piece::End { cut_short: true }) => return self.ended(Ended::CutShort),
+            Err(why) => return self.ended(Ended::Failed(why)),
+            Ok(Piece::Thinking) => asked.thinks = true,
+            // Its text is there already, or it is a kind of piece that a later version adds.
+            Ok(_) => {}
+        }
+        Vec::new()
+    }
+
+    /// The question is over, however it was asked.
+    fn ended(&mut self, how: Ended) -> Vec<Act> {
+        let is_empty = self.answer().is_empty();
+        match how {
             // It can think until nothing is left for an answer.
-            Ok(Piece::End { cut_short: true }) if turn.answer.is_empty() => {
-                self.over([NO_ROOM.into()]);
-            }
-            Ok(Piece::End { .. }) if turn.answer.is_empty() => {
-                self.over(["The model gave no answer.".into()]);
-            }
-            Ok(Piece::End { cut_short: true }) => {
+            Ended::CutShort if is_empty => self.over([NO_ROOM.into()]),
+            Ended::Answered if is_empty => self.over(["The model gave no answer.".into()]),
+            Ended::CutShort => {
                 self.over(["The answer is cut short: it was too long.".into()]);
             }
             // The notice stays, as it can say that the oldest part did not go.
-            Ok(Piece::End { cut_short: false }) => self.step = Step::Idle,
-            Err(why) => {
+            Ended::Answered => self.is_over(),
+            Ended::Failed(why) => {
                 if let Error::PlaceChanged = why {
                     self.news.place = Some(NewPlace::Changed);
                     self.over([AGAIN.into()]);
@@ -544,11 +624,149 @@ impl Kokoro {
                     return self.look(None, self.choice(), false);
                 }
             }
-            Ok(Piece::Thinking) => asked.thinks = true,
-            // Its text is there already, or it is a kind of piece that a later version adds.
-            Ok(_) => {}
+            // It was wrong too often. What it wrote last is no answer.
+            _ => {
+                if let Some(turn) = self.turns.last_mut() {
+                    turn.answer.clear();
+                }
+                self.over([steps::not_managed()]);
+            }
         }
         Vec::new()
+    }
+}
+
+/// A question to a model with tools. It is one [`Step::Asked`] from its first request to its end.
+impl Kokoro {
+    fn search(&mut self) -> Option<(&mut Search, &mut Turn)> {
+        match (&mut self.step, self.turns.last_mut()) {
+            (Step::Asked(asked), Some(turn)) => match &mut asked.how {
+                How::Tools(search) => Some((search, turn)),
+                How::Plain(_) => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Does what comes next in it. What ran before has another ticket, so its answer is too late from now on.
+    fn follow(&mut self, mut next: Next) -> Vec<Act> {
+        loop {
+            let ticket = self.ticket();
+            let (Step::Asked(asked), Some(turn)) = (&mut self.step, self.turns.last_mut()) else {
+                return Vec::new();
+            };
+            let How::Tools(search) = &mut asked.how else {
+                return Vec::new();
+            };
+            match next {
+                Next::Ask(conversation) => {
+                    search.asks(&conversation, &mut turn.steps);
+                    // What it wrote beside a call is no answer.
+                    turn.answer.clear();
+                    (asked.ticket, asked.thinks) = (ticket, false);
+                    self.sent = Some(ticket);
+                    return vec![Act::Ask {
+                        ticket,
+                        to: search.to.clone(),
+                        conversation,
+                        stop: asked.stop.clone(),
+                    }];
+                }
+                Next::Run { number, what } => {
+                    let wrote = std::mem::take(&mut turn.answer);
+                    asked.ticket = ticket;
+                    match search.begins(number, &what, &wrote, &mut turn.steps) {
+                        Some(then) => next = then,
+                        None => return vec![Act::Run { ticket, what }],
+                    }
+                }
+                Next::Over(how) => return self.ended(how),
+                // More of the answer comes.
+                _ => return Vec::new(),
+            }
+        }
+    }
+
+    /// What the desktop says to the step that runs.
+    fn ran(&mut self, rows: StdResult<Vec<WindowRow>, ReadError>) -> Vec<Act> {
+        let in_front = self.in_front;
+        let Some((search, turn)) = self.search() else {
+            return Vec::new();
+        };
+        if !search.runs() || search.waits() {
+            return Vec::new();
+        }
+        let next = search.windows(rows, in_front, &mut turn.steps);
+        next.map_or_else(Vec::new, |next| self.follow(next))
+    }
+
+    /// Asks the desktop again for the step that waits, if one does.
+    fn runs_again(&mut self) -> Vec<Act> {
+        let ticket = self.ticket();
+        let Some((search, turn)) = self.search().filter(|(search, _)| search.waits()) else {
+            return Vec::new();
+        };
+        search.tries_again(&mut turn.steps);
+        if let Step::Asked(asked) = &mut self.step {
+            asked.ticket = ticket;
+        }
+        let what = Request::Windows;
+        vec![Act::Run { ticket, what }]
+    }
+
+    /// The model has used up its time. It may answer with what it has. Kokoro has no clock, so whoever has
+    /// one says this once, and does not count while [`waits_for_front`](Kokoro::waits_for_front).
+    pub fn no_more_time(&mut self) {
+        if let Some((search, _)) = self.search() {
+            search.no_more_time();
+        }
+    }
+
+    /// Whether a question with tools runs.
+    #[must_use]
+    pub fn looks_up(&self) -> bool {
+        matches!(
+            &self.step,
+            Step::Asked(Asked {
+                how: How::Tools(_),
+                ..
+            })
+        )
+    }
+
+    /// Whether a step waits until the person comes back.
+    #[must_use]
+    pub fn waits_for_front(&self) -> bool {
+        self.waits() && !self.in_front
+    }
+
+    /// Whether a step waits though Kokoro is in front, as the desktop can be slow. Another
+    /// [`front`](Kokoro::front) in a moment asks it again.
+    #[must_use]
+    pub(crate) fn waits_in_front(&self) -> bool {
+        self.waits() && self.in_front
+    }
+
+    fn waits(&self) -> bool {
+        match &self.step {
+            Step::Asked(asked) => match &asked.how {
+                How::Tools(search) => search.waits(),
+                How::Plain(_) => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// Whether the last [`Act::Ask`] goes on with a question. The service can still be busy with the
+    /// request before it then.
+    pub(crate) fn goes_on(&self) -> bool {
+        match &self.step {
+            Step::Asked(asked) => match &asked.how {
+                How::Tools(search) => search.goes_on(),
+                How::Plain(_) => false,
+            },
+            _ => false,
+        }
     }
 }
 
@@ -591,7 +809,9 @@ impl Kokoro {
     /// The windows that can be added in full.
     #[must_use]
     pub fn others(&self) -> Vec<Other> {
-        let others = self.shown.iter().flat_map(|shown| shown.windows.others());
+        // A model with tools gets no window with the question, so none can be added.
+        let shown = self.shown.iter().filter(|shown| shown.tools.is_none());
+        let others = shown.flat_map(|shown| shown.windows.others());
         let others = others.map(|(row, goes)| Other {
             window: row.window,
             name: shown::both_names(row),
@@ -671,12 +891,33 @@ impl Kokoro {
         self.turns.last().map_or("", |turn| &turn.answer)
     }
 
+    /// The names of the windows that a model with tools can ask for, one on each line. `None` for another
+    /// model.
+    #[must_use]
+    pub fn nameable(&self) -> Option<&str> {
+        let tools = self.shown.as_ref()?.tools.as_ref()?;
+        Some(&tools.names)
+    }
+
+    /// The rules for a model with tools, with `CODE` for the code. For another one they are
+    /// [`RULES`](sumi_ai::RULES).
+    pub(crate) fn rules(&self) -> Option<std::rc::Rc<str>> {
+        let tools = self.shown.as_ref()?.tools.as_ref()?;
+        Some(tools.rules.clone())
+    }
+
+    fn runs_step(&self) -> bool {
+        let step = self.turns.last().and_then(|turn| turn.steps.last());
+        step.is_some_and(|step| step.state == StepState::Runs)
+    }
+
     #[must_use]
     pub fn doing(&self) -> Doing {
         match &self.step {
             Step::Idle => Doing::Nothing,
             Step::Look(look) if look.question.is_some() => Doing::Comparing,
             Step::Look(_) => Doing::Looking,
+            Step::Asked(_) if self.runs_step() => Doing::LookingUp,
             Step::Asked(_) if !self.answer().is_empty() => Doing::Answering,
             Step::Asked(asked) if asked.thinks => Doing::Thinking,
             Step::Asked(_) => Doing::Waiting,
@@ -714,7 +955,14 @@ impl Kokoro {
         if look.list.is_some() || look.reading.is_some() {
             return Vec::new();
         }
-        if !look.kept
+        // For a model with tools no window is read before it asks. So as long as nobody knows the model,
+        // the windows wait for it. The one that was there last is as good, but for a change in between.
+        let known = look.model.as_ref().ok().or(self.stood.as_ref());
+        if look.models.is_some() && known.is_none_or(Model::tools) {
+            return Vec::new();
+        }
+        if !known.is_some_and(Model::tools)
+            && !look.kept
             && let Some(row) = look.windows.next()
         {
             look.reading = Some((ticket, identity(row)));
@@ -733,6 +981,9 @@ impl Kokoro {
     /// Enter the only one that lets a question go.
     fn finish(&mut self, look: Look) -> Vec<Act> {
         let (model, question) = (look.model, look.question);
+        // If it can look things up is a matter of the model, and one that is gone for now can come back.
+        let asks_with = model.as_ref().ok().or(self.stood.as_ref());
+        let asks_with = asks_with.filter(|model| model.tools()).cloned();
         let compared = self.shown.as_ref().filter(|_| !look.opening);
         // Two models can read the same and still be on different servers. So the whole of them is
         // compared here, and never only what the person reads.
@@ -746,7 +997,9 @@ impl Kokoro {
                 _ => {}
             }
         }
-        if let Some(shown) = compared {
+        // With another kind of model other things go, and the news of the model say so.
+        let same_kind = |shown: &&Shown| shown.tools.is_some() == asks_with.is_some();
+        if let Some(shown) = compared.filter(same_kind) {
             let changes = match question {
                 // What the person chose since then must be on the screen too before it goes.
                 Some(_) => shown.changes(&look.windows),
@@ -784,27 +1037,46 @@ impl Kokoro {
         if let Ok(model) = &model {
             self.stood = Some(model.clone());
         }
-        self.shown = Some(Shown::new(windows, model));
+        self.shown = Some(Shown::new(windows, model, asks_with.as_ref()));
         Vec::new()
     }
 
     /// Sends the `typed` words with what is shown.
     fn ask(&mut self, typed: String) -> Vec<Act> {
         let (words, taken_out) = text::own(&typed);
-        let Some((to, context)) = self.shown.as_ref().and_then(|shown| {
+        let Some((to, shown)) = self.shown.as_ref().and_then(|shown| {
             let to = shown.model.as_ref().ok()?.clone();
-            Some((to, &shown.context))
+            Some((to, shown))
         }) else {
             return Vec::new();
         };
-        let Some(code) = self.code_for(context, &words) else {
+        let Some(code) = self.code_for(shown, &words) else {
             self.say([NO_CODE.into(), NOTHING_SENT.into()]);
             return Vec::new();
         };
-        let question = context.question(&code, &words);
-        let Some((conversation, dropped)) = self.conversation(&code, &question) else {
+        // With tools the context is empty.
+        let question = shown.context.question(&code, &words);
+        let tools = shown.tools.is_some();
+        let rules = match tools {
+            true => steps::rules(&to, &code),
+            false => RULES.with(&code),
+        };
+        let Some((conversation, dropped)) = self.conversation(&code, &rules, tools, &question)
+        else {
             self.say(["That is too long to ask.".into(), NOTHING_SENT.into()]);
             return Vec::new();
+        };
+        let (how, next) = if tools {
+            let (to, code) = (to.clone(), code.clone());
+            let begun = Search::begin(conversation, to, code, &shown.windows, self.random);
+            let Some((search, next)) = begun else {
+                self.say([NO_CODE.into(), NOTHING_SENT.into()]);
+                return Vec::new();
+            };
+            (How::Tools(Box::new(search)), next)
+        } else {
+            let hiding = Hiding::new(Some(code.clone()));
+            (How::Plain(hiding), Next::Ask(conversation))
         };
         let going = self.turns.iter_mut().filter(|turn| turn.goes);
         going.take(dropped).for_each(|turn| turn.goes = false);
@@ -820,6 +1092,8 @@ impl Kokoro {
             question: words,
             answer: String::new(),
             goes: true,
+            steps: Vec::new(),
+            did: None,
         });
         self.last = Some(to.clone());
         let (ticket, stop) = (self.ticket(), Stop::new());
@@ -827,9 +1101,15 @@ impl Kokoro {
             ticket,
             stop: stop.clone(),
             thinks: false,
-            hiding: Hiding::new(Some(code.clone())),
+            how,
         });
         self.code = Some(code);
+        if tools {
+            return self.follow(next);
+        }
+        let Next::Ask(conversation) = next else {
+            return Vec::new();
+        };
         vec![Act::Ask {
             ticket,
             to,
@@ -840,21 +1120,35 @@ impl Kokoro {
 
     /// The code of this conversation, or a new one if a text that goes along has it. `None` if there is
     /// none to be had.
-    fn code_for(&self, context: &Context, words: &str) -> Option<Code> {
+    fn code_for(&self, shown: &Shown, words: &str) -> Option<Code> {
         let going = self.turns.iter().filter(|turn| turn.goes);
         let texts = going.flat_map(|turn| [turn.question.as_str(), &turn.answer]);
-        let texts: Vec<_> = texts.chain([context.text(), words]).collect();
+        let mut texts: Vec<_> = texts.chain([shown.context.text(), words]).collect();
+        if shown.tools.is_some() {
+            let titles = shown.windows.nameable();
+            texts.extend(titles.flat_map(|row| [&*row.title, &*row.app]));
+        }
         Code::draw(self.code.as_ref(), &texts, &mut || (self.random.0)())
     }
 
     /// The earlier questions and answers that go, and then `question`. If that is too long, the
     /// oldest ones do not go, and it says how many. `None` if the question alone is too long.
-    fn conversation(&self, code: &Code, question: &str) -> Option<(Conversation, usize)> {
+    fn conversation(
+        &self,
+        code: &Code,
+        rules: &str,
+        tools: bool,
+        question: &str,
+    ) -> Option<(Conversation, usize)> {
         let turns: Vec<_> = self.turns.iter().filter(|turn| turn.goes).collect();
         let mut dropped = 0;
         loop {
             let mut conversation = Conversation::default();
-            conversation.system(RULES.with(code));
+            conversation.system(rules);
+            if tools {
+                // Before it is shortened: the steps need room too.
+                conversation.offer(TOOLS);
+            }
             for turn in turns.iter().skip(dropped) {
                 // Its windows do not go again, but to the rules it is the person's only with the line.
                 conversation.user(Context::default().question(code, &turn.question));
@@ -870,18 +1164,37 @@ impl Kokoro {
         }
     }
 
+    /// The question is over. What was done for it is told by the steps that ran.
+    fn is_over(&mut self) {
+        if let Some((search, turn)) = self.search() {
+            turn.did = Some(steps::sum(&turn.steps));
+            if search.found_code() {
+                self.code = None;
+            }
+        }
+        self.step = Step::Idle;
+    }
+
     /// The question is over, but not as it should be. `said` tells why.
     fn over(&mut self, said: impl IntoIterator<Item = String>) {
-        self.step = Step::Idle;
+        self.is_over();
         self.say(said);
         if let Some(unseen) = &mut self.unseen {
             unseen.clone_from(&self.said);
         }
         if let Some(turn) = self.turns.pop_if(|turn| turn.answer.is_empty()) {
-            if self.words.trim().is_empty() {
+            let steps = !turn.steps.is_empty();
+            // Without the turn the last one is another, of which this says nothing.
+            self.sent.take_if(|_| !steps);
+            let is_free = self.words.trim().is_empty();
+            if is_free && turn.steps.is_empty() {
                 self.words = turn.question;
             } else {
-                // The person has typed on. The question stays where they see it.
+                if is_free {
+                    self.words.clone_from(&turn.question);
+                }
+                // The person has typed on, or the steps tell what went to the model. So the question stays
+                // where they see it.
                 self.turns.push(Turn {
                     goes: false,
                     ..turn

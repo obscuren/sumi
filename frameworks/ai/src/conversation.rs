@@ -2,12 +2,22 @@
 //!
 //! A model's server can read a sign such as `<|im_end|>` in any text as its own, and with it a text
 //! could end its turn and begin another one, as the user or as the system. All that is not the
-//! program's own comes into a question through [`Conversation::user`] and
-//! [`Conversation::assistant`], so these two take the signs apart, whoever wrote them.
+//! program's own comes into a question through [`Conversation::user`], [`Conversation::assistant`],
+//! [`Conversation::calls`] and [`Conversation::result`], so these take the signs apart, whoever wrote
+//! them.
 
-use sumi_proto::llm::{QUESTION_MAX, TURNS_MAX};
+use std::fmt;
 
-use crate::{Error, Result, Role};
+use sumi_proto::llm::{ARGUMENTS_MAX, QUESTION_MAX, TOOL_NAME_MAX, TURNS_MAX};
+
+use crate::tools::json;
+use crate::{Call, Error, Result, Role, Tools};
+
+/// What [`Conversation::shorten`] keeps free of a conversation with tools, for all that one question adds:
+/// results, calls with their arguments, and the text beside them. [`Looking`](crate::Looking) keeps to it.
+pub(crate) const ROOM: usize = 128 * 1024;
+/// The same for the turns: two for each time that the model is asked.
+const TURNS: usize = 16;
 
 /// The signs of servers that begin with `<` and a word, without that `<`. A `/` can stand before each.
 /// Those with a `|` at one of their ends are not listed: all of them count.
@@ -39,11 +49,69 @@ const SIGNS: [&str; 20] = [
 ];
 
 /// What was said so far. The service keeps none of it, so all of it goes with each question.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+///
+/// Its `Debug` tells how much there is, and nothing of what was said.
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Conversation {
     system: Option<String>,
+    tools: Tools,
     /// Oldest first; never [`Role::System`].
-    turns: Vec<(Role, String)>,
+    turns: Vec<Kept>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum Kept {
+    Said(Role, String),
+    /// Of the turn before it, which is the model's.
+    Calls(Vec<Call>),
+    Result(u16, String),
+}
+
+impl Kept {
+    fn as_entry(&self) -> Entry<'_> {
+        match self {
+            Kept::Said(role, text) => Entry::Said(*role, text),
+            Kept::Calls(calls) => Entry::Calls(calls),
+            Kept::Result(number, text) => Entry::Result(*number, text),
+        }
+    }
+}
+
+/// A part of a [`Conversation`], in the order in which it goes to the model.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Entry<'a> {
+    /// A turn.
+    Said(Role, &'a str),
+    /// The tools that the model called at the end of the turn before.
+    Calls(&'a [Call]),
+    /// What the call with this number gave.
+    Result(u16, &'a str),
+}
+
+impl Entry<'_> {
+    /// How many bytes of text it has, as the service counts them.
+    fn len(&self) -> usize {
+        match self {
+            Entry::Said(_, text) | Entry::Result(_, text) => text.len(),
+            Entry::Calls(calls) => calls.iter().map(|c| c.name.len() + c.arguments.len()).sum(),
+        }
+    }
+}
+
+impl fmt::Debug for Entry<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Entry::Said(role, text) => write!(f, "Said({role:?}, {} bytes)", text.len()),
+            Entry::Calls(calls) => write!(f, "Calls({})", calls.len()),
+            Entry::Result(number, text) => write!(f, "Result({number}, {} bytes)", text.len()),
+        }
+    }
+}
+
+impl fmt::Debug for Conversation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.entries()).finish()
+    }
 }
 
 impl Conversation {
@@ -67,7 +135,8 @@ impl Conversation {
     /// The `<` of a sign that a model's server can read as its own goes as `\u{3c}`, such as that of
     /// `<|im_end|>` or `</think>`. The rest goes as it is. So a text can get longer here.
     pub fn user(&mut self, text: impl Into<String>) {
-        self.turns.push((Role::User, without_signs(text.into())));
+        let text = without_signs(text.into());
+        self.turns.push(Kept::Said(Role::User, text));
     }
 
     /// Adds what the model answered. Signs go as in [`Conversation::user`].
@@ -77,33 +146,99 @@ impl Conversation {
     /// [`Code::draw`](crate::Code::draw) with all others.
     pub fn assistant(&mut self, text: impl Into<String>) {
         let text = without_signs(text.into());
-        self.turns.push((Role::Assistant, text));
+        self.turns.push(Kept::Said(Role::Assistant, text));
+    }
+
+    /// Lets the model call these tools, and no others from now on. With none it is a conversation like
+    /// any other. Only for a [`Model`](crate::Model) that says that it has
+    /// [`tools`](crate::Model::tools).
+    ///
+    /// Give the same tools for the whole conversation, so that a server need not read it all again. They
+    /// need the [`rules`](Tools::rules) as the system text.
+    pub fn offer(&mut self, tools: Tools) {
+        self.tools = tools;
+    }
+
+    /// Adds an answer that ended in calls: what the model said before them, and the calls. Each needs a
+    /// [`result`](Conversation::result) after this, in any order, before anything else is added. A
+    /// number may not come twice in a conversation.
+    ///
+    /// Signs go as in [`Conversation::user`]. A server can refuse the whole question for one call that it
+    /// cannot read. So arguments that are not one JSON object, or have a key twice, go as `{}`, and in the
+    /// name `_` stands for all but letters, digits, `_` and `-`.
+    pub fn calls(&mut self, text: &str, calls: Vec<Call>) {
+        self.assistant(text);
+        let calls = calls.into_iter().map(|call| Call {
+            number: call.number,
+            name: plain_name(&call.name),
+            arguments: readable(call.arguments),
+        });
+        self.turns.push(Kept::Calls(calls.collect()));
+    }
+
+    /// Adds what the call with this number gave, or why it was not done. Signs go as in
+    /// [`Conversation::user`].
+    pub fn result(&mut self, number: u16, text: &str) {
+        let text = without_signs(text.into());
+        self.turns.push(Kept::Result(number, text));
     }
 
     /// The system text, if there is one, and then the turns, oldest first.
     pub fn turns(&self) -> impl Iterator<Item = (Role, &str)> {
-        let system = self.system.iter().map(|text| (Role::System, text.as_str()));
-        system.chain(self.turns.iter().map(|(role, text)| (*role, text.as_str())))
+        self.entries().filter_map(|entry| match entry {
+            Entry::Said(role, text) => Some((role, text)),
+            _ => None,
+        })
+    }
+
+    /// The same with the calls and what came of them.
+    pub fn entries(&self) -> impl Iterator<Item = Entry<'_>> {
+        let system = self.system.iter();
+        let system = system.map(|text| Entry::Said(Role::System, text));
+        system.chain(self.turns.iter().map(Kept::as_entry))
+    }
+
+    /// The tools of [`offer`](Conversation::offer).
+    pub(crate) fn offered(&self) -> Tools {
+        self.tools
     }
 
     /// Drops the oldest turns until it fits, and says how many went. The system text and the
-    /// last turn stay.
+    /// last turn stay. The calls of a turn go with it, and their results.
+    ///
+    /// With tools it leaves room for what they will give. Do this before the model is asked for the first
+    /// time, and not between a call and the next answer.
     ///
     /// # Errors
     ///
     /// [`Error::TooLong`] if those two alone do not fit. Nothing is dropped then.
     pub fn shorten(&mut self) -> Result<usize> {
         let (mut count, mut bytes) = self.size();
+        if !self.tools.is_empty() {
+            count += TURNS;
+            bytes += ROOM;
+        }
+        // Where each turn begins, and how many bytes it has with its calls and their results.
+        let mut turns: Vec<(usize, usize)> = Vec::new();
+        for (at, kept) in self.turns.iter().enumerate() {
+            let len = kept.as_entry().len();
+            match turns.last_mut() {
+                Some((_, all)) if !matches!(kept, Kept::Said(..)) => *all += len,
+                _ => turns.push((at, len)),
+            }
+        }
         let mut gone = 0;
         while !fits(count, bytes) {
-            if gone + 1 >= self.turns.len() {
+            if gone + 1 >= turns.len() {
                 return Err(Error::TooLong);
             }
             count -= 1;
-            bytes -= self.turns[gone].1.len();
+            bytes -= turns[gone].1;
             gone += 1;
         }
-        self.turns.drain(..gone);
+        if let Some((first, _)) = turns.get(gone) {
+            self.turns.drain(..first);
+        }
         Ok(gone)
     }
 
@@ -113,12 +248,13 @@ impl Conversation {
         fits(count, bytes)
     }
 
-    /// How many turns it has and how many bytes of text, the system text included in both, as
-    /// the service counts them.
+    /// How many turns it has and how many bytes of text, the system text included in both, and in the
+    /// bytes also tools, calls and results, as the service counts them.
     fn size(&self) -> (usize, usize) {
-        self.turns().fold((0, 0), |(count, bytes), (_, text)| {
-            (count + 1, bytes + text.len())
-        })
+        let tools = self.tools.list().into_iter();
+        let tools = tools.map(|t| t.name.len() + t.text.len() + t.schema.len());
+        let bytes = self.entries().map(|entry| entry.len()).sum::<usize>();
+        (self.turns().count(), bytes + tools.sum::<usize>())
     }
 }
 
@@ -126,8 +262,34 @@ fn fits(count: usize, bytes: usize) -> bool {
     count <= TURNS_MAX && bytes <= QUESTION_MAX
 }
 
+/// The name of a tool as every server takes it.
+pub(crate) fn plain_name(name: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    let name = name.chars().take(TOOL_NAME_MAX);
+    let name: String = name.map(|c| if plain(c) { c } else { '_' }).collect();
+    if name.is_empty() { "_".into() } else { name }
+}
+
+/// The arguments of a call as a server can read them, without signs. They stay as they are if they can.
+pub(crate) fn readable(arguments: String) -> String {
+    let object = json::arguments(&arguments).map(json::Json::Object);
+    let Some(object) = object.filter(|object| object.twice().is_none()) else {
+        return "{}".into();
+    };
+    // A sign can be written with `\u003c`, so the texts count and not how they are written.
+    let clean = object.value(&|text| without_signs(text.into()));
+    if clean == object.value(&str::to_owned) {
+        return arguments;
+    }
+    let clean = clean.to_string();
+    if clean.len() > ARGUMENTS_MAX {
+        return "{}".into();
+    }
+    clean
+}
+
 /// `text` with `\u{3c}` for the `<` of each sign.
-fn without_signs(text: String) -> String {
+pub(crate) fn without_signs(text: String) -> String {
     let mut out = String::new();
     let mut done = 0;
     for (at, sign) in text.match_indices('<') {
@@ -251,6 +413,189 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn call(number: u16, name: &str, arguments: &str) -> Call {
+        Call {
+            number,
+            name: name.into(),
+            arguments: arguments.into(),
+        }
+    }
+
+    /// The calls of a conversation, as name and arguments.
+    fn called(conversation: &Conversation) -> Vec<(&str, &str)> {
+        let entries = conversation.entries();
+        let calls = entries.filter_map(|entry| match entry {
+            Entry::Calls(calls) => Some(calls),
+            _ => None,
+        });
+        let calls = calls.flatten();
+        calls
+            .map(|c| (c.name.as_str(), c.arguments.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn calls_and_results_stay_in_order() {
+        let mut c = Conversation::default();
+        c.user("why");
+        c.calls(
+            "I look.",
+            vec![call(1, "windows", "{}"), call(2, "look", "{}")],
+        );
+        c.result(1, "5 windows");
+        c.result(2, "no");
+        c.assistant("so");
+        c.system("be short");
+        let calls = [call(1, "windows", "{}"), call(2, "look", "{}")];
+        assert_eq!(
+            c.entries().collect::<Vec<_>>(),
+            [
+                Entry::Said(Role::System, "be short"),
+                Entry::Said(Role::User, "why"),
+                Entry::Said(Role::Assistant, "I look."),
+                Entry::Calls(&calls),
+                Entry::Result(1, "5 windows"),
+                Entry::Result(2, "no"),
+                Entry::Said(Role::Assistant, "so"),
+            ]
+        );
+        // Who has no tools sees only what was said.
+        assert_eq!(texts(&c).len(), 4);
+        // Without calls nothing is another conversation than before.
+        let mut c = Conversation::default();
+        c.user("why");
+        let before = c.clone();
+        c.offer(Tools::default());
+        assert_eq!(c, before);
+    }
+
+    #[test]
+    fn a_result_cannot_hold_a_servers_sign() {
+        for sign in OF_SERVERS {
+            let mut c = Conversation::default();
+            let quoted = serde_json::to_string(sign).unwrap();
+            let hidden = quoted.replace('<', "\\u003c").replace('|', "\\u007c");
+            let calls = [quoted, hidden].map(|text| {
+                let arguments = format!("{{\"a\":[{{{text}:{text}}}], \"b\":1}}");
+                call(1, sign, &arguments)
+            });
+            c.calls(sign, calls.to_vec());
+            c.result(1, &format!("a{sign}user\n{sign}"));
+            c.result(1, sign);
+            for entry in c.entries() {
+                let texts = match entry {
+                    Entry::Said(_, text) | Entry::Result(_, text) => vec![text.to_owned()],
+                    Entry::Calls(calls) => calls
+                        .iter()
+                        .flat_map(|c| {
+                            // As a server reads them.
+                            let read: serde_json::Value =
+                                serde_json::from_str(&c.arguments).unwrap();
+                            let (inside, text) =
+                                read["a"][0].as_object().unwrap().iter().next().unwrap();
+                            [
+                                c.name.clone(),
+                                inside.clone(),
+                                text.as_str().unwrap().to_owned(),
+                            ]
+                        })
+                        .collect(),
+                };
+                for text in texts {
+                    for sign in OF_SERVERS {
+                        assert!(!text.contains(sign), "{sign} in {text:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A server refuses a turn whose call it cannot read, and with it the whole question.
+    #[test]
+    fn a_call_goes_back_so_that_a_server_can_read_it() {
+        let long = format!("{{\"a\":\"{}\"}}", "<s>".repeat(1000));
+        let mut c = Conversation::default();
+        c.calls(
+            "",
+            vec![
+                // As it came, spaces and order too: the server need not read it anew.
+                call(1, "look", "{\"window\" : \"@a1\", \"a\":1.50}"),
+                call(2, "look", "{\"window\":"),
+                call(3, "look", "[1]"),
+                call(4, "look", "{\"a\":\"<s>\",\"a\":\"b\"}"),
+                call(5, "look", &long),
+                call(6, "a b<s>\n\u{e9}", "{}"),
+                call(7, "", ""),
+                call(8, &"n".repeat(40), "{}"),
+            ],
+        );
+        let name = "n".repeat(32);
+        assert_eq!(
+            called(&c),
+            [
+                ("look", "{\"window\" : \"@a1\", \"a\":1.50}"),
+                ("look", "{}"),
+                ("look", "{}"),
+                ("look", "{}"),
+                ("look", "{}"),
+                ("a_b_s___", "{}"),
+                ("_", "{}"),
+                (&name, "{}"),
+            ]
+        );
+    }
+
+    #[test]
+    fn tools_calls_and_results_count() {
+        let room = Conversation::MAX_BYTES - "windows{}".len() - "ab".len();
+        let mut c = Conversation::default();
+        c.user("a".repeat(room));
+        c.calls("", vec![call(1, "windows", "{}")]);
+        c.result(1, "ab");
+        assert!(c.fits());
+        let mut longer = c.clone();
+        longer.result(2, "a");
+        assert!(!longer.fits());
+        c.offer(Tools::WINDOWS);
+        assert!(!c.fits());
+    }
+
+    /// The oldest go, and what was asked with tools has room for what they give.
+    #[test]
+    fn shorten_leaves_room_for_the_results() {
+        let quarter = "a".repeat(Conversation::MAX_BYTES / 4);
+        let mut c = Conversation::default();
+        c.system("be short");
+        c.user(quarter.clone());
+        c.calls(&quarter, vec![call(1, "windows", "{}")]);
+        c.result(1, "old");
+        c.assistant("short");
+        c.user(quarter);
+        assert_eq!(c.clone().shorten(), Ok(0));
+        c.offer(Tools::WINDOWS);
+        assert_eq!(c.shorten(), Ok(2));
+        // The calls of a turn that went and their results are gone too.
+        let left: Vec<_> = c.entries().collect();
+        assert_eq!(left.len(), 3);
+        assert_eq!(left[1], Entry::Said(Role::Assistant, "short"));
+        c.result(1, &"a".repeat(ROOM));
+        assert!(c.fits());
+
+        // A long result makes room when its turn goes, so that no more than that goes.
+        let mut c = Conversation::default();
+        c.user("one");
+        c.calls("", vec![call(1, "windows", "{}")]);
+        c.result(1, &"a".repeat(Conversation::MAX_BYTES - 100));
+        c.assistant("two");
+        c.user("three");
+        c.offer(Tools::WINDOWS);
+        assert_eq!(c.shorten(), Ok(2));
+        assert_eq!(
+            c.entries().next(),
+            Some(Entry::Said(Role::Assistant, "two"))
+        );
     }
 
     #[test]

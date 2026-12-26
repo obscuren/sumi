@@ -255,9 +255,11 @@ was already sent cannot be taken back.
   question the line names the place as it is then. The name in it is the administrator's: Sumi
   cannot check that it is the right one.
 - **What.** Your words, and the text you piped in. With `-c` also the earlier questions of this
-  terminal, their texts and their answers. If you piped in a text beside your words, a few
-  fixed sentences tell the model how to read it. Sumi adds no other files and not your
-  account's name. But the shell can put the name in your words: `$HOME`, in double quotes or
+  terminal, their texts and their answers. Always a few fixed sentences that say what the
+  model is, where it runs and how `ask` works; with a text piped in beside your words also
+  how to read it.
+  Sumi adds no other files and not your account's name. But the shell can put
+  the name in your words: `$HOME`, in double quotes or
   without quotes, becomes the path of your home, and so does a `~` without quotes. The other
   computer can see the network address that you connect from, as any server can.
 - **On the way.** A question to another computer goes over `https`, so nobody in between
@@ -348,6 +350,49 @@ and why:
 | "Kokoro cannot see … now" | Nothing of that window is on the screen, or Sumi was too busy, or Kokoro was not in front. Only the name of the window goes along. When you have just opened Kokoro, come back to it or added the window, it tries once more by itself after a second. If the label changes then, look at it before you ask. If the words stay and the window is in view, choose **Read again**. |
 | "Kokoro cannot see inside …" | That program does not say what is in its windows. Its name goes along. |
 | "… did not answer." | The program is busy or stuck. Choose **Read again**. |
+
+### A model that looks things up
+
+Your administrator can set up a model that asks Sumi for what it needs. So far it can ask for one thing: which windows
+are open. Sumi does not set this up by itself, so without a change by your administrator all is as described above.
+**You see that you have such a model by the label**: there is only one, such as `5 window names`.
+
+- **No window goes along with your question, and Kokoro does not look into one before you ask.** The model can only
+  ask for the names that the label counts. It cannot see what is in a window.
+- **To keep the names to yourself,** take the label away with **×** before you ask. Press the label to see the names.
+- **A window that you open after Enter** is not told of.
+
+Ask, for example, "What do I have open?". Above the answer you see each step, such as `Looked which windows are open,
+5 names`. **Show** opens the very text that went to the model. `CODE` in it stands for a secret code, and `@` with
+letters and a number is a name that the model uses for a window. If the model wrote something before the step, it stands
+there too. While such a text is open, the view stays where you are, also when more of the answer comes. The line over
+the text says how far it came:
+
+- "This went to the model": Sumi's model service took it, to send it on. If the model's computer could not be reached after
+  that, the line still says so.
+- "The model service has not said that it took this": it may still be on its way. If the question
+  ended before that, for example by **Stop**, nobody can say whether the text went. If the service refused it, it did not
+  go, and a notice says why.
+
+Below the answer is a line that comes from Sumi and not from the model:
+
+| The line | What it means |
+| --- | --- |
+| "Nothing was looked up or changed." | No step was done. If the answer says something else, do not believe it. |
+| "1 step. Nothing was changed." | The model looked something up. With more than one step, **Show the steps** opens them. |
+
+**If you go to another window while a step runs,** the step waits and says "Come back to the front to go on". It goes on
+when you come back. **Stop** ends the step and the answer.
+
+Your next question goes with your earlier questions and the answers, and without what the steps found.
+
+| You see | What it means |
+| --- | --- |
+| "The windows have changed." | A window was opened or closed since you looked. Look at the label, and press **Enter** once more. |
+| "Kokoro did not manage to look this up." | The model asked for things that there are not, or did not come to an end. Your words are in the field again. Ask in other words. |
+| "Did not look which windows are open", and "You took the windows away." | You took the label away before you asked, so the model got no names. |
+
+This is new. In Sumi it was tried only with a stand-in for a model, and with no real one.
 
 **Stop** or **Escape** ends an answer. If none had come yet, your words are in the field again. If you have
 typed something new there by then, your question stays in the conversation instead. What was already sent

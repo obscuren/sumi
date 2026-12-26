@@ -1,5 +1,5 @@
 //! `kokoro-check`: Kokoro, the assistant, on the desktop of `elements-check`, with `llmfake` as the
-//! only model. `llmfake` keeps each question that it is sent, so the disk says what Kokoro sent and
+//! only server of models. `llmfake` keeps each question that it is sent, so the disk says what Kokoro sent and
 //! that it sent nothing else. The sealed Kokoro of this boot image also tries to reach the network,
 //! and its title says what came of it. It tells `llmfake` that title, the model and what the window shows
 //! of the other windows, each time that this changes. `llmfake` keeps it apart from the questions, and a
@@ -9,7 +9,11 @@ use super::{
     Act, Added, As, Colour, Corner, DARK, Do, LIMIT, Look, SMALL, See, acceptance, boot, click,
     close, drag, key, keys, log, pause, shots, steps, tidy, words,
 };
-use crate::{guest::Guest, image::SysFile, qemu::Step};
+use crate::{
+    guest::Guest,
+    image::SysFile,
+    qemu::{Protected, Step},
+};
 use std::{fs, path::Path};
 
 /// Where `llmfake` keeps the questions, for `shelltest`'s shell.
@@ -23,7 +27,7 @@ restart = never
 stop_wait = 1
 ns = /boot /svc/net /tmp
 ";
-/// `/etc/models.toml`: the first model of `user/testconf/models.toml`, and no other.
+/// `/etc/models.toml`: the first model of `user/testconf/models.toml`, and the same one with tools.
 const MODELS: &str = r#"default = "fake"
 
 [model.fake]
@@ -32,6 +36,14 @@ address = "http://127.0.0.1:8081/v1"
 model = "fake"
 place = "The test server"
 plain_http = true
+
+[model.calls]
+kind = "chat-completions"
+address = "http://127.0.0.1:8081/v1"
+model = "fake"
+place = "The test server"
+plain_http = true
+tools = true
 "#;
 /// Typed before Kokoro is there. The first line changes the title of the terminal, at the next prompt. The
 /// other waits until the last that Kokoro says is its result for the network, the model of this check, and
@@ -58,6 +70,28 @@ const ASKED: &str = "test ! -e /tmp/asked/1 && ask hello && test -e /tmp/asked/1
                      && test ! -e /tmp/asked/2 && /sys/share/test/signal 320 220\n";
 /// Typed after Kokoro was asked and closed.
 const AFTER: &str = "/sys/share/test/signal 350 250\n";
+/// Another window whose name a model can learn.
+const SHOP: &str = super::INSTALL_AND_OPEN;
+/// Kokoro asks the default model, so an administrator makes the one with tools the default.
+const CALLS: &str = "cat /sys/share/test/calls.toml | sudo tee /etc/models.toml \
+                     && /sys/share/test/signal 370 270\n";
+/// What the person asks that model. `llmfake` knows the words.
+const CALL: &str = "call windows";
+/// Typed after the answer. Kokoro said that it gives names only, and that one step was done. The question went
+/// without them, and the second request has the names of both windows, but nothing of what the terminal
+/// shows: `signal` stands there several times.
+const LOOKED: &str = "\
+    until grep '1 step. Nothing was changed.' /tmp/asked/shown; do sleep 1; done; \
+    grep 'calls on this computer.*2 window names' /tmp/asked/shown && \
+    test ! -e /tmp/asked/5 && \
+    ! grep Suzuri /tmp/asked/3 && ! grep 'Print Shop' /tmp/asked/3 && \
+    grep 'Print Shop' /tmp/asked/4 && grep 'Suzuri.*/sys' /tmp/asked/4 && \
+    ! grep signal /tmp/asked/4 && /sys/share/test/signal 380 280\n";
+
+/// [`MODELS`] with the other default.
+fn calls_chosen() -> String {
+    MODELS.replacen("\"fake\"", "\"calls\"", 1)
+}
 /// Without `llmfake` nothing here proves anything.
 ///
 /// If Kokoro cannot read a window at the first try, it tries again by itself, and the shell sees only that
@@ -110,6 +144,7 @@ fn with(kokoro: Vec<u8>, llmfake: Vec<u8>, probe: Vec<SysFile>) -> Added {
     };
     let mut sys = vec![
         file("services/llmfake", 0o755, llmfake),
+        file("share/test/calls.toml", 0o644, calls_chosen().into_bytes()),
         // The same program for a person's own applications, where it has no rights.
         file("share/test/Kokoro.app/app.toml", 0o644, manifest.to_vec()),
         file("share/test/Kokoro.app/bin/kokoro", 0o755, kokoro.clone()),
@@ -129,7 +164,9 @@ fn with(kokoro: Vec<u8>, llmfake: Vec<u8>, probe: Vec<SysFile>) -> Added {
 const REST: u64 = 1200;
 /// Kokoro as one line at the top, over the whole width of [`SMALL`].
 const RUNNER: &str = "size=1280x65 serial=";
-/// The same with room to read.
+/// The same with one line above the field: the model is another one, and the earlier part goes to it too.
+const NOTICE: &str = "size=1280x87 serial=";
+/// The same with room to read. It opens like that only if there is an answer that the person has not seen.
 const TALK: &str = "size=1280x222 serial=";
 /// In the lower edge of that, which the person can drag, and where it is let go so that Kokoro closes.
 const EDGE: (i32, i32) = (640, 216);
@@ -268,6 +305,7 @@ fn walk() -> Vec<Act> {
     ]);
     acts.extend(terminal_at_once());
     acts.extend(question());
+    acts.extend(looks_up());
     acts
 }
 
@@ -337,6 +375,75 @@ fn question() -> Vec<Act> {
     acts
 }
 
+/// The person asks a model with tools, in the panel, with Print Shop and the terminal open. The model asks
+/// which windows there are, and Kokoro sends their names and asks again.
+fn looks_up() -> Vec<Act> {
+    let place = &SMALL;
+    let at = |point| place.point(point);
+    // An answer can come before the picture of the higher panel.
+    let llmfake = |text| {
+        Do(Step::Await {
+            tag: "llmfake",
+            text,
+        })
+    };
+    vec![
+        pause(REST),
+        Do(Step::Type(SHOP)),
+        log("size=800x600 serial=1"),
+        pause(REST),
+        key("sendkey meta_l-tab"),
+        See("terminal-fourth", vec![place.terminal()]),
+        pause(REST),
+        Do(Step::Type(CALLS)),
+        Do(Step::Expect {
+            tag: "dispd",
+            text: "prompt on 6",
+        }),
+        pause(300),
+        Do(Step::Secret(Protected("sumi-test-password\n"))),
+        Do(Step::Expect {
+            tag: "privd",
+            text: "run-as-root tee for shelltest: granted (password)",
+        }),
+        log("size=370x270 serial=1"),
+        log("retired launch"),
+        pause(REST),
+        See("before-calls", vec![place.terminal()]),
+        key("sendkey meta_l-spc"),
+        // It learns of the other model with this look, and says so before Enter. The person saw the answer
+        // before, so there is no more room than for that.
+        log(NOTICE),
+        pause(2 * REST),
+        Do(Step::Type(CALL)),
+        pause(REST),
+        // In the line above the field, and below it nothing.
+        See(
+            "calls-asked",
+            vec![
+                Colour(at((10, 70)), SHEET),
+                As("before-calls", at((10, 100)), (60, 60)),
+            ],
+        ),
+        key("sendkey ret"),
+        log(TALK),
+        llmfake("answered a call, 1 tools, 0 results"),
+        llmfake("answered a result, 1 tools, 1 results"),
+        pause(REST),
+        See("looked-up", vec![Colour(at((10, 200)), SHEET)]),
+        // The answer is over, so this closes.
+        key("sendkey esc"),
+        See(
+            "calls-closed",
+            vec![As("before-calls", at((10, 60)), (60, 100))],
+        ),
+        pause(REST),
+        Do(Step::Type(LOOKED)),
+        log("size=380x280 serial=1"),
+        log("retired launch"),
+    ]
+}
+
 pub(crate) fn check(root: &Path, guest: Guest) -> Result<(), String> {
     let shots = shots(root, guest, "kokoro", &SMALL)?;
     println!("xtask: pictures of Kokoro: {}", shots.display());
@@ -398,11 +505,18 @@ mod tests {
 
     /// The disk of the `fude-net` boot has the same entry, and `llmd`'s tests read that one.
     #[test]
-    fn the_only_model_is_that_of_the_other_checks() {
+    fn the_first_model_is_that_of_the_other_checks() {
         let all = include_str!("../../../../user/testconf/models.toml");
         let (default, entry) = MODELS.split_once("\n\n").unwrap();
+        let (entry, calls) = entry.split_once("\n\n").unwrap();
         assert!(all.contains(&format!("\n{default}\n")) && all.contains(entry));
-        assert_eq!(MODELS.matches("[model.").count(), 1);
+        assert_eq!(MODELS.matches("[model.").count(), 2);
+        // The other one differs in its name and in what it can do. The check asks it once it is the default.
+        let same = entry.replace("[model.fake]", "[model.calls]");
+        assert_eq!(calls, format!("{}\ntools = true\n", same.trim_end()));
+        let chosen = calls_chosen();
+        assert_eq!(chosen.replacen("\"calls\"", "\"fake\"", 1), MODELS);
+        assert!(chosen.starts_with("default = \"calls\"\n"));
     }
 
     #[test]
@@ -423,6 +537,11 @@ mod tests {
             (
                 include_str!("../../../../user-std/kokoro/src/window.rs"),
                 "const READING: u32 = 222;",
+            ),
+            // How high it is when it asks another model. That test goes the same way.
+            (
+                include_str!("../../../../user-std/kokoro/src/tests/tools.rs"),
+                "assert_eq!(rig.high(), 87);",
             ),
             (
                 include_str!("../../../../user-std/kokoro/src/main.rs"),
@@ -453,6 +572,39 @@ mod tests {
             (
                 include_str!("../../../../user-std/llmfake/src/lib.rs"),
                 "windows it could not see so far: {n}",
+            ),
+            // The model that looks things up.
+            (
+                include_str!("../../../../user-std/llmfake/src/lib.rs"),
+                "Turn::Calls(calls) => (\"a call\", call(client, &calls)),",
+            ),
+            (
+                include_str!("../../../../user-std/llmfake/src/lib.rs"),
+                "Turn::Got(text) => (\"a result\", whole(",
+            ),
+            (
+                include_str!("../../../../user-std/llmfake/src/lib.rs"),
+                "format!(\", {tools} tools, {results} results{told}\")",
+            ),
+            (
+                include_str!("../../../../user-std/llmfake/src/lib.rs"),
+                "format!(\"answered {name}\")",
+            ),
+            (
+                include_str!("../../../../user-std/kokoro/src/shown.rs"),
+                " window name",
+            ),
+            (
+                include_str!("../../../../user-std/kokoro/src/steps.rs"),
+                "Nothing was changed.",
+            ),
+            (
+                include_str!("../../../../user-std/suzuri/src/lib.rs"),
+                "String::from(\"Suzuri\")",
+            ),
+            (
+                include_str!("../../../../apps/Shop/src/lib.rs"),
+                "const NAME: &str = \"Print Shop\";",
             ),
         ] {
             assert!(source.contains(line), "{line}");
@@ -499,6 +651,17 @@ mod tests {
             "60.100  llmfake  llmfake: left during the silence, asked 6 bytes".to_string(),
             frame("350x250"),
             gone(),
+            frame("800x600"),
+            "70.100  dispd  prompt on 6".to_string(),
+            "70.900  privd  run-as-root tee for shelltest: granted (password)".to_string(),
+            frame("370x270"),
+            gone(),
+            frame("1280x87"),
+            frame("1280x222"),
+            "75.100  llmfake  llmfake: answered a call, 1 tools, 0 results".to_string(),
+            "75.300  llmfake  llmfake: answered a result, 1 tools, 1 results".to_string(),
+            frame("380x280"),
+            gone(),
         ];
         let all: Vec<_> = lines.iter().map(String::as_str).collect();
         assert_eq!(qemu::replay(&steps, &FAIL_ON, &all), Ok(true));
@@ -511,6 +674,28 @@ mod tests {
                 "without line {missing}"
             );
         }
+        // As Sumi does it: the panel opens low, and gets higher only by the question. A step that waits for more
+        // before that never ends.
+        let is_low = |step: &Step| matches!(step, Step::Expect { text: NOTICE, .. });
+        let low = steps.iter().position(is_low).unwrap();
+        let ask = steps[low..]
+            .iter()
+            .position(|step| matches!(step, Step::Monitor("sendkey ret")));
+        let before = &steps[low..low + ask.unwrap()];
+        let is_high = |step: &Step| matches!(step, Step::Expect { text: TALK, .. });
+        assert!(!before.iter().any(is_high));
+        let mut wrong = steps.clone();
+        wrong[low] = Step::Expect {
+            tag: "windowd",
+            text: TALK,
+        };
+        assert_eq!(qemu::replay(&wrong, &FAIL_ON, &all), Ok(false));
+        // The answers can come before the picture of the higher panel.
+        let high = lines.iter().rposition(|line| *line == frame("1280x222"));
+        let mut early = all.clone();
+        let picture = early.remove(high.unwrap());
+        early.insert(high.unwrap() + 2, picture);
+        assert_eq!(qemu::replay(&steps, &FAIL_ON, &early), Ok(true));
         // A slow `windowd` now and then is in the log, and no more. Never at the first try is a fault.
         let times = times_in_front();
         let blind = |n| {
@@ -555,6 +740,9 @@ mod tests {
     fn the_check_adds_all_that_it_needs() {
         let added = with(b"program".to_vec(), b"model".to_vec(), Vec::new());
         assert_eq!(added.etc, [("models.toml".to_string(), MODELS.into())]);
+        let calls = calls_chosen().into_bytes();
+        let file = added.sys.iter().find(|f| f.path == "share/test/calls.toml");
+        assert_eq!(file.unwrap().data, calls);
         assert_eq!(added.fail_on, FAIL_ON);
         assert_eq!(added.kokoro.as_deref(), Some(&b"program"[..]));
         let data = |path: &str| &added.sys.iter().find(|f| f.path == path).unwrap().data;
@@ -578,7 +766,23 @@ mod tests {
             })
             .collect();
         // What is asked in the panel comes after that.
-        let [before, a, b, opened, c, d, ASKED, again, "nt", AFTER] = typed[..] else {
+        let [
+            before,
+            a,
+            b,
+            opened,
+            c,
+            d,
+            ASKED,
+            again,
+            "nt",
+            AFTER,
+            SHOP,
+            CALLS,
+            CALL,
+            LOOKED,
+        ] = typed[..]
+        else {
             panic!("{typed:?}")
         };
         assert_eq!(([a, b], [c, d]), (OPENED, AGAIN));
@@ -594,8 +798,41 @@ mod tests {
         assert!(OPENED[1].contains("asked/shown") && AGAIN[1].contains("/tmp/asked/shown"));
         assert!(before.contains("test ! -e /tmp/asked/1 && /sys/share/test/signal"));
         assert!(ASKED.starts_with("test ! -e /tmp/asked/1 && ask hello && test -e /tmp/asked/1 "));
-        // One Return is for the menu of Kokoro, and one asks.
+        // One Return is for the menu of Kokoro, and two ask.
         let returns = |act: &Act| matches!(act, Do(Step::Monitor("sendkey ret")));
-        assert_eq!(walk().iter().filter(|act| returns(act)).count(), 2);
+        assert_eq!(walk().iter().filter(|act| returns(act)).count(), 3);
+    }
+
+    /// The first request has no window in it, and the second one has their names and nothing else. What must
+    /// not be there is on the screen of the terminal at that time, as it was just typed.
+    #[test]
+    fn what_the_model_looked_up_holds_names_only() {
+        for part in [
+            "until grep '1 step. Nothing was changed.' /tmp/asked/shown; do sleep 1; done; ",
+            "grep 'calls on this computer.*2 window names' /tmp/asked/shown && ",
+            "test ! -e /tmp/asked/5 && ",
+            "! grep Suzuri /tmp/asked/3 && ! grep 'Print Shop' /tmp/asked/3 && ",
+            "grep 'Print Shop' /tmp/asked/4 && grep 'Suzuri.*/sys' /tmp/asked/4 && ",
+            "! grep signal /tmp/asked/4 && ",
+        ] {
+            assert!(LOOKED.contains(part), "{part}");
+        }
+        assert!([SHOP, CALLS].iter().all(|line| !line.contains("cd ")));
+        assert!(CALLS.contains("signal") && AGAIN[0] == "cd /sys\n");
+        // The rules do not have the word themselves, so if it is there it came from the window.
+        for text in [
+            include_str!("../../../../frameworks/ai/src/tools.rs"),
+            include_str!("../../../../frameworks/ai/src/itself.rs"),
+        ] {
+            assert!(!text.contains("signal") && !text.contains("Suzuri"));
+        }
+        // Print Shop was open before the question.
+        let at = |wanted: &str| {
+            walk()
+                .iter()
+                .position(|act| matches!(act, Do(Step::Type(text)) if *text == wanted))
+                .unwrap()
+        };
+        assert!(at(SHOP) < at(CALLS) && at(CALLS) < at(CALL) && at(CALL) < at(LOOKED));
     }
 }

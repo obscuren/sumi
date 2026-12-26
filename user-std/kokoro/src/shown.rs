@@ -10,11 +10,14 @@ use kami::{ReadError, WindowRow};
 use sumi_ai::{Context, Model, Place, Seen};
 use sumi_proto::window::desktop::WINDOWS;
 
+use crate::steps::rules_as_shown;
 use crate::text::name;
 
 const WINDOW_CHANGED: &str = "The window has changed.";
 const SELECTION_CHANGED: &str = "The selection has changed.";
 const OTHERS_CHANGED: &str = "The other windows have changed.";
+/// For a model with tools, which gets no window with the question.
+const NAMES_CHANGED: &str = "The windows have changed.";
 
 /// Tells a window from every other: its generation and its number.
 pub type Identity = (u64, u64);
@@ -104,7 +107,7 @@ pub(crate) struct Windows {
     /// The one in front first.
     rows: Vec<WindowRow>,
     /// Why there is no list.
-    no_list: Option<ReadError>,
+    pub no_list: Option<ReadError>,
     inside: BTreeMap<Identity, StdResult<Rc<Snapshot>, ReadError>>,
     pub choice: Choice,
 }
@@ -200,6 +203,18 @@ impl Windows {
         self.that_go(Goes::Name)
     }
 
+    /// The windows whose names a model with tools can ask for, also the one in front. None of them is read
+    /// for that.
+    pub fn nameable(&self) -> impl Iterator<Item = &WindowRow> {
+        let is_out = |row: &&WindowRow| self.choice.out.contains(&identity(row));
+        let rows = self.rows.iter().filter(move |row| !is_out(row));
+        rows.filter(|_| !self.choice.no_names)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
     fn that_go(&self, how: Goes) -> impl Iterator<Item = &WindowRow> {
         let others = self.others().filter(move |(_, goes)| *goes == how);
         others.map(|(row, _)| row)
@@ -257,12 +272,21 @@ fn same_items(old: &[Item], new: &[Item], total: u64) -> bool {
     (given > 0 || old == new) && old[..given] == new[..given]
 }
 
+/// See [`Shown::tools`].
+pub(crate) struct ForTools {
+    pub names: String,
+    pub rules: Rc<str>,
+}
+
 /// What the person sees, and what goes. The two are made here together and never apart.
 pub(crate) struct Shown {
     pub windows: Windows,
     /// The model to be asked, or why there is none.
     pub model: StdResult<Model, String>,
     pub context: Context,
+    /// For a model with tools: the names that it can ask for, one on each line, and its rules. Nothing goes
+    /// along with the question then.
+    pub tools: Option<ForTools>,
     pub labels: Vec<String>,
     /// What each label stands for.
     pub parts: Vec<Part>,
@@ -273,7 +297,13 @@ pub(crate) struct Shown {
 }
 
 impl Shown {
-    pub fn new(windows: Windows, model: StdResult<Model, String>) -> Shown {
+    /// `asks_with`: the model for whose tools this is, if it has some. It is not always `model`, as that can
+    /// be gone for now.
+    pub fn new(
+        windows: Windows,
+        model: StdResult<Model, String>,
+        asks_with: Option<&Model>,
+    ) -> Shown {
         let to = model.as_ref().map_or(String::new(), |model| {
             format!("{} on {}", name(&model.name), place(&model.place))
         });
@@ -281,6 +311,10 @@ impl Shown {
             windows,
             model,
             context: Context::default(),
+            tools: asks_with.map(|model| ForTools {
+                names: String::new(),
+                rules: rules_as_shown(model).into(),
+            }),
             labels: Vec::new(),
             parts: Vec::new(),
             remarks: Vec::new(),
@@ -314,6 +348,16 @@ impl Shown {
     /// goes.
     pub fn changes(&self, now: &Windows) -> Vec<&'static str> {
         let old = &self.windows;
+        if self.tools.is_some() {
+            let names = |windows: &Windows| -> BTreeSet<_> {
+                let names = windows.nameable();
+                names.map(|row| (identity(row), row.app.clone())).collect()
+            };
+            return match names(old) == names(now) {
+                true => Vec::new(),
+                false => vec![NAMES_CHANGED],
+            };
+        }
         let no_room = self.context.no_room();
         let no_room: BTreeSet<_> = old
             .full()
@@ -374,6 +418,9 @@ impl Shown {
     }
 
     fn tell(&mut self) {
+        if self.tools.is_some() {
+            return self.tell_names();
+        }
         let windows = &self.windows;
         let full: Vec<_> = windows.full().collect();
         let names: Vec<_> = windows.names().collect();
@@ -414,18 +461,34 @@ impl Shown {
             labels.push(format!("{}, {what} ×", both_names(row)));
             parts.push(Part::Window(identity(row)));
         }
-        match names.len() {
-            0 => {}
-            n => {
-                let s = if n == 1 { "" } else { "s" };
-                labels.push(format!("{n} window name{s} ×"));
-                parts.push(Part::Names);
-            }
+        if let Some(label) = names_label(names.len()) {
+            labels.push(label);
+            parts.push(Part::Names);
         }
         remarks.extend(self.model.as_ref().err().cloned());
         (self.context, self.labels) = (context, labels);
         (self.parts, self.remarks) = (parts, remarks);
     }
+
+    /// The same for a model with tools: no window goes, and one label is for all names.
+    fn tell_names(&mut self) {
+        let names: Vec<_> = self.windows.nameable().map(both_names).collect();
+        let label = names_label(names.len());
+        self.parts = label.iter().map(|_| Part::Names).collect();
+        self.labels = label.into_iter().collect();
+        let no_list = self.windows.no_list.map(no_list);
+        let no_model = self.model.as_ref().err().cloned();
+        self.remarks = no_list.into_iter().chain(no_model).collect();
+        if let Some(tools) = &mut self.tools {
+            tools.names = names.join("\n");
+        }
+    }
+}
+
+/// The label for so many names.
+fn names_label(many: usize) -> Option<String> {
+    let s = if many == 1 { "" } else { "s" };
+    (many > 0).then(|| format!("{many} window name{s} ×"))
 }
 
 /// The place of a model as a person reads it.

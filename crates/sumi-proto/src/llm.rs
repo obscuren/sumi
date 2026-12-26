@@ -5,19 +5,52 @@
 //!
 //! A client opens [`PATH`] and sends one request at a time, waiting for its reply before the
 //! next. It may close the connection at any moment. [`List`] is answered with [`Models`] at any
-//! point between requests, and changes nothing.
+//! point between requests, and [`ListDetails`] with [`ModelDetails`]. Neither changes anything.
+//!
+//! | Ordinal | Request | Reply |
+//! |---|---|---|
+//! | `0x1a00` | [`List`] | [`Models`] |
+//! | `0x1a01` | [`Turn`] | the header |
+//! | `0x1a02` | [`Ask`] | the header |
+//! | `0x1a03` | [`Next`] | [`Piece`] |
+//! | `0x1a04` | [`Tool`] | the header |
+//! | `0x1a05` | [`Called`] | the header |
+//! | `0x1a06` | [`CallResult`] | the header |
+//! | `0x1a07` | [`ListDetails`] | [`ModelDetails`] |
 //!
 //! A connection carries one question:
 //!
-//! 1. The conversation, oldest first, as [`Turn`] messages. A turn whose text does not fit one
+//! 1. The tools that the model may call, if there are any, each as a [`Tool`] with a name of its
+//!    own.
+//! 2. The conversation, oldest first, as [`Turn`] messages. A turn whose text does not fit one
 //!    message goes in parts, each with `more` set but the last, all with the same role. Each
 //!    part is UTF-8 on its own, so the text is cut between characters. A turn may be empty, and
 //!    counts as one.
-//! 2. [`Ask`], which names a model, and may say what the person was told of where it runs.
-//!    There must be a turn before it, and no turn unfinished.
-//! 3. [`Next`], once for every [`Piece`] of the answer, until [`Piece::End`] or
+//! 3. [`Ask`], which names a model, and may say what the person was told of where it runs.
+//!    There must be a turn before it, and no turn or result unfinished.
+//! 4. [`Next`], once for every [`Piece`] of the answer, until [`Piece::End`] or
 //!    [`Piece::Failed`]. The client pulls, so a slow client holds back the model and no queue
 //!    can overflow.
+//!
+//! # Tools
+//!
+//! A model that calls a tool ends its answer there. The service gives the calls of an answer after
+//! all its text, as [`Piece::Call`], and then [`Piece::End`]. It runs nothing. The client does, and
+//! asks again on a new connection, with the calls and their results in the conversation:
+//!
+//! - All [`Called`] of an answer come right after its turn, which is the assistant's. That turn can
+//!   be empty.
+//! - Then come their [`CallResult`]s, one for each call, before the next [`Turn`]. A result goes in
+//!   parts like a turn, all with the same number. The service refuses one without its call. It does
+//!   not look for calls without a result, which a model's server may refuse.
+//!
+//! The service numbers the calls of one answer from 1. In a question the numbers are the client's
+//! own: no two calls of a question have the same one, and a result has that of its call.
+//!
+//! What a model sends as a call can be broken: without a name, too long, or no call at all for its
+//! server. Then the client gets [`Piece::BrokenCall`] and none of the answer's calls. An `error`
+//! event in the server's stream is told so too, as some have no other way to say that a call was
+//! broken. The service does not look whether the tool of a call was offered, or at its arguments.
 //!
 //! An [`Ask`] without a name goes to the default model. If the administrator's list names no
 //! default, that is `NOT_FOUND`, as is a name that is not in the list. If it names one that cannot
@@ -29,7 +62,7 @@
 //! model stands behind the same words, the answer is `CHANGED`, and nothing of the question has left
 //! the service.
 //!
-//! [`Turn`] and [`Ask`] are answered with a bare `OK` header. `OK` to [`Ask`] only says that
+//! [`Tool`], [`Turn`], [`Called`], [`CallResult`] and [`Ask`] are answered with a bare `OK` header. `OK` to [`Ask`] only says that
 //! the question was taken: a model in the administrator's list that cannot be used, a list that
 //! cannot be read, or a server that cannot be reached, comes as [`Piece::Failed`], as the first
 //! piece.
@@ -37,11 +70,13 @@
 //! # Limits
 //!
 //! - [`TURNS_MAX`] counts turns, not messages, and is checked at a turn's first part.
-//! - [`QUESTION_MAX`] counts the bytes of text of all parts and roles, and is checked at every
-//!   part.
-//! - A question that is not asked within 60 seconds of its first [`Turn`] ends as after a refusal:
-//!   what was sent is dropped, and the next request but [`List`] gets `INVALID`. A connection
-//!   without a [`Turn`] may wait.
+//! - [`QUESTION_MAX`] counts the bytes of text of all parts and roles, of the results, of the names
+//!   and arguments of the calls, and of all three texts of the tools. It is checked at every message.
+//! - A question has at most [`TOOLS_MAX`] tools, [`CALLS_MAX`] calls after one turn, and
+//!   [`QUESTION_CALLS_MAX`] calls in all.
+//! - A question that is not asked within 60 seconds of its first [`Tool`] or [`Turn`] ends as after a
+//!   refusal: what was sent is dropped, and the next request but [`List`] and [`ListDetails`] gets
+//!   `INVALID`. A connection without either may wait.
 //! - An answer that reaches [`ANSWER_MAX`] ends with `End { cut_short: true }`.
 //! - The service bounds how long a [`Next`] waits, so a client needs no time limit of its own.
 //!   An answer that nobody reads for long is ended, and the next [`Next`] gets
@@ -61,31 +96,36 @@
 //!   refused, until the service is done with them. To an open of [`PATH`]: the user, or all users
 //!   together, have too many connections.
 //! - `INVALID` (`from_error(Error::Invalid)`): a request that this order does not allow (such as a
-//!   part with another role, or an [`Ask`] with no turn or an unfinished one), or a [`Turn`] that
-//!   passes [`TURNS_MAX`] or [`QUESTION_MAX`]. It is refused when it arrives, and trying again
-//!   cannot help.
+//!   part with another role, an [`Ask`] with no turn or an unfinished one, or a [`Tool`] after a
+//!   turn), a message that passes a limit of the question, or a [`Tool`] whose schema is no JSON
+//!   object. It is refused when it arrives, and trying again cannot help.
 //! - `BAD_MESSAGE`: a body that cannot be read.
-//! - `UNSUPPORTED`: an ordinal that the service does not know. It does not end the question.
+//! - `UNSUPPORTED`: an ordinal that the service does not know. It does not end the question. An older
+//!   service says so to [`ListDetails`], and then no model has tools.
 //!
-//! Any status but `OK` to [`Turn`], [`Ask`] or [`Next`] ends the question: what was sent is
-//! dropped, an answer under way is cancelled, and a [`Next`] that was waiting gets `INVALID`
-//! too. After that, and after [`Piece::End`] or [`Piece::Failed`], the connection takes no more
-//! [`Turn`], [`Ask`] or [`Next`] (`INVALID`). To try again, a client opens a new one.
+//! Any other status but `OK` ends the question, unless it is the reply to [`List`] or
+//! [`ListDetails`]: what was sent is dropped, an answer under way is cancelled, and a [`Next`] that
+//! was waiting gets `INVALID` too. After that, and after [`Piece::End`] or [`Piece::Failed`], the
+//! connection takes no more requests of a question (`INVALID`). To try again, a client opens a new
+//! one.
 //!
 //! Closing the connection cancels the question, at any point.
 //!
 //! # Form and growth
 //!
-//! The codec checks the form of one message: lengths, counts, in [`Models`] the names and the
-//! default, and that no reason and no place is empty. The order and the limits over a whole
-//! question and answer are `llmd`'s to hold. No message carries handles.
+//! The codec checks the form of one message: lengths, counts, in [`Models`] and [`ModelDetails`] the
+//! names, in [`Models`] the default, the letters of a [`Tool`]'s name, and that no reason, no place
+//! and no name of a call is empty. The order and the limits over a whole question and answer are
+//! `llmd`'s to hold. No message carries handles.
 //!
 //! The ordinals `0x1a00` to `0x1a0f` are this protocol's. An older client refuses a kind of
-//! [`Piece`] it does not know, so a new kind is only sent to a client that asked for it with a
-//! new request.
+//! [`Piece`] it does not know, so a new kind only goes to a client that has shown that it knows it,
+//! with a request that an older one does not send. [`Piece::Call`] and [`Piece::BrokenCall`] go to a
+//! client that sent a [`Tool`] in the same question.
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt;
 
 use sumi_abi::MSG_MAX_BYTES;
 
@@ -103,6 +143,14 @@ pub const TURN: u32 = 0x1a01;
 pub const ASK: u32 = 0x1a02;
 /// [`Next`] and its reply [`Piece`].
 pub const NEXT: u32 = 0x1a03;
+/// [`Tool`].
+pub const TOOL: u32 = 0x1a04;
+/// [`Called`].
+pub const CALLED: u32 = 0x1a05;
+/// [`CallResult`].
+pub const RESULT: u32 = 0x1a06;
+/// [`ListDetails`] and its reply [`ModelDetails`].
+pub const DETAILS: u32 = 0x1a07;
 
 /// The longest name of a model, in bytes.
 pub const NAME_MAX: usize = 32;
@@ -122,6 +170,22 @@ pub const ANSWER_MAX: usize = 256 * 1024;
 pub const PIECE_MAX: usize = 16 * 1024;
 /// The most text in a [`Piece::Failed`], and in each reason in a [`Models`], in bytes.
 pub const WHY_MAX: usize = 1024;
+/// The most tools in a question.
+pub const TOOLS_MAX: usize = 16;
+/// The longest name of a [`Tool`], and of the tool in a [`Call`], in bytes.
+pub const TOOL_NAME_MAX: usize = 32;
+/// The most text that tells a model what a [`Tool`] does, in bytes.
+pub const TOOL_TEXT_MAX: usize = 1024;
+/// The longest [`Tool::schema`], in bytes.
+pub const SCHEMA_MAX: usize = 8 * 1024;
+/// The most calls in one answer, and after one turn of a question.
+pub const CALLS_MAX: usize = 16;
+/// The most calls in a question: those of 8 full answers.
+pub const QUESTION_CALLS_MAX: usize = 8 * CALLS_MAX;
+/// The longest [`Call::arguments`], in bytes.
+pub const ARGUMENTS_MAX: usize = 4096;
+/// The longest [`Details::called`], in letters (`char`), each of up to 4 bytes.
+pub const CALLED_MAX: usize = 64;
 /// The most bytes of an [`Unusable`]: its two texts, after a length of one byte and one of two.
 const UNUSABLE_MAX: usize = 1 + NAME_MAX + 2 + WHY_MAX;
 // A `Model` is shorter: two texts, a length for each, two flags, and the mark.
@@ -140,6 +204,10 @@ pub const REPLY_MAX: usize = if LIST_MAX > PIECE_REPLY_MAX {
     PIECE_REPLY_MAX
 };
 const _: () = assert!(REPLY_MAX <= MSG_MAX_BYTES);
+// The two other replies with a body: a full [`ModelDetails`], and a [`Piece::Call`].
+const _: () =
+    assert!(HEADER_LEN + 1 + MODELS_MAX * (1 + NAME_MAX + 2 + 2 + 4 * CALLED_MAX) <= REPLY_MAX);
+const _: () = assert!(2 + 1 + TOOL_NAME_MAX + 2 + ARGUMENTS_MAX < PIECE_MAX);
 
 /// Whether `c` cannot be seen, or only sets the direction of the text around it. Neither may be in
 /// what a person reads to know whom they ask, or why that failed: the service sends none in a
@@ -436,11 +504,257 @@ empty_message!(
     Next = NEXT
 );
 
+/// A tool that the model may call. All of it is the client's text for the model, and none of it is the
+/// person's.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Tool {
+    /// 1 to [`TOOL_NAME_MAX`] bytes, as [`is_tool_name`] has them, and unlike any other in the
+    /// question.
+    pub name: String,
+    /// What it does: at most [`TOOL_TEXT_MAX`] bytes.
+    pub text: String,
+    /// Its arguments, as a JSON Schema: one JSON object of at most [`SCHEMA_MAX`] bytes.
+    pub schema: String,
+}
+
+/// Whether a [`Tool`] can have this name: servers take only letters and digits of ASCII, `_` and `-`.
+pub fn is_tool_name(name: &str) -> bool {
+    let good = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+    (1..=TOOL_NAME_MAX).contains(&name.len()) && name.bytes().all(good)
+}
+
+impl fmt::Debug for Tool {
+    /// Its name, and how long the rest is.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Tool")
+            .field("name", &self.name)
+            .field("text", &format_args!("{} bytes", self.text.len()))
+            .field("schema", &format_args!("{} bytes", self.schema.len()))
+            .finish()
+    }
+}
+
+impl<'a> Body<'a> for Tool {
+    const ORDINAL: u32 = TOOL;
+
+    fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
+        if !is_tool_name(&self.name) {
+            return Err(BAD_MESSAGE);
+        }
+        w.str8(&self.name, TOOL_NAME_MAX)?;
+        w.str16(&self.text, TOOL_TEXT_MAX)?;
+        w.str16(&self.schema, SCHEMA_MAX)
+    }
+
+    fn read(_: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
+        let name = r.str8(TOOL_NAME_MAX)?;
+        if !is_tool_name(name) {
+            return Err(BAD_MESSAGE);
+        }
+        Ok(Tool {
+            name: name.into(),
+            text: r.str16(TOOL_TEXT_MAX)?.into(),
+            schema: r.str16(SCHEMA_MAX)?.into(),
+        })
+    }
+}
+
+codec!(Tool);
+
+/// A model's call of a tool. Nobody has checked it: the model can invent a tool, and arguments.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Call {
+    /// Tells the calls apart, and which one a [`CallResult`] is for.
+    pub number: u16,
+    /// The tool that the model names: any text of 1 to [`TOOL_NAME_MAX`] bytes.
+    pub name: String,
+    /// At most [`ARGUMENTS_MAX`] bytes. They should be one JSON object.
+    pub arguments: String,
+}
+
+impl Call {
+    fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
+        if self.name.is_empty() {
+            return Err(BAD_MESSAGE);
+        }
+        w.u16(self.number)?;
+        w.str8(&self.name, TOOL_NAME_MAX)?;
+        w.str16(&self.arguments, ARGUMENTS_MAX)
+    }
+
+    fn read(r: &mut Reader<'_>) -> Result<Self, Status> {
+        Ok(Call {
+            number: r.u16()?,
+            name: match r.str8(TOOL_NAME_MAX)? {
+                "" => return Err(BAD_MESSAGE),
+                name => name.into(),
+            },
+            arguments: r.str16(ARGUMENTS_MAX)?.into(),
+        })
+    }
+}
+
+impl fmt::Debug for Call {
+    /// Its number, and how long the rest is: that is the model's, the name too.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Call")
+            .field("number", &self.number)
+            .field("name", &format_args!("{} bytes", self.name.len()))
+            .field("arguments", &format_args!("{} bytes", self.arguments.len()))
+            .finish()
+    }
+}
+
+/// A call that the model made earlier in the conversation. It belongs to the assistant's turn before
+/// it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Called(pub Call);
+
+impl<'a> Body<'a> for Called {
+    const ORDINAL: u32 = CALLED;
+
+    fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
+        self.0.write(w)
+    }
+
+    fn read(_: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
+        Call::read(r).map(Called)
+    }
+}
+
+codec!(Called);
+
+/// What came of a call, for the model, or a part of it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CallResult {
+    /// The [`Call::number`].
+    pub number: u16,
+    /// The next [`CallResult`] continues this one.
+    pub more: bool,
+    /// At most [`TURN_TEXT_MAX`] bytes.
+    pub text: String,
+}
+
+impl fmt::Debug for CallResult {
+    /// All but its text, of which it has the length.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CallResult")
+            .field("number", &self.number)
+            .field("more", &self.more)
+            .field("text", &format_args!("{} bytes", self.text.len()))
+            .finish()
+    }
+}
+
+impl<'a> Body<'a> for CallResult {
+    const ORDINAL: u32 = RESULT;
+
+    fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
+        w.u16(self.number)?;
+        w.bool(self.more)?;
+        w.str16(&self.text, TURN_TEXT_MAX)
+    }
+
+    fn read(_: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
+        Ok(CallResult {
+            number: r.u16()?,
+            more: r.bool()?,
+            text: r.str16(TURN_TEXT_MAX)?.into(),
+        })
+    }
+}
+
+codec!(CallResult);
+
+empty_message!(
+    /// Asks for what [`Models`] has no room for.
+    ListDetails = DETAILS
+);
+
+/// More about one model that can be asked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Details {
+    /// Its [`Model::name`].
+    pub name: String,
+    /// The administrator says that it can call tools.
+    pub tools: bool,
+    /// What the model is, for a person to read, if the administrator says it: 1 to [`CALLED_MAX`]
+    /// letters.
+    pub called: Option<String>,
+}
+
+/// The reply to [`ListDetails`] on `OK`: one for each of [`Models::models`], in that order. The
+/// administrator's list can have changed since that was sent, so a client goes by the names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelDetails(pub Vec<Details>);
+
+impl ModelDetails {
+    /// Whether this can be sent: there are not too many, each has a name of its own, and what a model
+    /// is called is neither empty nor too long.
+    fn is_sound(&self) -> bool {
+        let name = |at: usize| &self.0[at].name;
+        self.0.len() <= MODELS_MAX
+            && self.0.iter().enumerate().all(|(at, details)| {
+                !details.name.is_empty() && (0..at).all(|other| name(other) != &details.name)
+            })
+            && self
+                .0
+                .iter()
+                .filter_map(|details| details.called.as_ref())
+                .all(|called| (1..=CALLED_MAX).contains(&called.chars().count()))
+    }
+}
+
+impl<'a> Body<'a> for ModelDetails {
+    const ORDINAL: u32 = DETAILS;
+
+    fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
+        if !self.is_sound() {
+            return Err(BAD_MESSAGE);
+        }
+        // At most 32: the count fits.
+        w.u8(self.0.len() as u8)?;
+        for details in &self.0 {
+            w.str8(&details.name, NAME_MAX)?;
+            w.bool(details.tools)?;
+            w.bool(details.called.is_some())?;
+            if let Some(called) = &details.called {
+                w.str16(called, 4 * CALLED_MAX)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn read(_: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
+        let all = (0..r.u8()?)
+            .map(|_| {
+                Ok(Details {
+                    name: r.str8(NAME_MAX)?.into(),
+                    tools: r.bool()?,
+                    called: match r.bool()? {
+                        true => Some(r.str16(4 * CALLED_MAX)?.into()),
+                        false => None,
+                    },
+                })
+            })
+            .collect::<Result<Vec<_>, Status>>()?;
+        let all = ModelDetails(all);
+        if !all.is_sound() {
+            return Err(BAD_MESSAGE);
+        }
+        Ok(all)
+    }
+}
+
+codec!(ModelDetails);
+
 /// The kinds of a [`Piece`], its first byte.
 const TEXT: u8 = 0;
 const THINKING: u8 = 1;
 const END: u8 = 2;
 const FAILED: u8 = 3;
+const CALL: u8 = 4;
+const BROKEN_CALL: u8 = 5;
 
 /// The reply to [`Next`] on `OK`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -458,6 +772,12 @@ pub enum Piece {
     /// There will be no more of the answer. Why, for a person to read, at most [`WHY_MAX`]
     /// bytes.
     Failed(String),
+    /// The model calls a tool. The calls of an answer come one by one after all its text, before
+    /// [`Piece::End`]. This kind and the next only come if the question had a [`Tool`].
+    Call(Call),
+    /// The model called a tool, or tried to, and the call cannot be read. The answer has no
+    /// [`Piece::Call`] then, and only [`Piece::End`] follows.
+    BrokenCall,
 }
 
 impl<'a> Body<'a> for Piece {
@@ -478,6 +798,11 @@ impl<'a> Body<'a> for Piece {
                 w.u8(FAILED)?;
                 w.str16(why, WHY_MAX)
             }
+            Piece::Call(call) => {
+                w.u8(CALL)?;
+                call.write(w)
+            }
+            Piece::BrokenCall => w.u8(BROKEN_CALL),
         }
     }
 
@@ -489,6 +814,8 @@ impl<'a> Body<'a> for Piece {
                 cut_short: r.bool()?,
             }),
             FAILED => Ok(Piece::Failed(r.str16(WHY_MAX)?.into())),
+            CALL => Ok(Piece::Call(Call::read(r)?)),
+            BROKEN_CALL => Ok(Piece::BrokenCall),
             _ => Err(BAD_MESSAGE),
         }
     }
@@ -1117,7 +1444,7 @@ mod tests {
         assert_eq!(piece(&with_str16(&[0], PIECE_MAX + 1)), Err(BAD_MESSAGE));
         assert_eq!(piece(&with_str16(&[3], WHY_MAX + 1)), Err(BAD_MESSAGE));
         // An unknown kind, a `cut_short` that is no boolean, text that is not UTF-8.
-        assert_eq!(piece(&[4]), Err(BAD_MESSAGE));
+        assert_eq!(piece(&[6]), Err(BAD_MESSAGE));
         assert_eq!(piece(&[2, 2]), Err(BAD_MESSAGE));
         assert_eq!(piece(&[0, 1, 0, 0xFF]), Err(BAD_MESSAGE));
         assert_eq!(piece(&[3, 1, 0, 0xFF]), Err(BAD_MESSAGE));
@@ -1301,5 +1628,338 @@ mod tests {
             decode(&rng.bytes(len));
         }
         assert!(taken.iter().all(|&n| n > 0), "{taken:?}");
+    }
+
+    fn tool(name: &str, text: &str, schema: &str) -> Tool {
+        Tool {
+            name: name.into(),
+            text: text.into(),
+            schema: schema.into(),
+        }
+    }
+
+    fn call(number: u16, name: &str, arguments: &str) -> Call {
+        Call {
+            number,
+            name: name.into(),
+            arguments: arguments.into(),
+        }
+    }
+
+    fn result(number: u16, more: bool, text: &str) -> CallResult {
+        CallResult {
+            number,
+            more,
+            text: text.into(),
+        }
+    }
+
+    fn details(name: &str, tools: bool, called: Option<&str>) -> Details {
+        Details {
+            name: name.into(),
+            tools,
+            called: called.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn tools_calls_and_results_round_trip() {
+        for (seed, msg) in (8200..).zip([
+            tool("windows", "Lists the open windows.", "{}"),
+            tool("a-Z_9", "", ""),
+        ]) {
+            check(
+                seed,
+                |b| msg.encode(b),
+                |b| Tool::decode(b).map(|d| d == msg),
+            );
+        }
+        let calls = [
+            call(1, "look", "{\"window\":\"@abc1\"}"),
+            // A model can invent a name, and send arguments that are none.
+            call(u16::MAX, "s\u{e9} \n", ""),
+        ];
+        for (seed, call) in (8210..).zip(calls) {
+            let msg = Called(call.clone());
+            check(
+                seed,
+                |b| msg.encode(b),
+                |b| Called::decode(b).map(|d| d == msg),
+            );
+            let msg = Piece::Call(call);
+            check(
+                seed,
+                |b| msg.encode(b),
+                |b| Piece::decode(b).map(|d| d == msg),
+            );
+        }
+        check(
+            8220,
+            |b| Piece::BrokenCall.encode(b),
+            |b| Piece::decode(b).map(|d| d == Piece::BrokenCall),
+        );
+        for (seed, msg) in (8230..).zip([result(1, false, "5 windows"), result(2, true, "")]) {
+            check(
+                seed,
+                |b| msg.encode(b),
+                |b| CallResult::decode(b).map(|d| d == msg),
+            );
+        }
+        check(
+            8240,
+            |b| ListDetails.encode(b),
+            |b| ListDetails::decode(b).map(|d| d == ListDetails),
+        );
+        for (seed, msg) in (8250..).zip([
+            ModelDetails(vec![]),
+            ModelDetails(vec![
+                details("mac", true, Some("Qwen3.8 27B")),
+                details("other", false, None),
+            ]),
+        ]) {
+            check(
+                seed,
+                |b| msg.encode(b),
+                |b| ModelDetails::decode(b).map(|d| d == msg),
+            );
+        }
+    }
+
+    /// The numbers and the layouts, which an older program on the other side knows.
+    #[test]
+    fn the_numbers_are_pinned() {
+        assert_eq!(
+            [TOOL, CALLED, RESULT, DETAILS],
+            [0x1a04, 0x1a05, 0x1a06, 0x1a07]
+        );
+        assert_eq!((CALL, BROKEN_CALL), (4, 5));
+        assert_eq!((TOOLS_MAX, TOOL_NAME_MAX, TOOL_TEXT_MAX), (16, 32, 1024));
+        assert_eq!((SCHEMA_MAX, CALLS_MAX, ARGUMENTS_MAX), (8192, 16, 4096));
+        assert_eq!((QUESTION_CALLS_MAX, CALLED_MAX), (128, 64));
+
+        let bytes = |encode: &dyn Fn(&mut [u8]) -> Result<usize, Status>| {
+            let mut buf = vec![0u8; 64];
+            let n = encode(&mut buf).unwrap();
+            let ordinal = Header::decode(&buf).unwrap().ordinal;
+            (ordinal, buf[HEADER_LEN..n].to_vec())
+        };
+        let the_call = call(0x0102, "l", "{}");
+        let call_bytes = [2, 1, 1, b'l', 2, 0, b'{', b'}'];
+        for (got, ordinal, body) in [
+            (
+                bytes(&|b| tool("n", "t", "{}").encode(b)),
+                TOOL,
+                vec![1, b'n', 1, 0, b't', 2, 0, b'{', b'}'],
+            ),
+            (
+                bytes(&|b| Called(the_call.clone()).encode(b)),
+                CALLED,
+                call_bytes.to_vec(),
+            ),
+            (
+                bytes(&|b| result(0x0102, true, "a").encode(b)),
+                RESULT,
+                vec![2, 1, 1, 1, 0, b'a'],
+            ),
+            (bytes(&|b| ListDetails.encode(b)), DETAILS, vec![]),
+            (
+                bytes(&|b| {
+                    ModelDetails(vec![
+                        details("m", true, Some("Q")),
+                        details("n", false, None),
+                    ])
+                    .encode(b)
+                }),
+                DETAILS,
+                vec![2, 1, b'm', 1, 1, 1, 0, b'Q', 1, b'n', 0, 0],
+            ),
+            (
+                bytes(&|b| Piece::Call(the_call.clone()).encode(b)),
+                NEXT,
+                [&[4], &call_bytes[..]].concat(),
+            ),
+            (bytes(&|b| Piece::BrokenCall.encode(b)), NEXT, vec![5]),
+        ] {
+            assert_eq!(got, (ordinal, body));
+        }
+    }
+
+    #[test]
+    fn the_largest_tool_fits_a_message() {
+        let mut buf = vec![0u8; MSG_MAX_BYTES];
+        let (name, text) = ("n".repeat(TOOL_NAME_MAX), "t".repeat(TOOL_TEXT_MAX));
+        let largest = tool(&name, &text, &"s".repeat(SCHEMA_MAX));
+        let n = largest.encode(&mut buf).unwrap();
+        assert_eq!(Tool::decode(&buf[..n]), Ok(largest));
+        for longer in [
+            tool(&(name.clone() + "n"), &text, "{}"),
+            tool(&name, &(text.clone() + "t"), "{}"),
+            tool(&name, &text, &"s".repeat(SCHEMA_MAX + 1)),
+        ] {
+            assert_eq!(longer.encode(&mut buf), Err(BAD_MESSAGE));
+        }
+        // Made by hand, the decoder refuses them too.
+        let long_text = with_str16(&[1, b'n'], TOOL_TEXT_MAX + 1);
+        let long_schema = with_str16(&[1, b'n', 0, 0], SCHEMA_MAX + 1);
+        let whole = [long_text, vec![0, 0]].concat();
+        assert_eq!(Tool::decode(&raw(TOOL, &whole)), Err(BAD_MESSAGE));
+        assert_eq!(Tool::decode(&raw(TOOL, &long_schema)), Err(BAD_MESSAGE));
+
+        // So do the largest call, in both directions, and the largest result.
+        let largest = call(1, &name, &"a".repeat(ARGUMENTS_MAX));
+        let n = Called(largest.clone()).encode(&mut buf).unwrap();
+        assert_eq!(Called::decode(&buf[..n]), Ok(Called(largest.clone())));
+        // The service has a buffer of this size for a reply.
+        let mut reply = vec![0u8; REPLY_MAX];
+        let piece = Piece::Call(largest);
+        let n = piece.encode(&mut reply).unwrap();
+        assert_eq!(Piece::decode(&reply[..n]), Ok(piece));
+        for longer in [
+            call(1, &(name.clone() + "n"), ""),
+            call(1, "n", &"a".repeat(ARGUMENTS_MAX + 1)),
+        ] {
+            assert_eq!(Called(longer.clone()).encode(&mut buf), Err(BAD_MESSAGE));
+            assert_eq!(Piece::Call(longer).encode(&mut buf), Err(BAD_MESSAGE));
+        }
+        let long = with_str16(&[1, 0, 1, b'n'], ARGUMENTS_MAX + 1);
+        assert_eq!(Called::decode(&raw(CALLED, &long)), Err(BAD_MESSAGE));
+        let largest = result(1, true, &"a".repeat(TURN_TEXT_MAX));
+        let n = largest.encode(&mut buf).unwrap();
+        assert_eq!(CallResult::decode(&buf[..n]), Ok(largest));
+        let longer = result(1, true, &"a".repeat(TURN_TEXT_MAX + 1));
+        assert_eq!(longer.encode(&mut buf), Err(BAD_MESSAGE));
+        let long = with_str16(&[1, 0, 0], TURN_TEXT_MAX + 1);
+        assert_eq!(CallResult::decode(&raw(RESULT, &long)), Err(BAD_MESSAGE));
+    }
+
+    #[test]
+    fn a_tool_name_with_a_space_is_refused() {
+        let mut buf = vec![0u8; 256];
+        for name in ["", "two words", "a.b", "\u{e9}", "a\n", "@a1"] {
+            assert_eq!(tool(name, "t", "{}").encode(&mut buf), Err(BAD_MESSAGE));
+            let mut body = vec![name.len() as u8];
+            body.extend(name.as_bytes());
+            body.extend([0, 0, 2, 0, b'{', b'}']);
+            let decoded = Tool::decode(&raw(TOOL, &body));
+            assert_eq!(decoded, Err(BAD_MESSAGE), "{name:?}");
+        }
+        // In a call it is the model's, and only has to be there.
+        assert!(Called(call(1, "two words", "")).encode(&mut buf).is_ok());
+        assert_eq!(Called(call(1, "", "")).encode(&mut buf), Err(BAD_MESSAGE));
+        let nameless = [1, 0, 0, 0, 0];
+        assert_eq!(Called::decode(&raw(CALLED, &nameless)), Err(BAD_MESSAGE));
+        let nameless = [&[4], &nameless[..]].concat();
+        assert_eq!(Piece::decode(&raw(NEXT, &nameless)), Err(BAD_MESSAGE));
+    }
+
+    #[test]
+    fn details_have_the_limits_of_the_list() {
+        let mut buf = vec![0u8; REPLY_MAX];
+        let longest = "\u{1f58b}".repeat(CALLED_MAX);
+        let entry = |i| details(&format!("{i:n>NAME_MAX$}"), true, Some(&longest));
+        let mut all = ModelDetails((0..MODELS_MAX).map(entry).collect());
+        let n = all.encode(&mut buf).unwrap();
+        assert_eq!(ModelDetails::decode(&buf[..n]), Ok(all.clone()));
+        all.0.push(details("one-more", false, None));
+        assert_eq!(all.encode(&mut buf), Err(BAD_MESSAGE));
+
+        let long = "a".repeat(CALLED_MAX + 1);
+        for bad in [
+            vec![details("", false, None)],
+            vec![details("m", true, Some(""))],
+            vec![details("m", true, Some(&long))],
+            vec![details("m", true, None), details("m", false, None)],
+        ] {
+            assert_eq!(ModelDetails(bad).encode(&mut buf), Err(BAD_MESSAGE));
+        }
+        for body in [
+            &[1, 0, 0, 0][..],
+            &[1, 1, b'm', 2, 0],
+            &[1, 1, b'm', 0, 2],
+            &[1, 1, b'm', 0, 1, 0, 0],
+            &[2, 1, b'm', 0, 0, 1, b'm', 0, 0],
+        ] {
+            assert_eq!(ModelDetails::decode(&raw(DETAILS, body)), Err(BAD_MESSAGE));
+        }
+        let long = with_str16(&[1, 1, b'm', 0, 1], CALLED_MAX + 1);
+        assert_eq!(ModelDetails::decode(&raw(DETAILS, &long)), Err(BAD_MESSAGE));
+    }
+
+    /// As `model_random_bytes_never_panic`, for what tools need.
+    #[test]
+    fn random_bytes_never_panic() {
+        let mut rng = Rng(8300);
+        let mut taken = [0usize; 6];
+        let mut decode = |input: &[u8]| {
+            let took = [
+                encodes_back(input, Tool::decode, Tool::encode),
+                encodes_back(input, Called::decode, Called::encode),
+                encodes_back(input, CallResult::decode, CallResult::encode),
+                encodes_back(input, ListDetails::decode, ListDetails::encode),
+                encodes_back(input, ModelDetails::decode, ModelDetails::encode),
+                encodes_back(input, Piece::decode, Piece::encode),
+            ];
+            for (count, took) in taken.iter_mut().zip(took) {
+                *count += usize::from(took);
+            }
+        };
+        let seeds: [(u32, &[u8]); 8] = [
+            (TOOL, &[1, b'n', 1, 0, b't', 2, 0, b'{', b'}']),
+            (CALLED, &[1, 0, 1, b'n', 2, 0, b'{', b'}']),
+            (RESULT, &[1, 0, 0, 2, 0, b'a', b'b']),
+            (DETAILS, &[]),
+            (DETAILS, &[1, 1, b'm', 1, 1, 1, 0, b'Q']),
+            (DETAILS, &[2, 1, b'm', 1, 0, 1, b'n', 0, 0]),
+            (NEXT, &[4, 1, 0, 1, b'n', 2, 0, b'{', b'}']),
+            (NEXT, &[5]),
+        ];
+        for _ in 0..FUZZ_INPUTS {
+            for ordinal in [TOOL, CALLED, RESULT, DETAILS, NEXT] {
+                let len = rng.below(300);
+                decode(&raw(ordinal, &rng.bytes(len)));
+            }
+            for (ordinal, body) in seeds {
+                let mut body = body.to_vec();
+                if !body.is_empty() {
+                    let at = rng.below(body.len());
+                    body[at] = rng.next() as u8;
+                }
+                decode(&raw(ordinal, &body));
+            }
+        }
+        assert!(taken.iter().all(|&n| n > 0), "{taken:?}");
+    }
+
+    /// A client that knows no tools reads these four kinds, and gets no others.
+    #[test]
+    fn older_pieces_keep_their_bytes() {
+        let mut buf = vec![0u8; 64];
+        for (piece, body) in [
+            (Piece::Text("a".into()), &[0, 1, 0, b'a'][..]),
+            (Piece::Text(String::new()), &[0, 0, 0]),
+            (Piece::Thinking, &[1]),
+            (Piece::End { cut_short: false }, &[2, 0]),
+            (Piece::End { cut_short: true }, &[2, 1]),
+            (Piece::Failed("a".into()), &[3, 1, 0, b'a']),
+        ] {
+            let n = piece.encode(&mut buf).unwrap();
+            assert_eq!(&buf[HEADER_LEN..n], body);
+            assert_eq!(Piece::decode(&raw(NEXT, body)), Ok(piece));
+        }
+    }
+
+    #[test]
+    fn debug_shows_no_words_of_a_call() {
+        let call = call(3, "SECRET", "{\"SECRET\":1}");
+        let shown = [
+            format!("{:?}", tool("look", "SECRET", "{\"SECRET\":1}")),
+            format!("{call:?}"),
+            format!("{:?}", Called(call.clone())),
+            format!("{:?}", Piece::Call(call)),
+            format!("{:#?}", result(3, false, "SECRET")),
+        ];
+        for shown in shown {
+            assert!(!shown.contains("SECRET"), "{shown}");
+        }
     }
 }

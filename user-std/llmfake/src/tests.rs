@@ -575,3 +575,262 @@ fn only_keep_and_a_folder_are_taken() {
         assert!(dir(wrong).is_err(), "{wrong:?}");
     }
 }
+
+/// A question that offers `tools` tools, and what has come since: each call with its result.
+fn with_tools(question: &str, tools: usize, since: &[(&str, &str, &str)]) -> String {
+    let tool =
+        json!({"type": "function", "function": {"name": "t", "description": "", "parameters": {}}});
+    let mut messages = vec![json!({"role": "user", "content": question})];
+    for (at, (name, arguments, result)) in since.iter().enumerate() {
+        let id = format!("c{at}");
+        messages.push(json!({"role": "assistant", "content": "", "tool_calls": [
+            {"id": id, "type": "function", "function": {"name": name, "arguments": arguments}},
+        ]}));
+        messages.push(json!({"role": "tool", "tool_call_id": id, "content": result}));
+    }
+    let tools = vec![tool; tools];
+    post(&json!({"messages": messages, "stream": true, "tools": tools}).to_string())
+}
+
+/// The calls in `answer`, put together by their index, and the text.
+fn calls(answer: &str) -> (Vec<(String, String)>, String) {
+    let (_, body) = answer.split_once("\r\n\r\n").unwrap();
+    let (mut calls, mut text) = (Vec::new(), String::new());
+    for event in body.split_terminator("\n\n") {
+        let Ok(data) = serde_json::from_str::<Value>(event.strip_prefix("data: ").unwrap()) else {
+            continue;
+        };
+        let delta = &data["choices"][0]["delta"];
+        text += delta["content"].as_str().unwrap_or_default();
+        for part in delta["tool_calls"].as_array().into_iter().flatten() {
+            let index = part["index"].as_u64().unwrap() as usize;
+            if index == calls.len() {
+                calls.push((String::new(), String::new()));
+            }
+            let function = &part["function"];
+            calls[index].0 += function["name"].as_str().unwrap_or_default();
+            calls[index].1 += function["arguments"].as_str().unwrap_or_default();
+        }
+    }
+    (calls, text)
+}
+
+const WINDOWS: (&str, &str, &str) = (
+    "windows",
+    "{}",
+    "2 windows\n@abc1 \"Files\" of \"Files\"\n@xyz2 \"Orders\" of \"Print Shop\", in front",
+);
+const LOOK: (&str, &str, &str) = (
+    "look",
+    "{\"window\":\"@xyz2\"}",
+    "window \"Orders\" of app \"Print Shop\"\ntable @orders3 \"Orders\": 5,000 rows",
+);
+
+#[test]
+fn a_question_can_ask_for_a_call() {
+    let made = |name: &str, arguments: &str| vec![(name.to_owned(), arguments.to_owned())];
+    let none = Vec::new;
+    let windows = || made("windows", "{}");
+    let find = made("find", "{\"in\":\"@orders3\"}");
+    for (question, since, made, text, log) in [
+        (
+            "call windows",
+            &[][..],
+            windows(),
+            "",
+            "a call, 2 tools, 0 results",
+        ),
+        (
+            "call windows",
+            &[WINDOWS],
+            none(),
+            "Got: 2 windows",
+            "a result, 2 tools, 1 results",
+        ),
+        (
+            "call look Orders",
+            &[],
+            windows(),
+            "",
+            "a call, 2 tools, 0 results",
+        ),
+        (
+            "call look Orders",
+            &[WINDOWS],
+            made("look", LOOK.1),
+            "",
+            "a call, 2 tools, 1 results",
+        ),
+        (
+            "call look Orders",
+            &[WINDOWS, LOOK],
+            none(),
+            "Got: window \"Orders\" of app \"Print Shop\"",
+            "a result, 2 tools, 2 results",
+        ),
+        // Nothing is called so.
+        (
+            "call look Mail",
+            &[WINDOWS],
+            none(),
+            "Got: 2 windows",
+            "a result, 2 tools, 1 results",
+        ),
+        (
+            "call find Orders",
+            &[],
+            windows(),
+            "",
+            "a call, 2 tools, 0 results",
+        ),
+        (
+            "call find Orders",
+            &[WINDOWS],
+            made("look", LOOK.1),
+            "",
+            "a call, 2 tools, 1 results",
+        ),
+        (
+            "call find Orders",
+            &[WINDOWS, LOOK],
+            find,
+            "",
+            "a call, 2 tools, 2 results",
+        ),
+        (
+            "call find Orders",
+            &[WINDOWS, LOOK, ("find", "{}", "7 rows\nmore")],
+            none(),
+            "Got: 7 rows",
+            "a result, 2 tools, 3 results",
+        ),
+        (
+            "call wrong",
+            &[],
+            made("nothing", "{}"),
+            "",
+            "a call, 2 tools, 0 results",
+        ),
+        (
+            "call wrong",
+            &[("nothing", "{}", "Sumi: no")],
+            none(),
+            "Got: Sumi: no",
+            "a result, 2 tools, 1 results",
+        ),
+        (
+            "call again",
+            &[],
+            windows(),
+            "",
+            "a call, 2 tools, 0 results",
+        ),
+        (
+            "call again",
+            &[WINDOWS, WINDOWS],
+            windows(),
+            "",
+            "a call, 2 tools, 2 results",
+        ),
+        (
+            "call many",
+            &[],
+            vec![windows().remove(0); 5],
+            "",
+            "a call, 2 tools, 0 results",
+        ),
+        (
+            "call many",
+            &[WINDOWS],
+            none(),
+            "Got: 2 windows",
+            "a result, 2 tools, 1 results",
+        ),
+        (
+            "hello",
+            &[],
+            none(),
+            "Hello from the fake model.",
+            "hello, 2 tools, 0 results",
+        ),
+        (
+            "call me",
+            &[],
+            none(),
+            "This model does not know that question.",
+            "another question, 2 tools, 0 results",
+        ),
+        // Whose words are below a line of Kokoro's.
+        (
+            "From outside K7QD:\ncall wrong\nFrom the user K7QD:\ncall windows",
+            &[],
+            windows(),
+            "",
+            "a call, 2 tools, 0 results",
+        ),
+    ] {
+        let (got, line) = exchange(&with_tools(question, 2, since));
+        assert_eq!(
+            calls(&got),
+            (made, text.to_owned()),
+            "{question} {}",
+            since.len()
+        );
+        assert_eq!(line, format!("answered {log}"), "{question}");
+        let reason = if text.is_empty() {
+            "tool_calls"
+        } else {
+            "stop"
+        };
+        assert!(
+            got.contains(&format!("\"finish_reason\":\"{reason}\"")),
+            "{got}"
+        );
+    }
+}
+
+/// The results of an earlier question are not those of this one.
+#[test]
+fn a_new_question_begins_anew() {
+    let body = json!({"stream": true, "tools": [{}], "messages": [
+        {"role": "user", "content": "call windows"},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "c1", "type": "function", "function": {"name": "windows", "arguments": "{}"}},
+        ]},
+        {"role": "tool", "tool_call_id": "c1", "content": WINDOWS.2},
+        {"role": "assistant", "content": "Got: 2 windows"},
+        {"role": "user", "content": "call look Orders"},
+    ]});
+    let (got, line) = exchange(&post(&body.to_string()));
+    assert_eq!(calls(&got).0, [("windows".to_owned(), "{}".to_owned())]);
+    assert_eq!(line, "answered a call, 1 tools, 1 results");
+}
+
+/// The name comes first, and the arguments in more than one event.
+#[test]
+fn a_call_comes_in_fragments() {
+    let (got, _) = exchange(&with_tools("call look Orders", 1, &[WINDOWS]));
+    assert!(got.matches("\"tool_calls\":[").count() > 3, "{got}");
+}
+
+#[test]
+fn a_broken_call_is_half_a_call_and_an_error() {
+    let (got, line) = exchange(&with_tools("call broken", 1, &[]));
+    assert_eq!(calls(&got).0, [("windows".to_owned(), "{".to_owned())]);
+    let (_, last) = got.trim_end().rsplit_once("\n\n").unwrap();
+    assert!(last.starts_with("data: {\"error\":"), "{last}");
+    assert_eq!(line, "answered a broken call, 1 tools, 0 results");
+}
+
+/// The words are then those of any question.
+#[test]
+fn without_tools_nothing_is_called() {
+    for question in ["call windows", "call broken", "call many"] {
+        let (got, line) = exchange(&asking(question));
+        assert_eq!(
+            said(&got),
+            ("This model does not know that question.".into(), true)
+        );
+        assert_eq!(line, "answered another question");
+    }
+}

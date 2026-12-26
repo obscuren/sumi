@@ -1447,3 +1447,24 @@ fn the_rows_are_told_to_who_reads_the_window() {
     let row = all.iter().find(|node| node.label == "Terminal").unwrap();
     assert_eq!(row.value.as_deref(), Some("App, press Enter"));
 }
+
+/// Whether windows may be read depends on the model, so that look waits for the models. The apps do not.
+#[test]
+fn an_app_opens_before_the_models_are_known() {
+    let mut shelf = Shelf::closed();
+    let high = shelf.rig.high();
+    shelf.rig.moves(Runner(high));
+    shelf
+        .rig
+        .window
+        .event(&sumi::lifecycle::Event::DidBecomeActive);
+    while shelf.rig.look() {}
+    shelf.lists();
+    // Nobody has answered for the models, and no window was read.
+    shelf.rig.draw();
+    assert!(shelf.rig.desk.read.is_empty());
+    shelf.types_at_once("te");
+    assert!(!shelf.rows().is_empty());
+    shelf.enter_at_once();
+    assert!(shelf.opened().is_some());
+}

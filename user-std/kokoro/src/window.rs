@@ -5,7 +5,7 @@
 //! Kokoro, which takes a while when it puts the windows into a text, and copies no long text.
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -16,6 +16,7 @@ use sumi_ai::{Context, Error, Listing, Model, Piece};
 
 use crate::apps::{Apps, Did, NO_LIST, Row, What as Means};
 use crate::state::{AGAIN, Missing};
+use crate::steps::{Step, did};
 use crate::text::is_blank;
 use crate::view::ASK;
 use crate::work::{Heard, Job, What, Work};
@@ -24,6 +25,9 @@ use crate::{Act, Doing, Goes, Kokoro, Other, Part, Ticket};
 /// So much is shown of one text. More would take long to lay out, and Kami shows no more.
 const SHOWN: usize = 256 * 1024;
 const SECOND: Duration = Duration::from_secs(1);
+/// So long a model may look things up for one question. The time in which a step waits for the person does
+/// not count.
+const LOOKS_UP: Duration = Duration::from_secs(5 * 60);
 
 /// How high the panel is with room to read, as in the mockup. The person can pull it to another height.
 const READING: u32 = 222;
@@ -59,6 +63,9 @@ pub(crate) struct Said {
     pub question: Text,
     pub answer: Text,
     pub goes: bool,
+    pub steps: Vec<Step>,
+    /// What Sumi says of the answer.
+    pub did: Option<String>,
 }
 
 pub(crate) struct Label {
@@ -80,7 +87,10 @@ pub(crate) struct Face {
     pub turns: Vec<Said>,
     pub notice: Rc<str>,
     pub labels: Vec<Label>,
+    /// For a model with tools these are the names that it can ask for.
     pub going: Text,
+    /// Its rules, if the model has tools.
+    pub rules: Option<Rc<str>>,
     /// Where the part of each window ends in it.
     ends: Vec<usize>,
     pub open: bool,
@@ -172,8 +182,15 @@ struct Inner {
     /// For the list, and for a window. In a slow desktop the second look can get the list and then not
     /// the window, so each has its own.
     second: [Cell<Second>; 2],
-    /// Since when the person waits for the model.
+    /// Since when the person waits for the model, or for the step that runs.
     since: Cell<Option<Instant>>,
+    /// How long the model has looked things up for this question, and when that was counted last.
+    used: Cell<Option<(Duration, Instant)>>,
+    /// The steps whose text is open, by their keys.
+    opened: State<BTreeSet<u64>>,
+    /// Goes up when a question begins while a step is open. With another key the area with the conversation is a
+    /// new one, which begins at its end.
+    area: Cell<u64>,
     field: State<String>,
     face: State<Rc<Face>>,
     /// Goes up when the face changes, or the field without the person.
@@ -236,6 +253,9 @@ impl Window {
             keys: RefCell::default(),
             second: [const { Cell::new(Second::Over) }; 2],
             since: Cell::new(None),
+            used: Cell::new(None),
+            opened: State::default(),
+            area: Cell::new(0),
             field: State::new(String::new()),
             face: State::new(Rc::new(face)),
             version: State::new(0),
@@ -325,7 +345,13 @@ impl Window {
                 }
                 self.call(Kokoro::front);
             }
-            Event::DidResignActive => self.looks_again(Second::Over),
+            Event::DidResignActive => {
+                self.looks_again(Second::Over);
+                self.call(|kokoro| {
+                    kokoro.behind();
+                    Vec::new()
+                });
+            }
             Event::DidResize { width, height, .. } => self.0.size.set((*width, *height)),
             Event::WillClose | Event::DesktopLost | Event::WillTerminate => self.close(),
             _ => {}
@@ -370,14 +396,45 @@ impl Window {
                 self.0.unseen.set(false);
             }
         }
-        if !matches!(self.0.doing.get(), Doing::Waiting | Doing::Thinking) {
-            return self.look_once_more(now);
+        let left = self.time_left(now);
+        if !waits(self.0.doing.get()) {
+            return self.look_once_more(now).or(left);
         }
         let since = self.0.since.get().unwrap_or(now);
         self.0.since.set(Some(since));
         let waited = now.saturating_duration_since(since);
         self.0.seconds.set(waited.as_secs());
+        if self.0.kokoro.borrow().waits_in_front() && waited >= SECOND {
+            // It begins to wait anew, so the next try is a second later too.
+            self.0.since.set(None);
+            self.call(Kokoro::front);
+        }
         Some(SECOND - Duration::from_nanos(waited.subsec_nanos().into()))
+    }
+
+    /// Counts how long a question with tools runs, and tells Kokoro once when that is too long. Says how much
+    /// is left.
+    fn time_left(&self, now: Instant) -> Option<Duration> {
+        let (looks_up, waits) = {
+            let kokoro = self.0.kokoro.borrow();
+            (kokoro.looks_up(), kokoro.waits_for_front())
+        };
+        if !looks_up {
+            self.0.used.set(None);
+            return None;
+        }
+        let (before, last) = self.0.used.get().unwrap_or((Duration::ZERO, now));
+        let passed = if waits {
+            Duration::ZERO
+        } else {
+            now.saturating_duration_since(last)
+        };
+        let used = before + passed;
+        self.0.used.set(Some((used, now)));
+        if before < LOOKS_UP && used >= LOOKS_UP {
+            self.0.kokoro.borrow_mut().no_more_time();
+        }
+        (!waits && used < LOOKS_UP).then(|| LOOKS_UP - used)
     }
 
     /// `windowd` can be slow, and then there is no list just now, or a window that is in view cannot be
@@ -406,7 +463,8 @@ impl Window {
         None
     }
 
-    /// The model, the labels and the notice as they are on the screen, in one line.
+    /// The model, the labels and the notice as they are on the screen, in one line. If the last answer has
+    /// steps, the line of what was done stands at the end.
     #[cfg(any(test, feature = "guest-check"))]
     #[must_use]
     pub fn shown(&self) -> String {
@@ -416,6 +474,7 @@ impl Window {
             .into_iter()
             .chain(labels)
             .chain([&*face.notice])
+            .chain(face.turns.last().and_then(|turn| turn.did.as_deref()))
             .collect::<Vec<_>>()
             .join(" | ")
     }
@@ -448,6 +507,10 @@ impl Window {
     pub fn heard(&self, ticket: Ticket, heard: Heard) {
         match heard.0 {
             What::Models(models) => self.call(|kokoro| kokoro.models(ticket, models)),
+            What::Taken => self.call(|kokoro| {
+                kokoro.taken(ticket);
+                Vec::new()
+            }),
             What::Piece(piece) => self.call(|kokoro| kokoro.piece(ticket, piece)),
         }
     }
@@ -706,6 +769,7 @@ impl Window {
     }
 
     pub(crate) fn new_conversation(&self) {
+        self.0.opened.set(BTreeSet::new());
         self.act(Kokoro::new_conversation);
         self.0.unseen.set(false);
     }
@@ -738,6 +802,29 @@ impl Window {
             kokoro.show(!kokoro.is_open());
             Vec::new()
         });
+    }
+
+    /// **Show** at a step.
+    pub(crate) fn open_step(&self, key: u64) {
+        self.act(|_| Vec::new());
+        self.0.opened.update(|opened| {
+            if !opened.remove(&key) {
+                opened.insert(key);
+            }
+        });
+    }
+
+    pub(crate) fn is_step_open(&self, key: u64) -> bool {
+        self.0.opened.get().contains(&key)
+    }
+
+    pub(crate) fn area(&self) -> u64 {
+        self.0.area.get()
+    }
+
+    /// How long the step that runs has taken.
+    pub(crate) fn seconds(&self) -> u64 {
+        self.0.seconds.get()
     }
 
     /// Takes away what this label stands for, wherever it is by now.
@@ -886,7 +973,12 @@ impl Window {
 
 /// The model has the question.
 fn answers(doing: Doing) -> bool {
-    matches!(doing, Doing::Waiting | Doing::Thinking | Doing::Answering)
+    waits(doing) || doing == Doing::Answering
+}
+
+/// The person waits, and sees the seconds.
+fn waits(doing: Doing) -> bool {
+    matches!(doing, Doing::Waiting | Doing::Thinking | Doing::LookingUp)
 }
 
 fn words(doing: Doing, seconds: u64) -> String {
@@ -920,7 +1012,7 @@ impl Window {
         self.refresh();
         let (looks, asks): (Vec<_>, Vec<_>) = acts
             .into_iter()
-            .partition(|act| matches!(act, Act::ListWindows(_) | Act::Read(..)));
+            .partition(|act| !matches!(act, Act::ListModels(_) | Act::Ask { .. }));
         if !asks.is_empty() {
             for act in asks {
                 self.queue(act);
@@ -949,9 +1041,10 @@ impl Window {
                     to,
                     conversation,
                     stop,
+                    goes_on: self.0.kokoro.borrow().goes_on(),
                 },
             },
-            Act::ListWindows(_) | Act::Read(..) => return,
+            Act::ListWindows(_) | Act::Read(..) | Act::Run { .. } => return,
         };
         // One that is there still is for a look or a question that was called off.
         self.0.next.replace(Some(job));
@@ -996,6 +1089,9 @@ impl Window {
         if answers(doing) && !self.0.unseen.get() && !self.talks(face.open) {
             self.0.unseen.set(true);
         }
+        if face.turns.len() > old.turns.len() && !self.0.opened.get().is_empty() {
+            self.0.area.set(self.0.area.get() + 1);
+        }
         if face.runs && !old.runs {
             self.reads();
         }
@@ -1015,11 +1111,16 @@ impl Window {
         if new || other_words {
             self.0.version.update(|version| *version += 1);
         }
+        let was = self.0.doing.get();
         self.0.doing.set(doing);
-        self.0
-            .waits
-            .set(self.0.asking.get() && self.0.next.borrow().is_some());
-        if !matches!(doing, Doing::Waiting | Doing::Thinking) {
+        // The next request of the same question waits for that too, but the person is told of that question.
+        let lists = |job: &Job| matches!(job.work, Work::ListModels);
+        let lists = self.0.next.borrow().as_ref().is_some_and(lists);
+        self.0.waits.set(self.0.asking.get() && lists);
+        let steps = |face: &Face| face.turns.last().map_or(0, |turn| turn.steps.len());
+        let other_wait = (was == Doing::LookingUp) != (doing == Doing::LookingUp)
+            || steps(&self.0.face.get()) != steps(&old);
+        if !waits(doing) || other_wait {
             self.0.since.set(None);
             self.0.seconds.set(0);
         }
@@ -1088,9 +1189,13 @@ impl Face {
                 question: Text::of(&turn.question, old.map(|old| &old.question)),
                 answer: Text::of(&turn.answer, old.map(|old| &old.answer)),
                 goes: turn.goes,
+                steps: turn.steps.clone(),
+                did: did(turn),
             }
         });
-        let ends = kokoro.going_parts().scan(0, |end, part| {
+        let names = kokoro.nameable();
+        let parts = kokoro.going_parts().chain(names);
+        let ends = parts.scan(0, |end, part| {
             *end += part.len();
             Some(*end)
         });
@@ -1101,7 +1206,8 @@ impl Face {
             turns: turns.collect(),
             notice: notice.into(),
             labels,
-            going: Text::of(kokoro.going(), old.map(|old| &old.going)),
+            rules: kokoro.rules(),
+            going: Text::of(names.unwrap_or(kokoro.going()), old.map(|old| &old.going)),
             open: kokoro.is_open(),
             others: kokoro.others(),
             to: kokoro.to().into(),

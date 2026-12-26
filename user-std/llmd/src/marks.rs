@@ -32,6 +32,8 @@ impl Marks {
             here: _,
             // How it answers, and not where the question goes.
             settings: _,
+            tools: _,
+            called: _,
         } = entry;
         // 0 stands for no mark.
         self.key.hash_one((name, address, list, model)).max(1)

@@ -29,3 +29,18 @@ The first version, for asking a model:
   along. With `RULES` nothing is the person's without it.
 - `Stop`, which ends a question from another thread, also while a read waits.
 - `Error`, in words for a person.
+- `Tools`: what a model can call, with `rules` and `list`, the words for the model as they were tried with
+  a real one. `Request::read` reads a call and says what is wrong with it. `Piece` has `Call` and `BrokenCall`,
+  and a `Model` tells with `tools` whether it can call any, and with `called` what it is called.
+- `Conversation::offer`, `calls`, `result` and `entries`. `turns` is as before and leaves calls and results
+  out. The `Debug` of a `Conversation` tells no text any more.
+- `Service` asks for the details of the models with their list. Without that request in the service no
+  model has tools.
+- `NAME`, `itself` and `About`, what the assistant says that it is, and `now`, the time as a sentence.
+- New dependencies: `serde_json`, as `llmd` has it, and its part `serde_core`.
+- `Looking`, which lets a model look things up until it answers, with `Next`, `Outcome` and `Ended`. It asks at most
+  eight times. `list` writes the open windows for it, from `Listed`. It takes the `Code`: no app gets
+  it, and `found_code` tells whether the model repeated it. `has_call` tells whether an answer has a call, also
+  one written as text, so that what stands before it is not taken for the answer.
+- `Names::begin`, `name`, `target` and `could_hold`, for names that are given one by one, and `Target::window` and `is_window`. The
+  `Debug` of `Names` now only tells how many there are.

@@ -16,7 +16,8 @@ model runs on a server, and an administrator says which servers may be asked.
 - **`sumi-ai`** is the framework that Kokoro and `ask` share. It has the client
   of `/svc/llm`, and a stand-in for tests. It is private to this repository.
 - **`ask`** is Kokoro's command line tool. It asks one question and prints the answer. It
-  sees only the words and what is piped in, and does nothing on the computer. For `ask -c` it keeps
+  sees only the words and what is piped in, and does nothing on the computer. No model gets tools from it. It tells
+  the model so. For `ask -c` it keeps
   [the last conversation of each terminal](../../reference/assistant/ask-command.md#the-last-conversation)
   in a private file in `/tmp`, and sends it along only with `-c`. So a piped text that steers the model
   can change the answer, and with `-c` the later answers of that conversation, and nothing else.
@@ -24,12 +25,15 @@ model runs on a server, and an administrator says which servers may be asked.
   cannot: it stops an answer from another thread, and asks at a place that has changed. Both are
   only in test images and on test disks.
 - **Kokoro's window** (`user-std/kokoro`) sends a question with what the person sees in the
-  window, and only when they press Enter or **Ask**. The page for
+  window, and only when they press Enter or **Ask**. A model with `tools = true` gets no window with the
+  question. It can ask which windows are open, and Kokoro shows each such step. That part is new, and
+  has run in a guest with `llmfake` only (`kokoro-check` on x86 and aarch64, 26 December 2026). The list of models on a new disk has no such line. The page for
   users says [how it works](../../users/assistant/asking-a-model.md#the-window-of-kokoro).
 
 `llmd`, `sumi-ai` and `ask` are round 1 of the [assistant
 design](../../superpowers/specs/2026-12-23-assistant-design.md). Kokoro's window is from round 2, which
-is not finished. These are planned and
+is not finished. The [design of the tools](../../superpowers/specs/2026-12-26-kokoro-tools-design.md) says what a
+model can ask for, now and later. These are planned and
 not built: keys for paid services, a model on this computer that
 Sumi brings itself, and actions that a person approves. Of the other apps
 opened from the desktop only the terminal has access to `/svc/llm`. Kokoro's window has it too, and can

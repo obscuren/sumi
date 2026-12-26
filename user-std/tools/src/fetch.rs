@@ -873,7 +873,7 @@ mod tests {
             failed(&format!("fetch: web.test: {why}\n"))
         );
         assert_eq!(web.connected.len(), 1);
-        assert_eq!(web.sent.take(), []);
+        assert!(web.sent.take().is_empty());
         assert_eq!(folder.files(), [file("a", "old")]);
     }
 

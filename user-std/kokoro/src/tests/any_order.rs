@@ -121,7 +121,7 @@ fn walk(seed: u64) -> usize {
                 let act = acts.swap_remove(dice.below(acts.len()));
                 let ticket = match &act {
                     Act::ListWindows(t) | Act::Read(t, _) | Act::ListModels(t) => *t,
-                    Act::Ask { .. } => unreachable!(),
+                    Act::Run { .. } | Act::Ask { .. } => unreachable!(),
                 };
                 old.push(ticket);
                 desk.answer(act)

@@ -80,7 +80,7 @@ This is called *back pressure*.
 
 ```mermaid
 flowchart LR
-    C[client: ask] -- "Turn, Ask, Next" --> L[loop]
+    C[client: ask] -- "Tool, Turn, Ask, Next" --> L[loop]
     L -- "Piece" --> C
     L -- "starts, with the question" --> W[worker]
     W -- "put" --> P[(pipe, 64 KiB)]
@@ -106,7 +106,7 @@ A connection is in one of four states:
 ```mermaid
 stateDiagram-v2
     [*] --> Asking: open
-    Asking --> Asking: Turn
+    Asking --> Asking: Tool, Turn, Called, Result
     Asking --> Answering: Ask, a model that can be used
     Asking --> Failed: Ask, a model that cannot be used
     Asking --> Over: refused, a changed place, or 60 s
@@ -133,7 +133,7 @@ for it. From `Over` nothing leads back: another question needs another connectio
   workers is the most, with the cancelled ones that have not ended. So a user who asks and
   stops again and again still leaves one place for others.
 - **The bytes of a question** count for the user until it is asked, refused or dropped,
-  or until 60 s after its first turn. Without that end, four users could hold all 2 MiB,
+  or until 60 s after its first tool or turn. Without that end, four users could hold all 2 MiB,
   and nobody else could ask.
 
 ## A worked example
@@ -178,7 +178,7 @@ sequenceDiagram
 **Figure 3. One question and its answer.** The first `Next` waits in the loop as a
 number, not as a thread.
 
-1. **`Turn` and `Ask`.** `Questions::turn` checks the order and the limits and keeps the
+1. **`Turn` and `Ask`.** `Questions::add` checks the order and the limits and keeps the
    text. `Questions::ask` gets the list of models. `ModelsFile::now` reads the file
    again only if its size or the time of its last change is another one. The model is
    there. `is_at` compares its place with the one in the request, which `ask` has shown to
@@ -248,6 +248,56 @@ conversation has to read it all again if its beginning changes.
 - **A number is kept as thousandths,** a whole number (`Thousandths`). A `f32` for `0.8` would print as
   `0.800000011920929`. As thousandths divided by 1000 in `f64` it prints as `0.8`, and `Entry` can still be compared.
   The price is that a number with more than three digits after the point is refused.
+
+### Tools: calls that come in pieces
+
+A client can offer *tools*: functions that it runs itself, each with a name, a sentence and a schema
+of its arguments. The model answers with a *call*, the client runs it and asks again, with the call and
+its result behind the conversation. `llmd` only carries all this. It runs nothing, keeps nothing from
+one question to the next, and does not look whether arguments make sense.
+
+**A question without tools is as before.** `chat::request` adds the key `tools` only if there are any,
+so the body is the same, byte for byte. `chat::Reader` is told whether the question had tools. If not,
+it does not look at calls, and an error stays an error.
+
+**To the server.** `Questions::add` checks the order and puts the messages together: `Asked` has the
+tools and the entries of the conversation. Three things in the body are worth knowing:
+
+- A call with the number 3 has the `id` `c3`, and its result names it. The number is the client's. The
+  server's own `id` is not kept: the next question has the whole conversation anyway.
+- A schema is read once to see that it is one JSON object, and then sent **as the client wrote it**.
+  Printed from the parsed form its keys would be sorted, and a model reads them in the order they have.
+- The tools stand after everything else, and the same tools and settings give the same text each time.
+
+**From the server.** A call comes in fragments, one event for a few letters:
+
+| Event | `index` | `name` | `arguments` | Kept for 0 | Kept for 1 |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 0 | `look` | | `look`, nothing | |
+| 2 | 0 | | `{"window":` | `look`, `{"window":` | |
+| 3 | 1 | `windows` | `{}` | the same | `windows`, `{}` |
+| 4 | 0 | | `"@abc1"}` | `look`, `{"window":"@abc1"}` | the same |
+| 5, the end | | | | becomes call 1 | becomes call 2 |
+
+`Reader::add_to_calls` puts them together by `index`. Each fragment gives a `Thinking`, because a long
+call has no text and the client would see no sign of life. The calls themselves are given at the end of
+the answer, after all its text. Only then it is known that they are whole.
+
+**A call that cannot be read** gives `BrokenCall` and then `End`, and none of the calls. The client can
+tell the model, which often does better the next time. That is so if a call has no name or no index,
+passes a limit (16 calls, 32 bytes for a name, 4 KiB for the arguments), or was cut by the end of the body or
+of the model's tokens.
+
+**An `error` in the stream is a broken call too, if the question had tools.** Some servers read the
+model's calls themselves. If they cannot, they send an error in a stream that began with `200`. Their
+words for it differ, so `llmd` does not look at them. It neither passes them on nor logs them. The
+price is that another error, such as a server without memory, also looks like a broken call. The
+client should therefore give up after a few in a row. A status other than 2xx, a lost connection
+and silence are failures as before.
+
+**What a model can do is in the file.** `ListDetails` gives `tools` and `called` of each entry. `llmd`
+only tells them. It does not refuse tools for an entry without `tools = true`, and neither key is in
+the [mark](#the-same-words-and-another-server), because the server is the same.
 
 ### A model without a name
 
@@ -352,8 +402,8 @@ workers.
 ## What the server may not do
 
 What comes from a server is not trusted. `chat::Reader` counts it: 256 KiB for a line
-and for an event, 1024 parts in an event, 32 MiB for one answer in all, and 256 KiB of
-text. The limit on parts is there because small pieces of JSON become much larger in
+and for an event, 1024 parts in an event, 32 MiB for one answer in all, 256 KiB of
+text, and the [limits of calls](#tools-calls-that-come-in-pieces). The limit on parts is there because small pieces of JSON become much larger in
 memory: 256 KiB of objects with one key each can take up to 33 MB. With the limit, the
 worst event took 1.9 MB on a 64-bit host. A list of models (`chat::ModelList`) has the
 same two limits, and the name from it at most 4096 bytes. Some servers answer with one JSON
@@ -368,6 +418,11 @@ and characters that cannot be seen.
 A redirect is not followed. A server in the list could otherwise send a question to one
 that is not in it.
 
+What a client sends has limits too. Tools, calls and results count in the same 256 KiB as the turns. A
+question has at most 16 tools and 128 calls, and a schema at most 1024 parts. Calls that wait for a
+client count in the 64 KiB of the pipe. Otherwise the 64 answers that nobody has read could hold twice
+as much.
+
 ## What it guarantees
 
 | Rule | Held by | Checked by |
@@ -376,7 +431,7 @@ that is not in it.
 | [AI1](../../invariants.md#19-models-assistant-round-1): the server that the person was told of | `is_at` in `questions.rs`, `Marks::of` in `marks.rs` | `a_changed_place_is_refused_before_anything_is_sent`, `another_server_behind_the_same_words_is_refused` |
 | [AI1](../../invariants.md#19-models-assistant-round-1): a client learns no address | `Marks::of` in `marks.rs` | `the_mark_says_nothing_of_the_address` |
 | [AI2](../../invariants.md#19-models-assistant-round-1): no `http` to other computers but 10.0.2.2 | `read_entry` in `models.rs` | `plain_http_is_for_this_machine_and_the_qemu_host` |
-| [AI4](../../invariants.md#19-models-assistant-round-1): no words in the log | `Running::line` in `questions.rs`; `worker.rs` logs nothing | `the_log_tells_how_an_answer_ended` |
+| [AI4](../../invariants.md#19-models-assistant-round-1): no words in the log | `Running::line` in `questions.rs`; `worker.rs` logs nothing; `Debug` of `chat::Entry` shows lengths | `the_log_tells_how_an_answer_ended`, `a_question_with_calls_and_results`, `debug_shows_no_words_of_a_question` |
 
 It does not guarantee that a stopped answer costs the server no more work. `llmd`
 closes the connection. What the server does then is its own matter.
@@ -427,7 +482,10 @@ with the port and the threads, has no host test. It ran in the `fude-net` boot o
 aarch64 on 24 December 2026, with the code of `f0c657ee`: pieces, two cancels with
 **Ctrl+C**, failures, the lines in the log, a changed place,
 the reason of an entry in the list, and two answers of one user with a third refused. The marks have
-run on the host only. `fude-net` also asks a model with all four settings.
+run on the host only. `fude-net` also asks a model with all four settings. Tools, one call
+and its result also ran in `kokoro-check` on x86 and aarch64 on 26 December 2026, with `llmfake`. On the host
+`a_call_and_its_result_go_round` in `llmfake/tests/llmd.rs` goes from the client's
+messages to the server and back, twice.
 
 **Further reading.**
 

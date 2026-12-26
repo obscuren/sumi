@@ -5,6 +5,9 @@ mockup 23. A fresh reader checked it against the code before §4.5 was rewritten
 Round 1 (the connection, `llmd`, `sumi-ai` and `ask`) is built since 2026-12-24. Of the rest, only the way
 windows describe themselves is begun.
 
+For a model that can call tools, the [design of 26 December 2026](2026-12-26-kokoro-tools-design.md) takes the place
+of what §4 says about sending windows with the question.
+
 The model service, `llmd`, was called `modeld` until 2026-12-24.
 
 **[decided]** is the owner's, from the talk of 2026-12-23 or the vision. **[proposed]** is a call made while

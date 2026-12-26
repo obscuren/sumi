@@ -8,24 +8,31 @@ use std::iter;
 use std::time::Duration;
 
 use sumi_abi::Error as Kernel;
-use sumi_proto::llm::{self as wire, Announced, Ask, List, Next, TURN_TEXT_MAX, Turn};
+use sumi_proto::llm::{
+    self as wire, Announced, Ask, CallResult, Called, List, ListDetails, ModelDetails, Next,
+    SCHEMA_MAX, TOOL_NAME_MAX, TOOL_TEXT_MAX, TURN_TEXT_MAX, Turn,
+};
 use sumi_proto::{
     ACCESS_DENIED, BUSY, CHANGED, HEADER_LEN, Header, NOT_FOUND, OK, Status, UNAVAILABLE,
-    from_error,
+    UNSUPPORTED, from_error,
 };
 
 use crate::stop::Held;
 use crate::{
-    Answer, Conversation, Error, Listing, Model, Models, Piece, Place, Result, Role, Stop, To,
-    check,
+    Answer, Conversation, Entry, Error, Listing, Model, Models, Piece, Place, Result, Role, Stop,
+    To, check,
 };
 
 /// How long the service may take to answer anything but [`Next`]. It does so at once, so this
 /// is only for one that hangs.
 const LIMIT: Duration = Duration::from_secs(10);
 
-/// The longest request: a turn full of text, after its role, `more` and the length of the text.
-const REQUEST_MAX: usize = HEADER_LEN + 4 + TURN_TEXT_MAX;
+/// The longest request: a result full of text, after its number, `more` and the length of the text. A
+/// turn has a role in the place of the number, which is shorter.
+const REQUEST_MAX: usize = HEADER_LEN + 5 + TURN_TEXT_MAX;
+// A tool has three texts, each after its length. A call is shorter than a piece of an answer.
+const _: () = assert!(6 + TOOL_NAME_MAX + TOOL_TEXT_MAX + SCHEMA_MAX <= TURN_TEXT_MAX);
+const _: () = assert!(8 + TOOL_NAME_MAX + wire::ARGUMENTS_MAX <= TURN_TEXT_MAX);
 
 const PEER_CLOSED: Status = from_error(Kernel::PeerClosed);
 const TIMED_OUT: Status = from_error(Kernel::TimedOut);
@@ -140,12 +147,34 @@ fn list(link: &mut impl Link) -> Result<Listing> {
         },
         default: m.default,
         mark: m.mark,
+        tools: false,
+        called: None,
     };
+    let mut models: Vec<_> = list.models.into_iter().map(model).collect();
+    for details in details(link)? {
+        // The list can have changed in between. A question to `To::Announced` goes nowhere then.
+        if let Some(model) = models.iter_mut().find(|m| m.name == details.name) {
+            model.tools = details.tools;
+            model.called = details.called;
+        }
+    }
     Ok(Listing {
-        models: list.models.into_iter().map(model).collect(),
+        models,
         unusable: list.unusable.into_iter().map(|u| (u.name, u.why)).collect(),
         trouble: list.trouble,
     })
+}
+
+/// What else there is to know of the models. A service from before there were tools has nothing.
+fn details(link: &mut impl Link) -> Result<Vec<wire::Details>> {
+    let mut request = [0; HEADER_LEN];
+    let n = ListDetails.encode(&mut request).map_err(unwritten)?;
+    let reply = call(link, &mut request[..n], Some(LIMIT))?;
+    if status(&reply)? == UNSUPPORTED {
+        return Ok(Vec::new());
+    }
+    accepted(&reply)?;
+    Ok(ModelDetails::decode(&reply).map_err(unread)?.0)
 }
 
 /// Sends the question. The answer keeps the connection.
@@ -159,10 +188,27 @@ fn ask(
     let mut send =
         |request: &mut [u8]| call(&mut link, request, Some(LIMIT)).map_err(|why| stop.reason(why));
     let mut request = vec![0; REQUEST_MAX];
-    for (role, text) in conversation.turns() {
-        for turn in parts(role, text) {
-            let n = turn.encode(&mut request).map_err(unwritten)?;
-            accepted(&send(&mut request[..n])?)?;
+    let mut part = |encode: &dyn Fn(&mut [u8]) -> std::result::Result<usize, Status>| {
+        let n = encode(&mut request).map_err(unwritten)?;
+        accepted(&send(&mut request[..n])?)
+    };
+    for tool in conversation.offered().list() {
+        part(&|request| tool.encode(request))?;
+    }
+    for entry in conversation.entries() {
+        match entry {
+            Entry::Said(role, text) => {
+                parts(role, text).try_for_each(|turn| part(&|request| turn.encode(request)))?;
+            }
+            Entry::Calls(calls) => {
+                let mut calls = calls.iter().cloned().map(Called);
+                calls.try_for_each(|call| part(&|request| call.encode(request)))?;
+            }
+            Entry::Result(number, text) => cut(text).try_for_each(|(text, more)| {
+                let text = text.into();
+                let result = CallResult { number, more, text };
+                part(&|request| result.encode(request))
+            })?,
         }
     }
     let named = Ask {
@@ -217,17 +263,22 @@ fn call(link: &mut impl Link, request: &mut [u8], limit: Option<Duration>) -> Re
 
 /// A turn as the messages that carry it: one, or as many as its text needs.
 fn parts(role: Role, text: &str) -> impl Iterator<Item = Turn> {
+    cut(text).map(move |(text, more)| Turn {
+        role,
+        more,
+        text: text.into(),
+    })
+}
+
+/// A text as parts that each fit one message, and whether another one follows. There is at least one.
+fn cut(text: &str) -> impl Iterator<Item = (&str, bool)> {
     let mut rest = Some(text);
     iter::from_fn(move || {
         let text = rest.take()?;
         let (part, after) = text.split_at(text.floor_char_boundary(TURN_TEXT_MAX));
         let more = !after.is_empty();
         rest = more.then_some(after);
-        Some(Turn {
-            role,
-            more,
-            text: part.into(),
-        })
+        Some((part, more))
     })
 }
 
@@ -239,6 +290,8 @@ fn read_piece(reply: &[u8]) -> Result<Piece> {
         wire::Piece::Thinking => Ok(Piece::Thinking),
         wire::Piece::End { cut_short } => Ok(Piece::End { cut_short }),
         wire::Piece::Failed(why) => Err(Error::Failed(why)),
+        wire::Piece::Call(call) => Ok(Piece::Call(call)),
+        wire::Piece::BrokenCall => Ok(Piece::BrokenCall),
     }
 }
 
@@ -286,7 +339,7 @@ fn unread(_: Status) -> Error {
     Error::Failed("the model service sent something that cannot be read".into())
 }
 
-/// For a request that does not fit its message, which [`check`] and [`parts`] rule out.
+/// For a request that does not fit its message, which [`check`] and [`cut`] rule out.
 fn unwritten(_: Status) -> Error {
     Error::Failed("the question cannot be sent".into())
 }
@@ -384,9 +437,14 @@ mod tests {
     use std::thread;
 
     use sumi_proto::BAD_MESSAGE;
-    use sumi_proto::llm::{ASK, LIST, NAME_MAX, NEXT, TURN, WHY_MAX};
+    use sumi_proto::UNSUPPORTED;
+    use sumi_proto::llm::{
+        ASK, CALLED, CallResult, Called, DETAILS, Details, LIST, ListDetails, ModelDetails,
+        NAME_MAX, NEXT, RESULT, TOOL, TURN, Tool, WHY_MAX,
+    };
 
     use super::*;
+    use crate::{Call, Tools};
 
     /// What a [`Script`] was sent, and whether it was closed. The test keeps one too.
     #[derive(Default)]
@@ -447,6 +505,11 @@ mod tests {
             .encode(&mut reply)
             .unwrap();
         reply
+    }
+
+    /// The reply of a service that knows no tools.
+    fn no_details() -> Vec<u8> {
+        bare(DETAILS, UNSUPPORTED)
     }
 
     fn piece(piece: &wire::Piece) -> Vec<u8> {
@@ -591,6 +654,112 @@ mod tests {
     }
 
     #[test]
+    fn tools_go_first_and_results_after_their_calls() {
+        let calls = [1, 2].map(|number| Call {
+            number,
+            name: "windows".into(),
+            arguments: "{}".into(),
+        });
+        let mut conversation = question("why");
+        conversation.offer(Tools::WINDOWS | Tools::LOOK);
+        conversation.calls("", calls.to_vec());
+        let long = "a".repeat(TURN_TEXT_MAX + 1);
+        conversation.result(1, &long);
+        conversation.result(2, "no");
+
+        let ordinals = [
+            TOOL, TOOL, TURN, TURN, CALLED, CALLED, RESULT, RESULT, RESULT, ASK,
+        ];
+        let mut replies: Vec<_> = ordinals.map(|ordinal| bare(ordinal, OK)).into();
+        replies.push(piece(&wire::Piece::Call(calls[0].clone())));
+        replies.push(piece(&wire::Piece::BrokenCall));
+        let (link, seen) = script(replies);
+        let mut answer = ask(link, To::Default, &conversation, &Stop::new()).unwrap();
+        let sent = seen.sent();
+        let number = |(sent, _): &(Vec<u8>, _)| Header::decode(sent).unwrap().ordinal;
+        assert_eq!(sent.iter().map(number).collect::<Vec<_>>(), ordinals);
+        let tools = (Tools::WINDOWS | Tools::LOOK).list();
+        for (tool, (sent, _)) in tools.iter().zip(&sent) {
+            assert_eq!(Tool::decode(sent).as_ref(), Ok(tool));
+        }
+        for (call, (sent, _)) in calls.iter().zip(&sent[4..]) {
+            assert_eq!(Called::decode(sent), Ok(Called(call.clone())));
+        }
+        let results: Vec<_> = sent[6..9]
+            .iter()
+            .map(|(sent, _)| CallResult::decode(sent).unwrap())
+            .map(|r| (r.number, r.more, r.text.len()))
+            .collect();
+        assert_eq!(
+            results,
+            [(1, true, TURN_TEXT_MAX), (1, false, 1), (2, false, 2)]
+        );
+
+        assert_eq!(answer.next(), Some(Ok(Piece::Call(calls[0].clone()))));
+        assert_eq!(answer.next(), Some(Ok(Piece::BrokenCall)));
+    }
+
+    #[test]
+    fn the_list_says_which_models_have_tools() {
+        let model = |name: &str| wire::Model {
+            name: name.into(),
+            place: "My Mac".into(),
+            here: false,
+            default: false,
+            mark: 7,
+        };
+        let listed = models(vec![model("a"), model("b"), model("c")]);
+        let details = |name: &str, tools, called: Option<&str>| Details {
+            name: name.into(),
+            tools,
+            called: called.map(str::to_owned),
+        };
+        let mut reply = vec![0; 4096];
+        // In any order, and also for one that is not in the list any more.
+        let n = ModelDetails(vec![
+            details("gone", true, None),
+            details("b", false, Some("B 2")),
+            details("a", true, None),
+        ])
+        .encode(&mut reply)
+        .unwrap();
+        reply.truncate(n);
+        let (mut link, seen) = script([listed.clone(), reply]);
+        let list = list(&mut link).unwrap();
+        let told: Vec<_> = list
+            .models
+            .iter()
+            .map(|m| (m.name.as_str(), m.tools(), m.called()))
+            .collect();
+        assert_eq!(
+            told,
+            [
+                ("a", true, None),
+                ("b", false, Some("B 2")),
+                ("c", false, None)
+            ]
+        );
+        let sent = seen.sent();
+        assert_eq!(ListDetails::decode(&sent[1].0), Ok(ListDetails));
+        assert!(sent.iter().all(|(_, limit)| limit.is_some()));
+
+        // A service from before there were tools.
+        let (mut link, _) = script([listed.clone(), no_details()]);
+        let list = super::list(&mut link).unwrap();
+        assert_eq!(list.models.len(), 3);
+        assert!(
+            list.models
+                .iter()
+                .all(|m| !m.tools() && m.called().is_none())
+        );
+        // Any other trouble is one.
+        let (mut link, _) = script([listed.clone(), bare(DETAILS, BUSY)]);
+        assert_eq!(super::list(&mut link), Err(Error::Busy));
+        let (mut link, _) = script([listed]);
+        assert_eq!(super::list(&mut link), Err(Error::Gone));
+    }
+
+    #[test]
     fn no_name_asks_for_the_default() {
         let (link, seen) = script([bare(TURN, OK), bare(ASK, OK)]);
         let _answer = ask(link, To::Default, &question("why"), &Stop::new()).unwrap();
@@ -710,22 +879,29 @@ mod tests {
             default,
             mark,
         };
-        let (mut link, seen) = script([models(vec![
-            model("mac", "My Mac", false, true, 7),
-            model("small", "Sumi", true, false, u64::MAX),
-        ])]);
+        let (mut link, seen) = script([
+            models(vec![
+                model("mac", "My Mac", false, true, 7),
+                model("small", "Sumi", true, false, u64::MAX),
+            ]),
+            no_details(),
+        ]);
         let expected = vec![
             Model {
                 name: "mac".into(),
                 place: Place::Another("My Mac".into()),
                 default: true,
                 mark: 7,
+                tools: false,
+                called: None,
             },
             Model {
                 name: "small".into(),
                 place: Place::ThisComputer("Sumi".into()),
                 default: false,
                 mark: u64::MAX,
+                tools: false,
+                called: None,
             },
         ];
         assert_eq!(list(&mut link).unwrap().models, expected);
@@ -750,7 +926,7 @@ mod tests {
         };
         let n = sent.encode(&mut reply).unwrap();
         reply.truncate(n);
-        let (mut link, _) = script([reply]);
+        let (mut link, _) = script([reply, no_details()]);
         let expected = Listing {
             models: vec![],
             unusable: vec![("bad".into(), "bad: address is missing".into())],
@@ -791,13 +967,16 @@ mod tests {
     #[test]
     fn an_announced_model_carries_its_mark() {
         let listed = |mark| {
-            let (mut link, _) = script([models(vec![wire::Model {
-                name: "mac".into(),
-                place: "My Mac".into(),
-                here: false,
-                default: true,
-                mark,
-            }])]);
+            let (mut link, _) = script([
+                models(vec![wire::Model {
+                    name: "mac".into(),
+                    place: "My Mac".into(),
+                    here: false,
+                    default: true,
+                    mark,
+                }]),
+                no_details(),
+            ]);
             list(&mut link).unwrap().models.remove(0)
         };
         let (old, new) = (listed(7), listed(8));
@@ -811,13 +990,16 @@ mod tests {
 
     #[test]
     fn a_model_on_this_computer_carries_its_name() {
-        let (mut link, _) = script([models(vec![wire::Model {
-            name: "small".into(),
-            place: "Sumi".into(),
-            here: true,
-            default: false,
-            mark: 7,
-        }])]);
+        let (mut link, _) = script([
+            models(vec![wire::Model {
+                name: "small".into(),
+                place: "Sumi".into(),
+                here: true,
+                default: false,
+                mark: 7,
+            }]),
+            no_details(),
+        ]);
         let listed = list(&mut link).unwrap().models;
         assert_eq!(listed[0].place, Place::ThisComputer("Sumi".into()));
         let sent = sent_for(To::Announced(&listed[0]));

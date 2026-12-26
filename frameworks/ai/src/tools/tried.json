@@ -1,0 +1,259 @@
+[
+ {
+  "type": "function",
+  "function": {
+   "name": "windows",
+   "description": "Lists the open windows with their names, and says which one is in front and what is selected.",
+   "parameters": {
+    "type": "object",
+    "properties": {},
+    "required": [],
+    "additionalProperties": false
+   }
+  }
+ },
+ {
+  "type": "function",
+  "function": {
+   "name": "look",
+   "description": "Shows what is in one window: its tables with their columns and first rows, what is selected, its text, and its commands.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "window": {
+      "type": "string",
+      "description": "The window's name, such as @abc1."
+     }
+    },
+    "required": [
+     "window"
+    ],
+    "additionalProperties": false
+   }
+  }
+ },
+ {
+  "type": "function",
+  "function": {
+   "name": "find",
+   "description": "Finds rows in a table, in what a command that reads gives, or in kept rows. It goes through all rows, also those out of view. One call can do all at once: filter by several columns, group, add up, sort and keep. Numbers and amounts are compared by their worth, not as text.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "in": {
+      "type": "string",
+      "description": "The name of the table, of the command, or of kept rows, such as @rows1."
+     },
+     "where": {
+      "type": "array",
+      "maxItems": 4,
+      "description": "All of these must hold. For one value or another, make two calls.",
+      "items": {
+       "type": "object",
+       "required": [
+        "column",
+        "test",
+        "value"
+       ],
+       "additionalProperties": false,
+       "properties": {
+        "column": {
+         "type": "string",
+         "description": "The column's title."
+        },
+        "test": {
+         "type": "string",
+         "description": "How to compare.",
+         "enum": [
+          "is",
+          "contains",
+          "above",
+          "at_least",
+          "below",
+          "at_most"
+         ]
+        },
+        "value": {
+         "type": "string",
+         "description": "The text, or the number such as 200 or 1310.50."
+        }
+       }
+      }
+     },
+     "sort": {
+      "type": "string",
+      "description": "The column to sort by."
+     },
+     "down": {
+      "type": "boolean",
+      "description": "true: the largest first."
+     },
+     "group": {
+      "type": "string",
+      "description": "A column: gives one row for each different value in it, with the number of rows. These rows are always kept."
+     },
+     "of": {
+      "type": "string",
+      "description": "With group: a column of numbers or amounts, gives its sum, smallest and largest for each group. For all rows found together, those of amounts always stand in the result. Groups can be sorted by \"sum\", \"smallest\", \"largest\" or \"rows\"."
+     },
+     "first": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 50,
+      "description": "How many rows to show, 10 if left out."
+     },
+     "skip": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "How many rows to leave out before them."
+     },
+     "with": {
+      "type": "object",
+      "description": "The arguments, if it is a command."
+     },
+     "keep": {
+      "type": "boolean",
+      "description": "true: keeps all rows found under a name, for save or another find."
+     }
+    },
+    "required": [
+     "in"
+    ],
+    "additionalProperties": false
+   }
+  }
+ },
+ {
+  "type": "function",
+  "function": {
+   "name": "act",
+   "description": "Does a command of an app. If it changes something, the person is asked first.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "command": {
+      "type": "string",
+      "description": "The command's name, such as @abc2."
+     },
+     "things": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "description": "The names of the things to do it to."
+     },
+     "with": {
+      "type": "object",
+      "description": "The command's arguments."
+     }
+    },
+    "required": [
+     "command"
+    ],
+    "additionalProperties": false
+   }
+  }
+ },
+ {
+  "type": "function",
+  "function": {
+   "name": "save",
+   "description": "Offers to write kept rows into a new file in documents. The person is asked first.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "rows": {
+      "type": "string",
+      "description": "The name of the kept rows, such as @rows1."
+     },
+     "columns": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "description": "The titles of the columns, in order."
+     },
+     "name": {
+      "type": "string",
+      "description": "The file's name, without its ending."
+     },
+     "kind": {
+      "type": "string",
+      "description": "The kind of file. xlsx is for Excel.",
+      "enum": [
+       "csv",
+       "xlsx"
+      ]
+     }
+    },
+    "required": [
+     "rows",
+     "columns",
+     "name",
+     "kind"
+    ],
+    "additionalProperties": false
+   }
+  }
+ },
+ {
+  "type": "function",
+  "function": {
+   "name": "weather",
+   "description": "The weather now and in the next days. Sends the place to open-meteo.com.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "place": {
+      "type": "string",
+      "description": "Only the name of the place."
+     }
+    },
+    "required": [
+     "place"
+    ],
+    "additionalProperties": false
+   }
+  }
+ },
+ {
+  "type": "function",
+  "function": {
+   "name": "lookup",
+   "description": "Searches Wikipedia. Sends the words to it.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "words": {
+      "type": "string",
+      "description": "The words to search for."
+     }
+    },
+    "required": [
+     "words"
+    ],
+    "additionalProperties": false
+   }
+  }
+ },
+ {
+  "type": "function",
+  "function": {
+   "name": "page",
+   "description": "Reads one web page as plain text. Sends the address to its website.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "address": {
+      "type": "string",
+      "description": "The whole address, with https://."
+     }
+    },
+    "required": [
+     "address"
+    ],
+    "additionalProperties": false
+   }
+  }
+ }
+]

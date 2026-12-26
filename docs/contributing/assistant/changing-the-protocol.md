@@ -36,14 +36,15 @@ the change through every part that carries it.
 From the repository root, with the pinned toolchain and cached dependencies:
 
 ```sh
-cargo test --locked --offline -p sumi-proto model
+cargo test --locked --offline -p sumi-proto llm
 cargo test --locked --offline --manifest-path user-std/Cargo.toml -p llmd \
     a_question_and_its_answer
 ```
 
-The first runs the tests of the codec whose names have `model` in them, such as
-`model_ordinals_are_unique`: the numbers `0x1a00` to `0x1a0f` are in no other file of
-the crate. The second sends `Turn`, `Ask` and `Next` through `Questions`, the part of
+The first runs the tests of the codec. `the_numbers_are_pinned` has the number and the bytes of
+each message that tools need, and `model_fixed_bytes` those of the others. The numbers `0x1a00` to
+`0x1a0f` are in no other file of the crate: `cargo test --locked --offline -p sumi-proto
+model_ordinals_are_unique` checks that. The second sends `Turn`, `Ask` and `Next` through `Questions`, the part of
 `llmd` that decides.
 
 ## Find the owner
@@ -81,6 +82,8 @@ the crate. The second sends `Turn`, `Ask` and `Next` through `Questions`, the pa
   you have decided.
 - **A stopped answer never keeps its user waiting,** but it keeps its place among the four
   until its worker has ended. The memory limit in `services-system.conf` counts on that.
+- **No `Debug` shows words** of a call or a result. The derived one would, so `Tool`, `Call` and
+  `CallResult` have their own, which gives lengths (`debug_shows_no_words_of_a_call`).
 - **Every size has a limit** before memory is used for it, and a limit of the protocol
   is in `llm.rs`.
 
@@ -90,17 +93,22 @@ the crate. The second sends `Turn`, `Ask` and `Next` through `Questions`, the pa
    older `llmd` answers it with `UNSUPPORTED`, and the question goes on. So a client
    can try it and do without.
 2. **A new kind of `Piece`** gets the next number of the first byte. An older client
-   refuses the whole piece. So `llmd` sends it only to a client that asked for it with
-   a new request. Do not send it in reply to today's `Next`.
+   refuses the whole piece. So `llmd` sends it only to a client that has shown, with a new
+   request, that it knows it. The kinds 4 and 5, `Call` and `BrokenCall`, are the example:
+   they go only to a client that sent a `Tool` in the same question. Every other client gets
+   the first four kinds, with the bytes that they always had
+   (`older_pieces_keep_their_bytes`).
 3. **Do not change a message that is there.** A new field at its end is refused by the
-   old codec. Make a new request. `Models` and `Ask` did change in place, twice on 24 December
+   old codec. Make a new request, as `ListDetails` is one for what `Models` has no room for.
+   `Models` and `Ask` did change in place, twice on 24 December
    2026. Nothing outside this repository uses them.
 4. Write the codec and its tests in `sumi-proto`: a message at its limit, one past it,
    and one cut at every byte.
 5. Write the order and the refusals in the text at the top of `llm.rs`. Then add a
    test in `questions.rs` that fails, and the code.
-6. Give `sumi-ai` a function, and `Fake` the same answer. `Piece` and `Error` are
-   `#[non_exhaustive]`, so a new kind does not break a program.
+6. Give `sumi-ai` a function, and `Fake` the same answer. `Piece` and `Error` of `sumi-ai` are
+   `#[non_exhaustive]`, so a new kind does not break a program. `Piece` of `sumi-proto` is not:
+   `sumi-ai` does not build until `read_piece` in `service.rs` handles the new kind.
 7. Update the [protocol's
    reference](../../reference/assistant/model-service-protocol.md) and, if a person sees
    a difference, the pages for users and administrators.

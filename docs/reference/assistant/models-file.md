@@ -65,6 +65,8 @@ In each `[model.NAME]`:
 | `temperature` | number | Optional. 0 to 2, with at most 3 digits after the point. |
 | `top_p` | number | Optional. Above 0 and up to 1, with at most 3 digits after the point. |
 | `top_k` | whole number | Optional. 1 to 1000. |
+| `tools` | true or false | Optional, `false` if absent. The model and its server can call tools. [What the model is](#what-the-model-is). |
+| `called` | text | Optional. What the model is, for a person, such as `Qwen3.8 27B`. 1 to 64 letters, not only spaces, and only characters that can be seen. |
 
 **There is no key for a password or an API key.** Any other key is an error, so that
 nobody believes that one in this file is used, or safe: everyone can read the file.
@@ -112,7 +114,7 @@ choose them or ask for others.
 | `temperature`, `top_p`, `top_k` | The same name |
 
 A key that is absent is not sent, and the server decides. Without all four a request has
-only `model`, `messages`, `stream` and `max_tokens`.
+only `model`, `messages`, `stream` and `max_tokens`, and `tools` if the program that asks offers some.
 
 A number is sent in one form, however the file writes it: `0.80` as `0.8`, and a
 `temperature` or `top_p` of `1` as `1.0`.
@@ -122,6 +124,17 @@ There is no `high`. Some models know no such word for the effort and stop at it.
 can ignore it, or refuse the question.
 
 `ask -l` does not show the values. A changed value counts from the next question on.
+
+## What the model is
+
+`tools` and `called` are for the programs that ask. `llmd` tells them to each one that wants to know
+([`ListDetails`](model-service-protocol.md#modeldetails)), and adds neither to a request.
+A program can use `called` in the text that it sends to the model.
+
+**`tools` turns nothing on or off in `llmd`.** `llmd` does not try out whether it is true, and does not
+refuse the tools of a program that offers some to a model without it. The program has to look.
+
+`ask` offers no tools, and `ask -l` shows neither key.
 
 ## Shown as this computer
 
@@ -138,7 +151,8 @@ under way is not changed.
 If `place`, `address` or `model` of an entry changes after a person was told where a question
 goes, and before it is sent, `llmd` refuses that question. Only the meaning counts: another order of
 the keys, a comment or a `/` at the end of `address` is no change. Capital letters in the host's name
-are one. `effort`, `temperature`, `top_p` and `top_k` are no such change: the server is the same.
+are one. `effort`, `temperature`, `top_p`, `top_k`, `tools` and `called` are no such change: the server is
+the same.
 
 - **No file:** there are no models. This is no error.
 - **The file cannot be read as a whole:** there are no models. `ask -l`, and whoever asks
@@ -155,6 +169,7 @@ are one. `effort`, `temperature`, `top_p` and `top_k` are no such change: the se
 | Models that can be used | 32 |
 | `NAME` | 32 bytes |
 | `place` | 64 bytes |
+| `called` | 64 letters |
 
 ## Messages
 
@@ -199,12 +214,15 @@ An entry. All start with `NAME: `.
 | `KEY is missing` | It is absent or empty |
 | `model is empty` | Leave the line out, or write the server's name of the model |
 | `KEY is not a text` | It is something else, such as `1`. A text without quotes is an [error of form](#messages), and stops every model. |
-| `plain_http is neither true nor false` | `true` and `false` have no quotes |
+| `plain_http is neither true nor false`, `tools is neither true nor false` | `true` and `false` have no quotes |
 | `line N has a key that is not known` | |
 | `it is not a table of keys` | |
 | `kind can only be chat-completions` | |
 | `place is longer than 64 bytes` | |
 | `place has characters that cannot be shown` | |
+| `called is empty` | Also if it has only spaces. Leave the line out, or write what the model is. |
+| `called is longer than 64 letters` | |
+| `called has characters that cannot be shown` | |
 | `address cannot have a ? or a #` | |
 | `address is not an http:// or https:// address that can be used` | |
 | `an http address needs plain_http = true` | The address may be `http`, but nobody allowed it |
@@ -231,4 +249,5 @@ an `http` address that is refused, also in `ask -l`. The file was changed while 
 the next request got the new list. The messages about the
 whole file and the default have run on the host only. The four keys of [how the model
 answers](#how-the-model-answers) came later: `unnamed` has them, and on 26 December 2026 the
-`fude-net` boot on aarch64 sent all four. Their refusals have run on the host only.
+`fude-net` boot on aarch64 sent all four. Their refusals have run on the host only, and so has `called`.
+`tools = true` was used in `kokoro-check` on x86 and aarch64 on 26 December 2026.

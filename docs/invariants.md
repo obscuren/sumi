@@ -4,7 +4,7 @@ See [ARM platform invariants](arm64.md#platform-invariants) for the correspondin
 
 The rules that must always hold for Sumi to be correct and safe, in one place. Each entry is meant to be read on its own: it says the rule in plain words, why it matters, where the code enforces it and what checks it. You should not need to open another file to understand an entry; open the code only to verify it.
 
-**As of 25 December 2026** · How the clock's rate is found (X12): host tests, and two kernel tests on x86, which passed that day. Assistant round 2, Kokoro's window (AI6 in section 19): host tests, and `kokoro-check` on x86 and aarch64, which passed that day: Kokoro opened from the launcher, read what is in the terminal's window, looked again when it came back to the front, and closed. Then a question to `llmfake` was asked in its panel. Assistant round 1, language models (AI1 to AI5 in section 19, with changes to D7j, NET14 and K-R6): its host tests pass, and its steps in the `fude-net`, `graphical` and login boots passed on x86 and aarch64 on 24 December 2026 (`e751a628`), and those of `ask -c` on 25 December 2026. The change after them, with which `llmd` refuses a changed place and tells why a model cannot be used, passed its own steps in the `fude-net` boot on both, that day too (`f0c657ee`). In a trial that day `ask` got answers from a real model on the Mac, on both. No real server on the internet was asked. Phase 12 part B, TLS: whom programs trust (NET12, NET13), who has the certificates (NET14, N2, F1), ring (T11) and TCP on `lo` (NET6). Its host tests pass, and its steps in the login and `fude-net` boots passed on x86 and aarch64 on 23 December 2026; no real website was contacted. The change to TCP on `lo` and `write_vectored` on a `TcpStream` were in those runs too. Phase 12 part A, the kernel's wall clock (X11, with changes to B3, B14, N10, A8, D7j, K-C1, K-R3, K-R4 and NET7): its host tests, its kernel tests and its steps in the boots passed on both architectures that day too (X11 says what has no check). Before that: phase 11 networking, milestones 1 to 5 (the owner's check against the internet is still open). Milestone 5: Rust's `std::net` over `netd` (T2, NET4), sockets that several threads share (NET6), the kernel's `stream_peek` (C6, L7, M7), and `nc` and `fetch` moved onto `std::net`. Its guest checks (`stdnet` in the login boot) and the kernel tests passed on x86 and aarch64 (`4ad9f760`), and again with KuraFS Stage 7 merged in (`aaa8a993`). Milestone 4 was merged into main that day: the tools `net`, `ifconfig`, `ping`, `host`, `nc` and `fetch`, rulings R2, R3, R5, R7 and R8 (NET5, NET8, NET10, D7j), Fude's `only net` (N2), the network card of the aarch64 machine (V5) and `netd` finding next hops itself (NET11). Its guest checks passed on x86 and on aarch64 with the card, before its fix wave and before NET11, and again on both with the milestone's final code (`9c132226`, 22 December 2026); each entry's status says what it covers. Milestones 1 to 3 (the `virtio-net` driver, `netd` and `dnsd`, §18, with the kernel's one-way streams, `stream_info` and `handle_info`, C6, C7, H9; NET9 for `dnsd`), with milestone 2's fix wave (Task 11) and milestone 3's (Task 10), and rulings R1, R4, R6 and R9. The guest checks of milestones 2 and 3 (`netcheck` and `dnscheck` in the login boot) passed; milestone 3's ran before its fix wave, whose program changes ran in no guest boot of milestone 3, by the owner's choice, and first ran in milestone 4's (NET9 says which paths have not). Networking has a documentation subsystem (`docs/subsystems/networking/`). Main's stabilisation S1–S3 and its KuraFS recovery documentation were merged in before milestone 3 closed. Before that: Kura Stage 6 merged into main (6F–6M; what it left is the Stage 6 plan's "Moved to Stage 7"; no guest suite ran on the merged tree, by the owner's choice), on top of Kura Stage 5 and shutdown. The local `run` profile starts graphical login. `run --console` and the normal boot checks use the console profile. Both use a single early boot module and a sealed `sys` volume. The desktop has a separate [release review](desktop-release.md).
+**As of 26 December 2026** · Assistant round 2, a model that asks for what it needs (AI1, AI4, AI6 and AI7 in section 19, D7u): host tests, and the last step of `kokoro-check` on x86 and aarch64, which passed that day: `llmfake` asked which windows are open, got the names and answered. Only the disk of that check has a model that is set up for it. How the clock's rate is found (X12): host tests, and two kernel tests on x86, which passed that day. Assistant round 2, Kokoro's window (AI6 in section 19): host tests, and `kokoro-check` on x86 and aarch64, which passed that day: Kokoro opened from the launcher, read what is in the terminal's window, looked again when it came back to the front, and closed. Then a question to `llmfake` was asked in its panel. Assistant round 1, language models (AI1 to AI5 in section 19, with changes to D7j, NET14 and K-R6): its host tests pass, and its steps in the `fude-net`, `graphical` and login boots passed on x86 and aarch64 on 24 December 2026 (`e751a628`), and those of `ask -c` on 25 December 2026. The change after them, with which `llmd` refuses a changed place and tells why a model cannot be used, passed its own steps in the `fude-net` boot on both, that day too (`f0c657ee`). In a trial that day `ask` got answers from a real model on the Mac, on both. No real server on the internet was asked. Phase 12 part B, TLS: whom programs trust (NET12, NET13), who has the certificates (NET14, N2, F1), ring (T11) and TCP on `lo` (NET6). Its host tests pass, and its steps in the login and `fude-net` boots passed on x86 and aarch64 on 23 December 2026; no real website was contacted. The change to TCP on `lo` and `write_vectored` on a `TcpStream` were in those runs too. Phase 12 part A, the kernel's wall clock (X11, with changes to B3, B14, N10, A8, D7j, K-C1, K-R3, K-R4 and NET7): its host tests, its kernel tests and its steps in the boots passed on both architectures that day too (X11 says what has no check). Before that: phase 11 networking, milestones 1 to 5 (the owner's check against the internet is still open). Milestone 5: Rust's `std::net` over `netd` (T2, NET4), sockets that several threads share (NET6), the kernel's `stream_peek` (C6, L7, M7), and `nc` and `fetch` moved onto `std::net`. Its guest checks (`stdnet` in the login boot) and the kernel tests passed on x86 and aarch64 (`4ad9f760`), and again with KuraFS Stage 7 merged in (`aaa8a993`). Milestone 4 was merged into main that day: the tools `net`, `ifconfig`, `ping`, `host`, `nc` and `fetch`, rulings R2, R3, R5, R7 and R8 (NET5, NET8, NET10, D7j), Fude's `only net` (N2), the network card of the aarch64 machine (V5) and `netd` finding next hops itself (NET11). Its guest checks passed on x86 and on aarch64 with the card, before its fix wave and before NET11, and again on both with the milestone's final code (`9c132226`, 22 December 2026); each entry's status says what it covers. Milestones 1 to 3 (the `virtio-net` driver, `netd` and `dnsd`, §18, with the kernel's one-way streams, `stream_info` and `handle_info`, C6, C7, H9; NET9 for `dnsd`), with milestone 2's fix wave (Task 11) and milestone 3's (Task 10), and rulings R1, R4, R6 and R9. The guest checks of milestones 2 and 3 (`netcheck` and `dnscheck` in the login boot) passed; milestone 3's ran before its fix wave, whose program changes ran in no guest boot of milestone 3, by the owner's choice, and first ran in milestone 4's (NET9 says which paths have not). Networking has a documentation subsystem (`docs/subsystems/networking/`). Main's stabilisation S1–S3 and its KuraFS recovery documentation were merged in before milestone 3 closed. Before that: Kura Stage 6 merged into main (6F–6M; what it left is the Stage 6 plan's "Moved to Stage 7"; no guest suite ran on the merged tree, by the owner's choice), on top of Kura Stage 5 and shutdown. The local `run` profile starts graphical login. `run --console` and the normal boot checks use the console profile. Both use a single early boot module and a sealed `sys` volume. The desktop has a separate [release review](desktop-release.md).
 
 **Running the checks.** Host tests (the `crates/sumi-*` and xtask) run with `cargo test`, never `cargo test --workspace`. `cargo xtask test` runs them and then every ktest and boot in QEMU: since `2376f42` its boots run in parallel, at most 3 at once (`--jobs <n>`; `--jobs 1` runs them one after another), each reporting its time. The three host failures recorded on `cecb03fc` were `sumi-config`'s `consoles_fit_the_memory` and `desktop_is_optional_and_only_windowd_keeps_registration` (the K2 panel quota and scripted desktop floor), and xtask's `no_uid_gates` (N10; KuraFS stored record ownership). The housekeeping changes passed these checks and both standard per-architecture suites ([23 December evidence](engineering/networking/guest-network-checks.md#housekeeping-23-december-2026)). `cargo xtask test --all-arch` runs both targets and the additional architecture checks. `cargo xtask test --boots` runs the boots without the host tests. One ktest runs alone with `cargo xtask ktest <name>`, and `--repeat <n>` runs it n times in one boot, which is how the race tests named below were repeated.
 
@@ -2849,7 +2849,9 @@ was before that: once for the list and once for a window in each time in front, 
 `a_window_that_is_refused_for_now_is_read_once_more`,
 `the_list_and_the_window_each_have_one_more_look`,
 `no_second_look_takes_away_what_came_of_a_question`,
-`no_second_look_at_a_window_takes_away_what_came_of_a_question`). On 25 December 2026 `kokoro-check` passed on x86
+`no_second_look_at_a_window_takes_away_what_came_of_a_question`). A step of a model with tools
+asks for the list too (AI6). Behind another window it waits for the next time in front, and in front it asks
+three times at most, a second apart (`a_desktop_that_is_never_ready_is_given_up`). On 25 December 2026 `kokoro-check` passed on x86
 and aarch64: Kokoro read the terminal's window there, each time at the first look. So no guest has shown a second look.
 
 **D7w. A program that starts has 8 seconds to be ready, and they count only while the desktop is on the screen.**
@@ -6258,6 +6260,9 @@ and aarch64, with the code of `e751a628`: part 10 of `FUDE` in `xtask/src/net_to
 second answer for a user came later that day. The steps `n54.out` to `n63.out` of `FUDE` showed
 them on both, with the code of `f0c657ee`. AI6 is from round 2: Kokoro's window, `user-std/kokoro`,
 which in a guest has read the terminal's window, and has asked `llmfake` one question (`kokoro-check`).
+*Tools* came to it on 26 December 2026: functions that a program offers, which a model can ask for in the middle
+of an answer with a *call*. Of these, one call of `windows` and its result ran
+in `kokoro-check` on x86 and aarch64 that day. The rest ran on the host only (AI6).
 
 **AI1. `llmd` connects only to servers in `/etc/models.toml`.** A client names a model,
 and never an address. `llmd` looks at the file at each question and reads it again if its
@@ -6292,6 +6297,13 @@ in a server that `llmd` has to ask for its model's name.
 
 Only the file sets `effort`, `temperature`, `top_p` and `top_k`, which `llmd` sends with each question:
 no client can, and they are not in the model's mark, as they do not decide where a question goes.
+
+`tools` and `called` in the file say whether a model can call tools, and what it is. `llmd` tells them to every
+client and adds neither to a request. A client can put `called` into its own text for the model, as Kokoro and
+`ask` do, and then it goes along with that. They are not in the mark either. If a client offers tools, their
+descriptions, the model's calls and what came of them go to the same server as the question. `llmd` runs no tool.
+Each request that goes on with a question is a new question for `llmd`. Kokoro sends each with the place and the
+mark that the person saw, so it is refused if the model has moved in between.
 
 An entry can leave out what the server calls its model. Then `llmd` first asks the same
 server for its list, under the same rules and with no word of the question. The question is
@@ -6393,8 +6405,8 @@ applications in `user-std/appd/src/files.rs`; `NETWORK` in `fude/src/narrow.rs`;
 answers of one user with a third refused (`n55.out` to `n59.out`).
 *Status* — **tested** on the host for the lists of paths and the shares. That `appd` makes a
 terminal's view, Kokoro's and those of other applications from these lists is only read from the
-text on the host: `files.rs` and `desktop.rs` build only for Sumi. Kokoro with the path is
-**untested** in a guest. In the guest boots `ask` reached `llmd` from a
+text on the host: `files.rs` and `desktop.rs` build only for Sumi. Kokoro reached
+`llmd` in `kokoro-check`, on x86 and aarch64. In the guest boots `ask` reached `llmd` from a
 console session and from a desktop terminal, and not under `only net`. A user's third answer was
 `BUSY`, and after one of the two had ended the next question was answered. Two
 users at once are **untested** in a guest. That another application
@@ -6402,14 +6414,19 @@ does not reach it is **untested** in a guest.
 
 **AI4. No question, no answer and no words of a model's server are logged.** For each answer
 `llmd` logs one line: the model's name, the bytes of the question and of the answer, the
-seconds, and `whole`, `cut short`, `cancelled` or `failed`. It also logs why the file of models
+seconds, and `whole`, `cut short`, `cancelled` or `failed`. The bytes of the question count its tools, calls and
+results too, and those of the answer the model's calls. No name of a tool, no argument and no result is
+logged. It also logs why the file of models
 cannot be read, which quotes nothing of the file, and troubles of its own.
-What a server says about a failure goes to the client that asked, and to nobody else. `sumi-ai`
-logs nothing. `ask` prints, and what it keeps for `ask -c` is in no log (AI7). No error that
+What a server says about a failure goes to the client that asked, and to nobody else. If the question offered
+tools, an error that the server tells in the middle of its stream reaches nobody: the client learns only that a
+call could not be read. `sumi-ai`
+logs nothing, and the `Debug` of its `Conversation`, `Looking`, `Next`, `Request`, `Outcome`, `Listed` and `Names` shows no
+word of a question, a call, a result or a title. That of `Piece` shows the text of an answer, but no call. `ask` prints, and what it keeps for `ask -c` is in no log (AI7). No error that
 `sumi-ai` makes itself quotes a word of the conversation. `Failed` can have a server's words. `llmd`
 stores no conversation: it drops a question when it is answered or ended. Kokoro keeps the
 conversation in memory only. It prints, logs and writes nothing, and the `Debug` of its types shows
-no word of a window, a question or an answer.
+no word of a window, a question, a step or an answer.
 
 *Why* — the log is kept, and is read by others than the person who asked.
 *Where* — `Running::line` in `user-std/llmd/src/questions.rs`; every `debug_write` and
@@ -6417,12 +6434,15 @@ no word of a window, a question or an answer.
 panic, goes to the log too, from any of its files. So nothing there may print, or panic with, a
 text from outside.
 *Checked by* — host test (llmd) `the_log_tells_how_an_answer_ended` (the whole line, also
-for a failure with words of a server's); (kokoro) `debug_shows_no_text` and
+for a failure with words of a server's), `a_question_with_calls_and_results`,
+`debug_shows_no_words_of_a_question` and `an_error_in_the_stream_with_tools_is_a_broken_call`; (sumi-proto)
+`debug_shows_no_words_of_a_call`; (sumi-ai) `debug_shows_no_call` and `debug_shows_nothing_of_the_question`;
+(kokoro) `debug_shows_no_text`, `debug_shows_no_step` and
 `nothing_writes_words_anywhere_else`, which looks in Kokoro's code for what could write them, but not
 in its `text.rs`. For the guest: four forbidden texts of `llmd`'s log in
 `FUDE`, pinned by `llmd_logs_no_words` (xtask).
 *Status* — **tested** on the host for the line of an answer, and in the guest boots, whose log had
-none of the four texts. That no other line of `program.rs` has such words, and that
+none of the four texts. For a question with tools it is **untested** in a guest. That no other line of `program.rs` has such words, and that
 nothing prints one or panics with one: **convention**. That no error of `sumi-ai` quotes the
 conversation, and that Kokoro's `text.rs` writes nothing: **convention**.
 
@@ -6450,15 +6470,18 @@ not keep anybody from the computer.
 aarch64 and the desktop login on x86 passed, and `ask` said that there is no model service. No
 boot repeats this. An `llmd` that crashes or hangs is **untested** in a guest.
 
-**AI6. Kokoro sends a question only when the person presses Enter or Ask. With their words goes only what
-the window let them see before that press, and only to the model that it named.** Kokoro is the
+**AI6. Kokoro sends a question only when the person presses Enter or Ask, and only to the model that it named.
+With their words goes only what the window let them see before that press. A model with tools can then also get
+the names of the windows that the label counted, and nothing else of them.** Kokoro is the
 assistant with a window (`user-std/kokoro`). It is in the graphical
 boot image, where `appd` starts it with `/svc/llm` (AI3, D7j) and answers when it asks for the windows
 (D7u). **In a guest it has looked into the terminal's window, and asked nothing before the person did**
 (`kokoro-check`, 25 December 2026). A copy that somebody installs gets neither, and says "Kokoro may not see
 windows."
 
-Opening Kokoro, a look at the windows, an answer and the time send nothing by themselves. Enter in the
+Opening Kokoro, a look at the windows and the time begin no question. An answer sends nothing either, unless the
+model has tools. Then a call in it has Kokoro look something up and send the result, within the question that the
+person asked and to the same model, as is told further on. Enter in the
 field, or Enter, Space or a click on **Ask**, counts only if the picture on the screen showed what goes
 along and where to as it is now, and had all of this whole in view:
 
@@ -6562,7 +6585,10 @@ model reads any rule, and no code helps against that.
 an order weaker and is no guarantee, as it is a matter of the model whether it heeds the rules. A text can
 still change how an answer is written, and in the trial of 25 December 2026 one of 38 did so. **So
 nothing that acts may depend on it.** An order can also make a model think until its limit, and then
-there is no answer. Today nothing else comes of it but a wrong answer, as `ask` and Kokoro only answer.
+there is no answer. Today nothing else comes of it but a wrong answer, as `ask` only answers, and so does Kokoro
+for a model without tools. A model with tools can also be brought to ask for the names of the windows when the
+question does not need them. They go to the same model, and the person sees that as a step. No tool changes
+anything.
 Five forms before this one changed the text of others, and all five failed or spoilt code. [What was
 tried](engineering/assistant/model-checks.md#observations).
 *The limit:* signs that do not begin with `<`, such as `[INST]`, and those of a server that nobody has
@@ -6571,11 +6597,66 @@ one in another form, such as `K7&#81;D`, is not found. A text that was written b
 cannot know it, but one that somebody can still change could, if the model had been brought to tell it
 in another form, such as with other words between the letters.
 
-What goes is the rules of `sumi-ai` (`RULES`), the earlier turns that the window does not mark as left
+What goes to a model without tools is the rules of `sumi-ai` (`RULES`), the earlier turns that the window does not mark as left
 out, the text that **Show** opens, and the words of the field. If that is too long, the oldest turns
 stay out. Characters in the words that nobody can see are taken out. The window says both when the
 question goes. The question goes with `To::Announced` and the very model that the window named, so
-`llmd` refuses it if that has changed (AI1). No answer starts anything: it is only shown.
+`llmd` refuses it if that has changed (AI1). No text of an answer starts anything: it is only shown. A call of a
+model with tools starts a step, which only looks and changes nothing.
+
+**A model with `tools = true` gets no window with the question.** It gets the rules for its tools
+(`Tools::rules`) and their descriptions, the earlier turns and the words of the field. Then it gets only the
+results of its own calls. Kokoro offers one tool, `windows`, for which windows are open. All that is said above of a
+press, of the labels and of the look after Enter holds here too.
+
+- **Before Enter no window is read for it.** The label counts names only, and a press on it shows them. On a
+  look Kokoro waits for the list of models before it reads a window, unless the model that it knew last had no
+  tools. Then it reads at once. If the list cannot be had, it goes by the model that it knew last: one with tools
+  gets no window read, and one without does. If it knew none, it reads as for a model without tools. *The limit:* if an
+  administrator turns tools on while Kokoro is open, the next look can still read the windows that would have gone
+  along, until the list of models is there. What it read is dropped, and is never shown or sent.
+- **What can go later** is the names that the label counted at Enter, and which of these windows is in front. A
+  window that the person took away or that opened since is in no result. Kokoro reads the list only if the model
+  asks for it, and only while Kokoro is in front. Else the step waits. If the desktop gives no list though Kokoro is in
+  front, the step asks three times at most and then tells the model that it could not look.
+- **`Act::Ask` is the only act that sends,** also for each later request of a question.
+- **The person sees each step, and the very text for the model,** with `CODE` for the code. "This went to the model" means
+  that `llmd` has taken the request with that text. It does not say that the text arrived: if the server cannot be
+  reached after that, the sentence stands all the same. Until then the window says that the service has not said
+  that it took it, as after a lost connection nobody knows.
+- **What was done is said by Sumi.** The line below the answer, such as "1 step. Nothing was changed.", comes from
+  the steps that ran, and never from the words of the model. What the model writes beside a call is no answer,
+  also if the question ends there, and does not go along with a later question. Nor do results.
+- **A call is read strictly, and nothing is guessed** (`Request::read`). An unknown tool or argument, a key that stands
+  twice, or a value of the wrong kind is refused, and the model is told why. A name in a call counts only if
+  `Names::target` knows it from this question. A call that a model writes as text is never run and never shown.
+- **A text from outside stays text in a result too.** It is in quotes, between the lines with the code. A result
+  that is cut keeps the last of these lines. A server's signs are taken apart in calls and results as well. So
+  a title cannot end its part, look like a call, or put a word into the rules.
+- **It ends.** A question has 8 requests at most, and 4 calls of one answer are run at most. Every call gets a
+  result before the next request, also one that was not run. After 5 minutes, without the time in which a step waits for
+  the person to come back, the next request tells the model to answer. If it calls once more all the same, that
+  is not run, and one more request goes. So at most two go after that, and an answer that runs then goes on. **Stop**
+  and **New conversation** end the question, and so does the end of the window or the program, with nothing left
+  running. If only the panel is closed, an answer goes on, and a step that has to look waits until the person comes
+  back.
+
+**The code in a question with tools.** The names that stand for windows are drawn so that none can have the code in it.
+In what is shown of an answer `…` stands for the code, also if its letters came in several pieces. If the
+model put visible signs between them, as in `K-7-Q-D`, that was shown before its end came, and stays. It does not go
+back to the model in this question. A final answer that has it goes along with the next question, and that one has
+a new code.
+
+A call that holds the code in its name or its arguments is not run, also with signs between the letters, with one
+written as `\u004b`, or with some in a key and some in its value. Its arguments go back as `{}`, and the model hears
+"Sumi: Not done: this call holds a mark that is not for tools." So no app gets the code. If the model has repeated it
+anywhere, also in a call that nobody could read, the next question gets a new one (`Looking::found_code`).
+
+What is looked up is read after the code was drawn, so it can hold it by chance, or as one of many guesses. So `…`
+stands for it in every result, but in the two lines around the part. *The limit:* it stays there if a quote, a new
+line, a sign that is written as `\u{…}` (`K\7QD` goes as `K\u{5c}7QD`) or more than four signs are between its
+letters, or if it is spaced and part of longer words. Otherwise numbers and names of ordinary tables would lose
+letters.
 
 *Why* — a question can carry what is in the person's windows to another computer, and it cannot be
 taken back. So nothing of the windows may go that they could not see, and no press may send that was
@@ -6585,7 +6666,10 @@ meant for something else.
 `only_as_shown`, `only_with_in_view`, `only_after_seeing` and `on_unasked_focus` of Kami (D7l);
 `Job::run` in `work.rs`, the only place that sends; `own` in `text.rs`. In `frameworks/ai/src/`: `RULES`
 and `Context::question` in `context.rs`; `Code::draw` and `Hiding` in `code.rs`; `SIGNS`,
-`Conversation::user` and `assistant` in `conversation.rs`. In Kokoro `Kokoro::code_for` in `state.rs`.
+`Conversation::user` and `assistant` in `conversation.rs`. In Kokoro `Kokoro::code_for` in `state.rs`. For tools, in
+Kokoro: `Search` and `did` in `steps.rs`; `go_on`, `follow`, `ran` and `taken` in `state.rs`; `ForTools` in `shown.rs`;
+`trail.rs`, which draws the steps; `time_left` in `window.rs`. In `sumi-ai`: `Looking` in `looking.rs`; `Request::read` in
+`tools.rs`; `Names::could_hold` and `Names::target` in `names.rs`.
 *Checked by* — host tests (kokoro). Only by a press: `opening_sends_nothing`,
 `not_now_sends_nothing_and_changes_nothing`, `an_answer_never_starts_anything`,
 `a_closed_window_stops_the_question_and_begins_nothing`, `ask_is_the_only_act_that_sends` (it reads the
@@ -6619,11 +6703,29 @@ are whose: `every_question_of_kokoro_has_the_line`, `a_conversation_keeps_its_co
 `a_title_cannot_end_its_part`, `without_windows_the_words_still_have_the_line`. In any order:
 `any_presses_in_any_window_ask_only_what_was_meant`,
 `whatever_comes_only_what_was_seen_goes_and_nothing_hangs`.
+For tools, (kokoro). What is read, and when: `with_tools_no_window_is_read_before_enter`,
+`without_a_list_of_models_the_windows_are_read_as_ever`, `the_first_picture_waits_for_no_model`,
+`an_app_opens_before_the_models_are_known`, `without_tools_all_is_as_before`. What goes: `enter_compares_the_names`,
+`a_window_taken_out_is_in_no_result`, `a_window_opened_after_enter_is_in_no_result`,
+`a_look_waits_until_kokoro_is_in_front`, `a_look_waits_while_the_panel_is_closed`,
+`a_desktop_that_is_never_ready_is_given_up`, `results_do_not_go_with_the_next_question`, `no_name_has_the_code`. What
+is said of it: `the_line_of_what_was_done_does_not_come_from_the_answer`,
+`an_answer_that_ends_after_a_call_is_none`, `a_text_went_only_if_the_service_took_it`,
+`show_says_whether_the_text_went`, `a_step_that_did_not_run_does_not_say_that_it_did`. The end:
+`stop_ends_each_request`, `closing_ends_all_of_it`, `five_minutes_count_without_the_wait`. (sumi-ai) Calls and results:
+`nothing_is_repaired`, `a_key_twice_is_refused`, `a_title_cannot_end_its_part`,
+`a_result_cannot_hold_a_servers_sign`, `every_call_has_a_result`, `random_pieces_always_end`,
+`the_eighth_request_is_the_last`, `a_call_after_the_last_step_is_told_once`, `a_call_as_text_is_never_in_text`. The code:
+`a_tag_that_could_become_the_code_is_known`, `the_code_never_gets_out_in_a_text`,
+`a_code_with_signs_between_does_not_go_back`, `a_call_with_the_code_is_not_run`, `a_result_cannot_hold_the_code`.
+(llmfake) `a_looking_question_goes_round` goes through `llmd`'s worker and back.
 *Status* — **tested** on the host, with windows and models from a script. `cargo xtask kokoro-check` has run
 on emulated x86 and ARM (25 December 2026): there Kokoro opened from the desktop, showed what the terminal
 said of itself, looked again each time that it came to the front, and asked no model by itself. Then a question
 in its panel went to `llmfake`, and its answer was there at the next opening. That check does not look at what went
-along. In a guest a question to a real model is **untested**.
+along. In a guest a question to a real model is **untested**. The part with tools is **tested** on the host,
+and in the last step of `kokoro-check` on emulated x86 and ARM (26 December 2026), which looks at what went along: one
+call of `windows`, and its answer. **Stop**, a look that waits and the limits are **tested** on the host only.
 
 **AI7. What `ask` keeps is private, and does not go elsewhere without a word.** For `ask -c` it keeps
 the last conversation of each terminal in `/tmp/ask-ID`, in memory, until the next `ask` there or the
@@ -6660,6 +6762,9 @@ secret and gives no right. Whatever a shell starts has the same one, so a script
 person's conversation. Without a number, without `/tmp`, or with only something inside `/tmp` in view,
 nothing is kept.
 
+`ask` offers no tools, also to a model that has them, and its first text tells the model so. That text also says
+that the model speaks for Kokoro, where it runs and, if the file has `called`, what it is.
+
 *Why* — people ask about private things and pipe in private texts, and everybody can write in `/tmp`.
 And who asked a model on this computer must not send all of that to another one with the next
 question unawares.
@@ -6681,7 +6786,7 @@ question unawares.
 `a_question_that_fails_does_not_spoil_the_last_conversation`,
 `without_the_folder_nothing_is_kept_or_said`, `a_file_of_the_old_form_is_refused`,
 `an_earlier_pipe_keeps_the_rules`, `without_words_the_piped_text_is_the_question`,
-`without_a_pipe_ask_sends_what_it_sent`, `a_question_that_grows_too_long_says_so`,
+`without_a_pipe_no_rules_go`, `the_first_text_says_what_it_is`, `a_question_that_grows_too_long_says_so`,
 `what_is_kept_is_what_went`, `the_page_and_the_guest_check_have_the_rules`,
 `a_conversation_keeps_its_code_and_never_prints_it`, `a_code_that_came_out_is_drawn_again`,
 `a_code_that_is_in_a_text_is_drawn_again`, `without_a_random_number_no_piped_text_goes`,
@@ -6691,7 +6796,8 @@ question unawares.
 `what_a_model_read_right_goes_as_it_went`;
 (logind) `the_shell_learns_its_job`. For the guest: `n43.out` and `n66.out` to `n69.out` in `FUDE`.
 *Status* — **tested**, on the host and in `fude-net` on x86_64 and aarch64 on 25 December 2026. The new
-form of a piped text, and so `n43.out`, has run on the host only. That Suzuri gives each shell a number
+form of a piped text and the first text have run on the host only, and so have `n43.out`, `n66.out` and `n67.out`
+as they are now. That Suzuri gives each shell a number
 of its own, how the waiting line looks on a terminal, and a second user in `/tmp`, are **untested**. That
 nothing of a window gets into `ask` holds by the code: it is given none. **convention**.
 

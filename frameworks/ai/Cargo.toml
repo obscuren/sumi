@@ -21,6 +21,11 @@ sumi-abi = { workspace = true }
 sumi-exchange = { workspace = true }
 # The messages of `/svc/llm`, their limits, and `Role`.
 sumi-proto = { workspace = true }
+# The schemas of the tools, and the arguments of a call. The version is the one that `llmd` has.
+serde_json = { version = "1", default-features = false, features = ["std"] }
+# Only the traits, to see a key that stands twice: `serde_json` keeps the last one. It is a part of
+# `serde_json` already.
+serde_core = { version = "1", default-features = false }
 
 # The system calls under `Service`. Everything else works, and is tested, without them.
 [target.'cfg(target_os = "sumi")'.dependencies]

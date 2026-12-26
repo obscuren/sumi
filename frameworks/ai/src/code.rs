@@ -17,6 +17,8 @@ const SIGNS: &[u8; 31] = b"23456789ABCDEFGHJKMNPQRSTUVWXYZ";
 /// So often a code is drawn before it is given up. A source that always gives the same must not hold it
 /// up.
 const DRAWS: usize = 100;
+/// So many signs can stand between two letters of a code that a model still reads as one.
+const BETWEEN: usize = 4;
 /// What stands for the code in all that a person sees. It is no code: `O` is no sign of one.
 pub(crate) const STAND_IN: &str = "CODE";
 
@@ -95,7 +97,7 @@ impl Code {
 
     /// Whether a text has it, in large or small letters. Only letters and digits count, so it is also
     /// found with anything else between them.
-    fn is_in(&self, text: &str) -> bool {
+    pub(crate) fn is_in(&self, text: &str) -> bool {
         let mut last = [0; LEN];
         let mut signs = text.bytes().filter(u8::is_ascii_alphanumeric);
         signs.any(|sign| {
@@ -103,6 +105,60 @@ impl Code {
             last[LEN - 1] = sign.to_ascii_uppercase();
             last == *self.0.as_bytes()
         })
+    }
+
+    /// A text of others without the code as a model could still read it with signs between its letters, such
+    /// as `K-7-Q-D` and `K 7QD`: `…` stands for the first letter, the others go, and all between them stays.
+    ///
+    /// This is less than [`is_in`](Code::is_in) finds. The end of a number and the first letters of a name in
+    /// the next cell of a table often make a code, and a number must not lose a digit without need. So it has
+    /// to be whole words, in one quoted text, with at most [`BETWEEN`] signs from one letter to the next.
+    pub(crate) fn without_spaced(&self, mut text: String) -> String {
+        // What is around one can be another one then. That ends soon, as there are more signs each time.
+        loop {
+            let less = self.once_without_spaced(&text);
+            if less.len() == text.len() {
+                return text;
+            }
+            text = less;
+        }
+    }
+
+    fn once_without_spaced(&self, text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut done = 0;
+        let mut before = None;
+        for (at, c) in text.char_indices() {
+            let begins = at >= done && !before.is_some_and(char::is_alphanumeric);
+            before = Some(c);
+            let Some(places) = begins.then(|| self.spaced(&text[at..])).flatten() else {
+                continue;
+            };
+            out.extend([&text[done..at], "…"]);
+            for pair in places.windows(2) {
+                out.push_str(&text[at + pair[0] + 1..at + pair[1]]);
+            }
+            done = at + places[LEN - 1] + 1;
+        }
+        out + &text[done..]
+    }
+
+    /// Where each of its letters is, if the text begins with it in this form.
+    fn spaced(&self, text: &str) -> Option<[usize; LEN]> {
+        let mut places = [0; LEN];
+        let mut from = 0;
+        for (place, sign) in places.iter_mut().zip(self.0.chars()) {
+            let between = if from == 0 { 0 } else { BETWEEN };
+            let mut next = text[from..].char_indices().take(between + 1);
+            let (at, c) = next.find(|(_, c)| c.is_alphanumeric() || matches!(c, '"' | '\n'))?;
+            if !c.eq_ignore_ascii_case(&sign) {
+                return None;
+            }
+            *place = from + at;
+            from = *place + 1;
+        }
+        let ends = !text[from..].starts_with(char::is_alphanumeric);
+        ends.then_some(places)
     }
 
     /// One of our own texts, with the code in the place of [`STAND_IN`].

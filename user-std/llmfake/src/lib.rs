@@ -15,6 +15,18 @@
 //!   The log tells how long the question was, and so which of several clients left.
 //! - anything else: that it does not know the question.
 //!
+//! If the request offers tools, it can call one, whichever they are ([`with_tools`]). As soon as the
+//! results of the calls are there, it answers `Got: ` and the first line of the last one.
+//!
+//! - `call windows`: `windows`.
+//! - `call look WORD`: `windows`, and then `look` at the first `@name` in a line with `WORD`.
+//! - `call find WORD`: the same two, and then `find` in the first `@name` in a line with `WORD` of what
+//!   `look` gave.
+//! - `call wrong`: `nothing`, a tool that nobody has.
+//! - `call broken`: half a call, and then an error in the stream, as `mlx-vlm` does it.
+//! - `call again`: `windows`, after each result too, for ever.
+//! - `call many`: `windows` five times in one answer.
+//!
 //! `GET /v1/models` lists its one model, `fake`. It answers a question for any other too.
 //!
 //! A question of more than [`BODY_MAX`] bytes is refused before it has been read, and the
@@ -32,7 +44,8 @@
 //! counts how often Kokoro could not see a window just then.
 //!
 //! It logs no text of a question: its lines are awaited, and none may come from what was asked. If the
-//! request says how the model is to answer, such as `"top_k": 20`, the line of the answer has that.
+//! request says how the model is to answer, such as `"top_k": 20`, the line of the answer has that. If it
+//! offers tools, the line has how many, and how many results are in the conversation.
 
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Write};
@@ -143,11 +156,11 @@ pub fn kept_in(mut args: impl Iterator<Item = String>) -> Result<Option<PathBuf>
 /// word of the answer. What to log.
 pub fn serve(mut client: TcpStream, keep: Option<&Keep>) -> String {
     let line = match question(&mut client) {
-        Ok(Asked::Known(messages, settings)) => {
+        Ok(Asked::Known(messages, tools, settings)) => {
             match keep.map_or(Ok(None), |keep| keep.keep(&messages)) {
-                Ok(None) => return answer(&mut client, &messages) + &settings,
+                Ok(None) => return answer(&mut client, &messages, tools) + &settings,
                 Ok(Some(line)) => {
-                    answer(&mut client, &messages);
+                    answer(&mut client, &messages, tools);
                     return line;
                 }
                 Err(e) => {
@@ -177,8 +190,9 @@ pub fn serve(mut client: TcpStream, keep: Option<&Keep>) -> String {
 
 /// What a client sent.
 enum Asked {
-    /// The messages, as role and text. The last of the user is not missing. Then the [`settings`].
-    Known(Vec<(String, String)>, String),
+    /// The messages, as role and text. The last of the user is not missing. Then whether tools are
+    /// offered, and the [`settings`].
+    Known(Vec<(String, String)>, bool, String),
     /// Which models there are.
     Models,
     /// The length of a question that was not read.
@@ -227,9 +241,17 @@ fn question(client: &mut TcpStream) -> io::Result<Asked> {
     }
     let mut body = vec![0; length];
     client.read_exact(&mut body)?;
-    let asked = serde_json::from_slice(&body)
-        .ok()
-        .and_then(|body| Some(Asked::Known(messages(&body)?, settings(&body))));
+    let known = |body: Value| {
+        let messages = messages(&body)?;
+        let tools = body["tools"].as_array().map_or(0, Vec::len);
+        let mut told = settings(&body);
+        if tools > 0 {
+            let results = messages.iter().filter(|(role, _)| role == "tool").count();
+            told = format!(", {tools} tools, {results} results{told}");
+        }
+        Some(Asked::Known(messages, tools > 0, told))
+    };
+    let asked = serde_json::from_slice(&body).ok().and_then(known);
     Ok(asked.unwrap_or(Asked::Bad(BAD, "no question")))
 }
 
@@ -312,9 +334,77 @@ fn refuse(client: &mut TcpStream, status: &str, why: &str) -> io::Result<()> {
     )
 }
 
-/// Answers `messages`. What to log.
-fn answer(client: &mut TcpStream, messages: &[(String, String)]) -> String {
+/// What the model does with a question about tools.
+enum Turn {
+    /// Calls these tools, each with its arguments.
+    Calls(Vec<(&'static str, String)>),
+    /// Begins a call, and fails.
+    Broken,
+    /// Says this.
+    Got(String),
+}
+
+/// The next step of `question` after `results`, oldest first. None if it is not about tools.
+fn with_tools(question: &str, results: &[&str]) -> Option<Turn> {
+    let mut words = question.split_whitespace();
+    if words.next() != Some("call") {
+        return None;
+    }
+    let (what, word) = (words.next()?, words.next());
+    let windows = || ("windows", "{}".to_owned());
+    // Calls `tool` with what the last result names for the word, as `key`.
+    let named = |tool, key: &str| {
+        let name = name_beside(word?, results.last()?)?;
+        Some((tool, json!({key: name}).to_string()))
+    };
+    let calls = match (what, results.len()) {
+        ("windows" | "look" | "find", 0) | ("again", _) => vec![windows()],
+        ("many", 0) => vec![windows(); 5],
+        ("wrong", 0) => vec![("nothing", "{}".to_owned())],
+        ("broken", 0) => return Some(Turn::Broken),
+        ("look" | "find", 1) => named("look", "window").into_iter().collect(),
+        ("find", 2) => named("find", "in").into_iter().collect(),
+        ("windows" | "look" | "find" | "many" | "wrong" | "broken", _) => Vec::new(),
+        _ => return None,
+    };
+    if calls.is_empty() {
+        let line = results.last()?.lines().next().unwrap_or_default();
+        return Some(Turn::Got(format!("Got: {line}")));
+    }
+    Some(Turn::Calls(calls))
+}
+
+/// The first `@name` in the first line of `text` that has both a name and `word`.
+fn name_beside<'a>(word: &str, text: &'a str) -> Option<&'a str> {
+    let lines = text.lines().filter(|line| line.contains(word));
+    lines.flat_map(str::split_whitespace).find_map(|part| {
+        let name = part.strip_prefix('@')?;
+        let end = name.find(|c: char| !c.is_ascii_alphanumeric());
+        let len = end.unwrap_or(name.len());
+        (len > 0).then(|| &part[..=len])
+    })
+}
+
+/// What came of the calls since the user's last words.
+fn results(messages: &[(String, String)]) -> Vec<&str> {
+    let since = messages.iter().rposition(|(role, _)| role == "user");
+    let since = &messages[since.map_or(0, |at| at + 1)..];
+    let results = since.iter().filter(|(role, _)| role == "tool");
+    results.map(|(_, text)| text.as_str()).collect()
+}
+
+/// Answers `messages`, with calls if `tools` are offered. What to log.
+fn answer(client: &mut TcpStream, messages: &[(String, String)], tools: bool) -> String {
     let question = asked(messages).unwrap_or_default();
+    let turn = tools.then(|| with_tools(question, &results(messages)));
+    if let Some(turn) = turn.flatten() {
+        let (name, done) = match turn {
+            Turn::Calls(calls) => ("a call", call(client, &calls)),
+            Turn::Broken => ("a broken call", broken_call(client)),
+            Turn::Got(text) => ("a result", whole(client, &[&text], Duration::ZERO)),
+        };
+        return answered(client, name, done);
+    }
     let first = question.split_whitespace().next();
     let (name, done) = match question {
         "hello" => (
@@ -351,6 +441,11 @@ fn answer(client: &mut TcpStream, messages: &[(String, String)]) -> String {
             ("another question", whole(client, &[text], Duration::ZERO))
         }
     };
+    answered(client, name, done)
+}
+
+/// Sees the client off if all was sent. What to log of the answer `name`.
+fn answered(client: &mut TcpStream, name: &str, done: io::Result<()>) -> String {
     if let Err(e) = done {
         return format!("{name}: {e}");
     }
@@ -380,7 +475,12 @@ fn whole(client: &mut TcpStream, parts: &[&str], pause: Duration) -> io::Result<
             thread::sleep(pause);
         }
     }
-    let end = json!({"choices": [{"delta": {}, "finish_reason": "stop"}]});
+    end(client, "stop")
+}
+
+/// The end of an answer, for `reason`.
+fn end(client: &mut TcpStream, reason: &str) -> io::Result<()> {
+    let end = json!({"choices": [{"delta": {}, "finish_reason": reason}]});
     client.write_all(format!("data: {end}\n\n").as_bytes())?;
     // `llmd` has its answer now, and may be gone.
     let _ = client.write_all(b"data: [DONE]\n\n");
@@ -388,8 +488,50 @@ fn whole(client: &mut TcpStream, parts: &[&str], pause: Duration) -> io::Result<
 }
 
 fn event(text: &str) -> String {
-    let event = json!({"choices": [{"delta": {"content": text}}]});
+    delta(json!({"content": text}))
+}
+
+fn delta(delta: Value) -> String {
+    let event = json!({"choices": [{"delta": delta}]});
     format!("data: {event}\n\n")
+}
+
+/// An answer that is these calls. Each comes in fragments, as from a model that writes it: the name, the
+/// first sign of the arguments, and the rest in two parts.
+fn call(client: &mut TcpStream, calls: &[(&str, String)]) -> io::Result<()> {
+    start(client)?;
+    for (index, (name, arguments)) in calls.iter().enumerate() {
+        client.write_all(begun(index, name).as_bytes())?;
+        // Only signs of one byte: `llmfake` makes the arguments itself, from names in ASCII.
+        let (first, rest) = arguments.split_at(1);
+        let (middle, last) = rest.split_at(rest.len() / 2);
+        for part in [first, middle, last] {
+            client.write_all(more(index, part).as_bytes())?;
+        }
+    }
+    end(client, "tool_calls")
+}
+
+/// The event that begins the call `index`.
+fn begun(index: usize, name: &str) -> String {
+    let function = json!({"name": name, "arguments": ""});
+    let id = format!("fake{index}");
+    delta(json!({"tool_calls": [
+        {"index": index, "id": id, "type": "function", "function": function},
+    ]}))
+}
+
+/// The event with the next `part` of its arguments.
+fn more(index: usize, part: &str) -> String {
+    delta(json!({"tool_calls": [{"index": index, "function": {"arguments": part}}]}))
+}
+
+/// Half a call, and what `mlx-vlm` says of it.
+fn broken_call(client: &mut TcpStream) -> io::Result<()> {
+    start(client)?;
+    client.write_all((begun(0, "windows") + &more(0, "{")).as_bytes())?;
+    let error = json!({"error": "Generation ended with an incomplete tool call."});
+    client.write_all(format!("data: {error}\n\n").as_bytes())
 }
 
 /// `text` in parts, each but the last with the first byte of a letter of more bytes as its end.

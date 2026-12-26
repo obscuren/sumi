@@ -411,6 +411,8 @@ fn question(earlier: &str, answer: &str, log: &str, words: &str) -> Option<Conve
 - **Give the person's own words only as theirs.** `Context::question` and `with_input` do not change
   those.
 - **Show the person what they typed**, and not what `turns()` gives.
+- **`Conversation::calls` and `result` do the same.** Arguments that are not one JSON object go back as `{}`, and
+  a name of a tool only has letters, digits, `_` and `-`, as some servers refuse the whole question otherwise.
 - **`Conversation::system` changes nothing.** Put no text from outside into it.
 
 ## Let the answer point at things
@@ -508,6 +510,146 @@ the text are:
 **A mark is a hint and no proof.** A window can still talk a model into pointing at the wrong row. Show
 marks, and do nothing because of one.
 
+## Let the model call tools
+
+A model that can call tools gets no windows with the question. It gets a list of tools, and asks for what
+it needs. `sumi-ai` has the list, the rules for it and the reader of the calls. It runs nothing: your program
+does, and it decides what a model may get.
+
+1. **Look whether the model can.** `Model::tools()` is true if the administrator says so. Without it, go on as
+   [above](#send-windows-along): the model would not know what to do with a list of tools.
+2. **Offer the tools that your program can run,** and give the rules for the same ones:
+
+   ```rust
+   use sumi_ai::{About, Code, Conversation, Model, Tools};
+
+   fn begin(model: &Model, code: &Code, question: &str) -> Conversation {
+       let tools = Tools::WINDOWS;
+       let place = model.place.to_string();
+       let about = About { place: &place, called: model.called() };
+       let mut conversation = Conversation::default();
+       conversation.system(tools.rules(&about, code));
+       conversation.offer(tools);
+       conversation.user(question);
+       conversation
+   }
+   ```
+
+   `question` is what [`Context::question`](#send-windows-along) makes, with an empty `Context`. A line that
+   `now` gives can stand before it, after `Sumi: `.
+3. **Take the calls out of the answer.** They come as `Piece::Call` after the text and before `Piece::End`.
+   `Piece::BrokenCall` is a call that nobody could read. None of the calls of that answer comes then.
+4. **Read each call** with `Request::read(tools, &call)`. An error is the sentence for the model, such as
+   `Sumi: look has no argument win. It has: window.`
+5. **Give everything back** and ask again: `Conversation::calls` with the text and the calls, and then
+   `Conversation::result` for every one of them, also for a call that you did not run.
+
+| Tool | The model asks | `Request` |
+| --- | --- | --- |
+| `Tools::WINDOWS` | which windows are open | `Windows` |
+| `Tools::LOOK` | what is in one window | `Look { window }` |
+| `Tools::FIND` | which rows of a table fit, and what they add up to | `Find(FindRequest)` |
+
+- **Let [`Looking`](#go-on-until-the-model-answers) do steps 3 to 5.** Only it keeps the code out of all texts and
+  calls. `Request::read` does not know the code, and an app must never get it.
+- **Reading is strict.** An unknown argument, a key that stands twice, a list in quotes and a number in
+  quotes are all refused. Nothing is guessed.
+- **A `Name` only has the form of a name.** The model can invent one, so look it up among those that you gave
+  in this question.
+- **Offer the same tools for the whole conversation,** and add only at its end. A server then need not read
+  the beginning again.
+- **`Conversation::shorten` leaves 128 KiB free for what is looked up** if there are tools. Call it before the first
+  time that you ask.
+- **The words of the rules and tools were tried with a real model,** but for the first paragraph of the rules.
+  `cargo run -q --manifest-path frameworks/Cargo.toml -p sumi-ai --example tools` prints them as JSON, for all three
+  tools. Try them again if you change one.
+
+### Go on until the model answers
+
+A model looks at what it got, and often asks for more. `Looking` does steps 3 to 5 for you, again and again. It
+hears the pieces, says what to run, writes the results into the conversation and says when to ask again. It has no
+window, no thread and no clock.
+
+```rust
+use sumi_ai::{Code, Conversation, Ended, Looking, Models, Next, Outcome, Request, Stop, To, Tools};
+
+fn look_up(
+    models: &impl Models,
+    question: Conversation,
+    tools: Tools,
+    code: &Code,
+    stop: &Stop,
+    mut run: impl FnMut(Request) -> Outcome,
+) -> (Ended, String) {
+    let (mut looking, mut next) = Looking::begin(question, tools, code);
+    loop {
+        next = match next {
+            Next::Ask(conversation) => match models.ask(To::Default, &conversation, stop) {
+                Ok(answer) => {
+                    let mut next = Next::Wait;
+                    for piece in answer {
+                        next = looking.heard(piece);
+                    }
+                    next
+                }
+                Err(why) => looking.heard(Err(why)),
+            },
+            Next::Run { number, what } => looking.ran(number, run(what)),
+            Next::Over(ended) => return (ended, looking.text().to_owned()),
+            _ => unreachable!("an answer ends with Piece::End or an error"),
+        };
+    }
+}
+```
+
+What came of a call is an `Outcome` with the text for the model:
+
+| `Outcome` | When | What follows |
+| --- | --- | --- |
+| `Good` | It was done. That nothing fits is a good result too. | The next call, or the next request |
+| `Bad` | The model asked for something that there is not, such as a name it made up. | The same, and it counts as wrong. It is run again if the model asks again. |
+| `Silent` | An app did not answer in time. | The same. The model may try it once more. |
+| `Offered` | The person has to press something first. | The model may only answer |
+
+- **Put each text of others in quotes, between the lines with the code.** `list` does so for the windows. What your
+  program says itself begins with `Sumi: `, and holds no word of others.
+- **Give out names with `Names`.** `Names::begin` draws their letters. Draw again if `could_hold` says that
+  a name with them can have the code in it, as `@kqz2` has `KQZ2`: it would not come to the model whole. `name` gives a thing its name, and
+  `Names::target` tells what a name in a `Request` stands for. `None` means that the model made it up.
+  `Target::window` is a window itself. `Reader` finds the same names in the answer.
+- **Show `Looking::text`** and not the pieces. It never has a call that the model wrote as text, and it
+  has passed `visible`. `…` stands for the code, but not if the model put visible signs between its letters, such as
+  `K-7-Q-D`: that was shown before its end came. It is the answer only after `Ended::Answered` or `Ended::CutShort`.
+- **Ask `has_call` when a question ends early**, by `Stop`, by an error or because the answer is cut short. If it says
+  yes, `text` is only what the model said beside a call, such as "I save it now.", so do not keep it as the answer.
+- **Ask `found_code` when the question is over.** If the model repeated the code, give `None` as the old code the next
+  time. It also finds the code with signs between its letters, and in calls that could not be read. The model does not
+  see it again in the later requests of this question. A call that holds the code is not run: the model hears that, and
+  it counts as wrong.
+- **What goes can differ from the text of your `Outcome`.** A window that was read after the code was drawn can hold
+  it, and a long result is cut. So `Looking` puts `…` in the place of the code, but in the lines around a part. It
+  stays if a quote, a new line, a sign that is written as `\u{…}` or more than four signs are between its letters.
+  What went is in the `Conversation` of the next `Next::Ask`.
+- **Call `no_more_time`** when it takes too long for the person. The next request tells the model to answer. If the model
+  calls once more all the same, that is not run, and one more request goes.
+
+It always comes to an end:
+
+| Limit | What happens |
+| --- | --- |
+| 8 requests | With the last one the model is told to answer. A call after that ends the question. |
+| 4 calls in one answer | The others are not run. |
+| 2 `find`s on one table in one answer | The others are not run. |
+| The same call again, after it was done | It is not run, and the model is told. If a later answer has it once more, the question ends. |
+| 3 wrong answers in a row | The question ends. An answer is wrong if no call in it was good and one was wrong. |
+| A call as text, twice | The question ends. |
+| 16 KiB for one result | It is cut at a line. A part from outside keeps its last line. |
+| 4 KiB for the text beside calls | It is cut. |
+| 64 KiB for results, calls and the text beside them, all together | The next request tells the model to answer, and at most one more goes after it. |
+
+Every call gets a result, also one that was not run. `Ended::NotManaged` means that the model did not get
+there. Say so to the person in your own words.
+
 ## See a window that does all this
 
 Kokoro, the assistant (`user-std/kokoro`), is a whole program with a window that asks through `sumi-ai`. It
@@ -597,6 +739,7 @@ fn it_asks_twice() {
 | `Fake::new()` | One model, `fake`, on this computer, which is the default |
 | `with_models(…)` | Other models, for example one on another computer. Make them with `Model::new(name, place, default)`. The real service refuses such a model as `To::Announced`. |
 | `with_unusable(…)`, `with_trouble(…)` | An entry that cannot be asked, and something that is wrong with the list |
+| `with_tools()` | All its models can call tools. The calls come from your script, as `Piece::Call`. |
 | `answers(…)` | The pieces of the next answer. If the first one is an error other than `Failed` and `Gone`, `ask` itself returns it. |
 | `answers_then_waits(…)` | The same, and then nothing until the question is stopped. For a Stop button. |
 | `list_fails(…)` | `list` gives this error |
@@ -620,6 +763,7 @@ The example and the tests run on a Mac. On 24 December 2026 programs used `Servi
 x86 and aarch64, with the code of `f0c657ee`: whole and broken answers, the
 reasons in `unusable`, `PlaceChanged`, `Busy` for a third answer, and a `Stop` that ended a
 real wait from another thread. `PlaceChanged` for another server behind the same place has run on the
-host only, and so has a question from Kokoro's window. That Kokoro opens and reads windows has run on
+host only. Kokoro's window asked `llmfake` in `kokoro-check` on x86 and aarch64, on 25 December 2026, and with a tool
+on the 26th. That Kokoro opens and reads windows has run on
 x86 and aarch64, on 25 December 2026. The program for `Stop` and `PlaceChanged` is
 [`asktest`](../../../user-std/llmfake/src/bin/asktest.rs).

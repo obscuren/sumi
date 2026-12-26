@@ -22,6 +22,8 @@ sources:
   - user-std/kami/src/runtime/describing.rs
   - user-std/kami/src/runtime/reading.rs
   - user-std/windowd/src/observe.rs
+  - user-std/kokoro/src/state.rs
+  - user-std/kokoro/src/steps.rs
   - crates/sumi-proto/src/window/listing.rs
 ---
 
@@ -119,6 +121,27 @@ Kokoro says so at once. If it is still in front a second later, it looks once mo
 list and once for a window, as the look that gets the list can fail at the window. After that it
 waits for the person, or until it comes to the front again. It does not do this after a question, as the look
 would take away what the window says of that question.
+
+### Which windows Kokoro reads, and when
+
+What Kokoro does with this right depends on the model that it is going to ask. For a model without tools the
+person sees before **Enter** what goes along, so Kokoro reads the window behind it at once. A model with tools
+(`tools = true` in `/etc/models.toml`) gets no window with the question, and none is read for it before Enter.
+
+On its first look Kokoro does not know yet which kind it is. It asks for the list of windows and for the list
+of models at the same time, and `Kokoro::go_on` begins no read until the models are there. If they cannot be
+listed, or if there is none, it reads as for a model without tools. The first picture and the list of
+apps wait for neither.
+
+After that the model of the last look is known, and Kokoro does not wait for the list again if that one had
+no tools. So there is one case left: an administrator turns tools on while Kokoro is open, and the next look can
+still read the windows that would have gone along: the window in front, and those that the person added in full. It
+begins no new one once the list of models is there. These descriptions are dropped. They are never shown and never sent,
+as `Shown` for a model with tools holds names only, and nothing goes before the person has pressed Enter for the new label.
+
+A step of the model that asks for the list hears `NotNow` if the person has gone to another window. Then it waits for
+the next `DidBecomeActive`. While Kokoro is in front, `NotNow` can only mean a lock or a slow desktop, and Kokoro asks
+three times at most, a second apart. The tests are in `user-std/kokoro/src/tests/tools.rs`.
 
 ### One read, step by step
 

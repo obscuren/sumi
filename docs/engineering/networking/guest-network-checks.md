@@ -317,14 +317,14 @@ lines. For `n64.out` and `n65.out` the host tests of `llmfake` expect the same a
 | --- | --- | --- |
 | `n41.out` | `hello` | The answer, whole |
 | `n42.out` | `pieces` | `één, twee, drie`, although the server's writes cut letters in two |
-| `n43.out` | `echo`, with a line piped in | The rules, the piped line as `\| log line` between `From outside …:` and `End of this part ….`, and the words after `From the user …:` reached the server. `ask` prints `…` for the code in these lines. The first line of the file ends `, with 9 bytes of piped text`. |
+| `n43.out` | `echo`, with a line piped in | The text that says who the model is, the rules, the piped line as `\| log line` between `From outside …:` and `End of this part ….`, and the words after `From the user …:` reached the server. `ask` prints `…` for the code in these lines. The first line of the file ends `, with 9 bytes of piped text`. |
 | `n44.out` | `broken` | An answer that stops within an object is a failure: `the answer ended early` |
 | `n45.out` | `hello` to `badcert`, port 8445 of `tlsfake` | The certificate is refused, `tlsfake` gets the alert `UnknownCA`, and no question |
 | `n46.out` | `hello` to `plain` | Plain `http` is refused for 10.0.2.101 |
 | `n47.out` | `endless`, then **Ctrl+C** | Within 10 s the server sees `llmd` leave, and `llmd` logs `cancelled` |
 | `n48.out` | `hello` | An answer, and not that the service is busy |
 | `n49.out` | `hello` under `only net` | `ask: there is no model service here` |
-| `n50.out`, `n51.out` | `silent`, then **Ctrl+C**, then `hello` | The same as `n47.out` and `n48.out` when no more of the answer comes, so only a broken connection can end it |
+| `n50.out`, `n51.out` | `silent`, then **Ctrl+C**, then `hello` | The same as `n47.out` and `n48.out` when no more of the answer comes, so only a broken connection can end it. `llmfake` logs `left during the silence, asked 6 bytes`. In the line of `llmd` the question is longer, as `ask` sends a text of its own before it. |
 | `n52.out` | 200 KiB, piped in from `fetch` | The server refuses it unread, and `ask` says so: `answered 413 Payload Too Large`. The first line of the file ends `, with 204800 bytes of piped text`. |
 | `n53.out` | `hello` to `unnamed`, which has no `model` | The answer. `llmfake` logs `listed its model`: `llmd` asked it for the name. Then it logs `answered hello, with reasoning_effort low, temperature 0.8, top_p 0.95, top_k 20`: the settings of the entry arrived, and `0.80` in the file as `0.8` |
 | `n54.out` | None: `ask -l` | The three usable models in the order of the file, then `plain: plain http is not allowed for this address` |
@@ -335,8 +335,8 @@ lines. For `n64.out` and `n65.out` the host tests of `llmfake` expect the same a
 | `n60.out` | `kill` of the second | As `n58.out`, with 12 bytes |
 | `n64.out` | `slow`, whose answer begins after 4 s, with standard error on the terminal | `At last.` |
 | `n65.out` | `slow`, both outputs in the file | The same. From `n64.out` on no file may have `ask: waiting`: it shows on a terminal only. |
-| `n66.out` | `echo one` | `user: echo one` |
-| `n67.out` | `echo two` with `-c` | The first line ends `, with 1 earlier question`, and the server got the first question, its answer and the new question |
+| `n66.out` | `echo one` | The text that says who the model is, and `user: echo one` |
+| `n67.out` | `echo two` with `-c` | The first line ends `, with 1 earlier question`, and the server got that text again, the first question, its answer and the new question |
 | `n68.out` | None: `ls -l ask-*` and their number | One file, with the rights `-rw-------` |
 | `n69.out` | `more` with `-c` and another `SUMI_TERMINAL_ID` | `ask: there is nothing to go on with in this terminal`, and exit code 1 |
 | `n61.out` | `asktest stop`, then **Enter** twice | After the first **Enter** the answer ends: `cancelled`, 20 bytes, and `asktest: the question was stopped`. The second one ends the program, so what comes before it is not the end of a process. |

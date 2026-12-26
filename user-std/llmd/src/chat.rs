@@ -2,6 +2,9 @@
 //! each with a piece of the answer as JSON. Also the server's list of its models ([`ModelList`]), for
 //! an entry that does not say what the server calls its model.
 //!
+//! A model can call tools if the question offered some. Its calls come in fragments, which are put
+//! together here ([`Reader`]). Nobody here runs one, or looks whether its arguments make sense.
+//!
 //! **What the server sends is counted.** A line, an event, the answer and all of it together have
 //! limits, so a server that never ends is left at some point. Bytes alone do not bound the memory: a
 //! small JSON object takes a hundred times its text. So an event is also refused for its number of
@@ -10,11 +13,15 @@
 //! A line of the stream ends with LF or CR LF. A CR alone, which the format allows too, is no
 //! line end here.
 
+use std::collections::BTreeMap;
+use std::fmt;
 use std::io::{self, Write};
 use std::mem;
 
 use serde_json::{Value, json};
-use sumi_proto::llm::{ANSWER_MAX, PIECE_MAX, Piece, Role};
+use sumi_proto::llm::{
+    ANSWER_MAX, ARGUMENTS_MAX, CALLS_MAX, Call, PIECE_MAX, Piece, Role, TOOL_NAME_MAX, Tool,
+};
 
 use crate::models::Settings;
 use crate::why;
@@ -52,22 +59,83 @@ const DONE: &[u8] = b"[DONE]";
 /// U+FEFF, which may stand once before the stream and means nothing.
 const BYTE_ORDER_MARK: &[u8] = "\u{feff}".as_bytes();
 
-/// The body of the request that asks `model`, as the server calls it, to answer `turns`, oldest
-/// first. Of `settings` it has what is there: some servers refuse a request with a key that they do
+/// What a model is asked: the tools that it may call, and the conversation, oldest first. `llmd` puts
+/// it together from the messages of [`sumi_proto::llm`], which has the order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Asked {
+    pub tools: Vec<Tool>,
+    pub entries: Vec<Entry>,
+}
+
+impl Asked {
+    /// Whether the client knows calls. Only then it gets any.
+    #[must_use]
+    pub fn offers_tools(&self) -> bool {
+        !self.tools.is_empty()
+    }
+}
+
+/// A part of a conversation.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Entry {
+    Said(Role, String),
+    /// The calls that the assistant made in the [`Entry::Said`] before them.
+    Calls(Vec<Call>),
+    /// What came of the call with this number.
+    Result(u16, String),
+}
+
+impl fmt::Debug for Entry {
+    /// Whose it is, and how long.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Entry::Said(role, text) => write!(f, "Said({role:?}, {} bytes)", text.len()),
+            Entry::Calls(calls) => write!(f, "Calls({calls:?})"),
+            Entry::Result(number, text) => write!(f, "Result({number}, {} bytes)", text.len()),
+        }
+    }
+}
+
+/// Whether `text` can be the schema of a tool: one JSON object, and not of too many parts.
+#[must_use]
+pub fn is_schema(text: &str) -> bool {
+    object(text.as_bytes(), "").is_ok()
+}
+
+/// The body of the request that asks `model`, as the server calls it, to answer what was `asked`. Of
+/// `settings` and of tools it has what is there: some servers refuse a request with a key that they do
 /// not know, `null` too.
 #[must_use]
-pub fn request(model: &str, settings: &Settings, turns: &[(Role, String)]) -> Vec<u8> {
-    let messages: Vec<Value> = turns
-        .iter()
-        .map(|(role, text)| {
-            let role = match role {
-                Role::System => "system",
-                Role::User => "user",
-                Role::Assistant => "assistant",
-            };
-            json!({"role": role, "content": text})
-        })
-        .collect();
+pub fn request(model: &str, settings: &Settings, asked: &Asked) -> Vec<u8> {
+    let id = |number: u16| format!("c{number}");
+    let mut messages: Vec<Value> = Vec::with_capacity(asked.entries.len());
+    for entry in &asked.entries {
+        match entry {
+            Entry::Said(role, text) => {
+                let role = match role {
+                    Role::System => "system",
+                    Role::User => "user",
+                    Role::Assistant => "assistant",
+                };
+                messages.push(json!({"role": role, "content": text}));
+            }
+            Entry::Calls(calls) => {
+                let calls = calls.iter().map(|call| {
+                    let function = json!({"name": call.name, "arguments": call.arguments});
+                    json!({"id": id(call.number), "type": "function", "function": function})
+                });
+                // `Questions` takes calls only after a turn.
+                if let Some(turn) = messages.last_mut() {
+                    turn["tool_calls"] = calls.collect();
+                }
+            }
+            Entry::Result(number, text) => messages.push(json!({
+                "role": "tool",
+                "tool_call_id": id(*number),
+                "content": text,
+            })),
+        }
+    }
     let mut body = json!({
         "model": model,
         "messages": messages,
@@ -90,7 +158,24 @@ pub fn request(model: &str, settings: &Settings, turns: &[(Role, String)]) -> Ve
             body[key] = value;
         }
     }
-    body.to_string().into_bytes()
+    let mut body = body.to_string();
+    if asked.offers_tools() {
+        // A schema goes as the client wrote it: parsed and printed, its keys would be in another
+        // order, and the model reads them in the order they have.
+        let tools = asked.tools.iter().map(|tool| {
+            let (name, text) = (json!(tool.name), json!(tool.text));
+            format!(
+                r#"{{"type":"function","function":{{"name":{name},"description":{text},"parameters":{}}}}}"#,
+                tool.schema
+            )
+        });
+        let tools = tools.collect::<Vec<_>>().join(",");
+        let tools = format!(r#","tools":[{tools}]"#);
+        // Before the end of the object. A long body must not take twice its size for this.
+        body.reserve_exact(tools.len());
+        body.insert_str(body.len() - 1, &tools);
+    }
+    body.into_bytes()
 }
 
 /// A server's list of its models: a `Write` for [`sumi_http::get_as`], which keeps what comes. A write
@@ -147,10 +232,21 @@ impl Write for ModelList {
 /// `Failure::Output`, also for a whole answer, and there is nothing left to tell. So the caller can
 /// close the connection at once: a server that keeps it open, or goes on, holds nobody.
 ///
+/// **With tools** it also gives the model's calls, after all the text, when the answer ends. What it
+/// cannot read as a call is a [`Piece::BrokenCall`], and then no call is given: one without a name or
+/// past a limit, one that the end of the body or of the model's tokens cut, and also an `error` event
+/// in the stream, whatever it says. Some servers read the model's calls themselves, and say in that way
+/// that they could not. Their words for it differ, so they are not looked at, and an error of another
+/// kind is told as a broken call too. A `finish_reason` of `error` stays a [`Piece::Failed`].
+///
 /// If `post` ends without a failure, the body ended before the answer did, or right at its last
 /// word. [`Reader::finish`] tells which.
 pub struct Reader<F: FnMut(Piece) -> bool> {
     give: F,
+    /// The question offered tools.
+    tools: bool,
+    /// The calls so far, by the server's index. Their numbers are given at the end.
+    calls: BTreeMap<u64, Call>,
     /// The last piece was given.
     over: bool,
     /// How many bytes were written here.
@@ -168,9 +264,12 @@ pub struct Reader<F: FnMut(Piece) -> bool> {
 }
 
 impl<F: FnMut(Piece) -> bool> Reader<F> {
-    pub fn new(give: F) -> Self {
+    /// A reader for the answer to a question that offered `tools`, or none.
+    pub fn new(tools: bool, give: F) -> Self {
         Reader {
             give,
+            tools,
+            calls: BTreeMap::new(),
             over: false,
             came: 0,
             told: 0,
@@ -199,7 +298,16 @@ impl<F: FnMut(Piece) -> bool> Reader<F> {
             };
         }
         self.end_event(EARLY);
-        self.fail(EARLY);
+        self.end_early();
+    }
+
+    /// The body has ended before the answer did. In the middle of a call that is a broken call.
+    fn end_early(&mut self) {
+        if self.calls.is_empty() {
+            self.fail(EARLY);
+        } else {
+            self.broken_call(false);
+        }
     }
 
     /// Takes a line, or a part of one, with its line end if that has come.
@@ -264,8 +372,12 @@ impl<F: FnMut(Piece) -> bool> Reader<F> {
         }
         let event = match object(data, unreadable) {
             Ok(event) => event,
+            Err(told) if told == EARLY => return self.end_early(),
             Err(told) => return self.fail(told),
         };
+        if self.tools && has_error(&event) {
+            return self.broken_call(false);
+        }
         if let Some(told) = error(&event) {
             return self.fail(&told);
         }
@@ -277,6 +389,9 @@ impl<F: FnMut(Piece) -> bool> Reader<F> {
             self.give(Piece::Thinking);
         }
         self.text(words(&delta["content"]));
+        if self.tools && !self.add_to_calls(&delta["tool_calls"]) {
+            return self.broken_call(false);
+        }
         // The answer ends here. `[DONE]`, and what a server may send before it, is not needed.
         match words(&choice["finish_reason"]) {
             "" => {}
@@ -306,15 +421,72 @@ impl<F: FnMut(Piece) -> bool> Reader<F> {
         }
     }
 
-    /// Gives the end of the answer.
+    /// Adds the fragments of calls in one event. False if they are none, or past a limit.
+    fn add_to_calls(&mut self, fragments: &Value) -> bool {
+        let fragments = match fragments {
+            Value::Null => return true,
+            Value::Array(fragments) => fragments,
+            _ => return false,
+        };
+        for fragment in fragments {
+            let Some(index) = fragment["index"].as_u64() else {
+                return false;
+            };
+            if self.calls.len() == CALLS_MAX && !self.calls.contains_key(&index) {
+                return false;
+            }
+            let call = self.calls.entry(index).or_insert_with(|| Call {
+                number: 0,
+                name: String::new(),
+                arguments: String::new(),
+            });
+            let function = &fragment["function"];
+            for (more, text, max) in [
+                (&function["name"], &mut call.name, TOOL_NAME_MAX),
+                (&function["arguments"], &mut call.arguments, ARGUMENTS_MAX),
+            ] {
+                let more = match more {
+                    Value::Null => "",
+                    Value::String(more) => more,
+                    _ => return false,
+                };
+                if more.len() > max - text.len() {
+                    return false;
+                }
+                text.push_str(more);
+            }
+            // A long call has no text for a while.
+            self.give(Piece::Thinking);
+        }
+        true
+    }
+
+    /// Gives the calls, and the end of the answer.
     fn end(&mut self, cut_short: bool) {
-        self.give(Piece::End { cut_short });
-        self.over = true;
+        // Of an answer that was cut short nobody knows whether the last call is whole.
+        let nameless = self.calls.values().any(|call| call.name.is_empty());
+        if nameless || cut_short && !self.calls.is_empty() {
+            return self.broken_call(cut_short);
+        }
+        for (number, call) in (1..).zip(mem::take(&mut self.calls).into_values()) {
+            self.give(Piece::Call(Call { number, ..call }));
+        }
+        self.last(Piece::End { cut_short });
+    }
+
+    /// Ends the answer with a call that cannot be read.
+    fn broken_call(&mut self, cut_short: bool) {
+        self.give(Piece::BrokenCall);
+        self.last(Piece::End { cut_short });
     }
 
     /// Gives up, and says why.
     fn fail(&mut self, why: &str) {
-        self.give(Piece::Failed(why.into()));
+        self.last(Piece::Failed(why.into()));
+    }
+
+    fn last(&mut self, piece: Piece) {
+        self.give(piece);
         self.over = true;
     }
 
@@ -337,13 +509,17 @@ fn object<'a>(data: &[u8], unreadable: &'a str) -> Result<Value, &'a str> {
     }
 }
 
+/// Whether a server tells an error in `event`. Some send `false` or null with every event that has none.
+fn has_error(event: &Value) -> bool {
+    !matches!(event["error"], Value::Null | Value::Bool(false))
+}
+
 /// The error that a server tells in `event`, if there is one: its words, fit to read.
 fn error(event: &Value) -> Option<String> {
-    // Some servers send `false` or null with every event that has no error.
-    let error = &event["error"];
-    if error.is_null() || *error == false {
+    if !has_error(event) {
         return None;
     }
+    let error = &event["error"];
     let told = why(error.as_str().unwrap_or(words(&error["message"])));
     Some(if told.is_empty() {
         NO_REASON.into()
@@ -427,6 +603,15 @@ mod tests {
         Piece::Failed(why.into())
     }
 
+    /// A conversation without tools.
+    fn turns(turns: &[(Role, &str)]) -> Asked {
+        let said = |&(role, text): &(Role, &str)| Entry::Said(role, text.into());
+        Asked {
+            tools: Vec::new(),
+            entries: turns.iter().map(said).collect(),
+        }
+    }
+
     /// An event with `content` as the next text.
     fn said(content: &str) -> String {
         let event = json!({"choices": [{"delta": {"content": content}}]});
@@ -435,8 +620,13 @@ mod tests {
 
     /// What a reader gives for `writes` and a finish, and whether every write was taken.
     fn read<'a>(writes: impl IntoIterator<Item = &'a [u8]>) -> (Vec<Piece>, bool) {
+        read_as(false, writes)
+    }
+
+    /// The same for a question that offered `tools`, or none.
+    fn read_as<'a>(tools: bool, writes: impl IntoIterator<Item = &'a [u8]>) -> (Vec<Piece>, bool) {
         let mut pieces = Vec::new();
-        let mut reader = Reader::new(|piece| {
+        let mut reader = Reader::new(tools, |piece| {
             pieces.push(piece);
             true
         });
@@ -460,7 +650,7 @@ mod tests {
     #[test]
     fn request_is_a_streaming_chat() {
         let model = "Qwen3.8 \"27B\"";
-        let body = request(model, &Settings::default(), &[(Role::User, "hi".into())]);
+        let body = request(model, &Settings::default(), &turns(&[(Role::User, "hi")]));
         assert_eq!(
             serde_json::from_slice::<Value>(&body).unwrap(),
             json!({
@@ -471,11 +661,11 @@ mod tests {
             })
         );
 
-        let turns = [
-            (Role::System, "be \"short\"\n".into()),
-            (Role::User, "é\u{1b}".into()),
-            (Role::Assistant, String::new()),
-        ];
+        let turns = turns(&[
+            (Role::System, "be \"short\"\n"),
+            (Role::User, "é\u{1b}"),
+            (Role::Assistant, ""),
+        ]);
         let body: Value =
             serde_json::from_slice(&request(model, &Settings::default(), &turns)).unwrap();
         assert_eq!(
@@ -502,7 +692,7 @@ mod tests {
                 other => panic!("{more}: {other:?}"),
             }
         };
-        let turns = [(Role::User, "hi".into())];
+        let turns = turns(&[(Role::User, "hi")]);
         for (more, effort, rest) in [
             ("", "", ""),
             ("effort = \"none\"", r#""reasoning_effort":"none","#, ""),
@@ -1087,7 +1277,7 @@ mod tests {
         let event = said(&"€".repeat(500));
         let mut told = 0;
         let mut last = Vec::new();
-        let mut reader = Reader::new(|piece| {
+        let mut reader = Reader::new(false, |piece| {
             match piece {
                 Piece::Text(text) => told += text.len(),
                 piece => last.push(piece),
@@ -1118,7 +1308,7 @@ mod tests {
             format!(": {}\n", "a".repeat(200_000)),
         ] {
             let (mut thoughts, mut last) = (0, Vec::new());
-            let mut reader = Reader::new(|piece| {
+            let mut reader = Reader::new(false, |piece| {
                 match piece {
                     Piece::Thinking => thoughts += 1,
                     piece => last.push(piece),
@@ -1139,7 +1329,7 @@ mod tests {
     fn a_reader_stops_when_nobody_listens() {
         for stop_at in 1..=4 {
             let mut given = 0;
-            let mut reader = Reader::new(|_| {
+            let mut reader = Reader::new(false, |_| {
                 given += 1;
                 given < stop_at
             });
@@ -1191,7 +1381,7 @@ mod tests {
             answer.extend(stream.split_inclusive("\n\n").map(str::to_owned));
             let mut server = Server { answer, closes };
             let mut came = Vec::new();
-            let mut reader = Reader::new(|piece| {
+            let mut reader = Reader::new(false, |piece| {
                 came.push(piece);
                 listens
             });
@@ -1272,5 +1462,389 @@ mod tests {
             let last = |p: &Piece| matches!(p, Piece::End { .. } | Piece::Failed(_));
             assert_eq!(came.iter().position(last), Some(came.len() - 1));
         }
+    }
+
+    fn call(number: u16, name: &str, arguments: &str) -> Call {
+        Call {
+            number,
+            name: name.into(),
+            arguments: arguments.into(),
+        }
+    }
+
+    /// The bytes that went out before there were tools.
+    #[test]
+    fn without_tools_the_request_is_the_same_bytes() {
+        let asked = turns(&[
+            (Role::System, "be short"),
+            (Role::User, "one"),
+            (Role::Assistant, "1"),
+            (Role::User, "tw\"o"),
+        ]);
+        let body = request("q", &Settings::default(), &asked);
+        assert_eq!(
+            String::from_utf8(body).unwrap(),
+            concat!(
+                r#"{"max_tokens":8192,"messages":[{"content":"be short","role":"system"},"#,
+                r#"{"content":"one","role":"user"},{"content":"1","role":"assistant"},"#,
+                r#"{"content":"tw\"o","role":"user"}],"model":"q","stream":true}"#,
+            )
+        );
+    }
+
+    #[test]
+    fn tools_calls_and_results_as_a_server_wants_them() {
+        let schema = r#"{"type": "object", "properties": {"window": {"type": "string"}}, "required": ["window"]}"#;
+        let tool = |name: &str, text: &str, schema: &str| Tool {
+            name: name.into(),
+            text: text.into(),
+            schema: schema.into(),
+        };
+        let mut asked = turns(&[(Role::User, "hi"), (Role::Assistant, "")]);
+        asked.tools = vec![
+            tool("windows", "Lists \"all\".", "{}"),
+            tool("look", "é", schema),
+        ];
+        asked.entries.extend([
+            Entry::Calls(vec![
+                call(3, "windows", "{}"),
+                call(4, "look", r#"{"window":"@abc1"}"#),
+            ]),
+            Entry::Result(3, "5 \"windows\"".into()),
+            Entry::Result(4, "Orders".into()),
+            Entry::Said(Role::Assistant, "One more.".into()),
+            Entry::Calls(vec![call(5, "windows", "")]),
+            Entry::Result(5, String::new()),
+        ]);
+        let settings = Settings {
+            top_k: Some(20),
+            ..Settings::default()
+        };
+        let text = String::from_utf8(request("q", &settings, &asked)).unwrap();
+        let body: Value = serde_json::from_str(&text).unwrap();
+        let made = |id: &str, name: &str, arguments: &str| json!({"id": id, "type": "function", "function": {"name": name, "arguments": arguments}});
+        assert_eq!(
+            body,
+            json!({
+                "model": "q",
+                "messages": [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": "", "tool_calls": [
+                        made("c3", "windows", "{}"),
+                        made("c4", "look", "{\"window\":\"@abc1\"}"),
+                    ]},
+                    {"role": "tool", "tool_call_id": "c3", "content": "5 \"windows\""},
+                    {"role": "tool", "tool_call_id": "c4", "content": "Orders"},
+                    {"role": "assistant", "content": "One more.", "tool_calls": [
+                        made("c5", "windows", ""),
+                    ]},
+                    {"role": "tool", "tool_call_id": "c5", "content": ""},
+                ],
+                "stream": true,
+                "max_tokens": 8192,
+                "top_k": 20,
+                "tools": [
+                    {"type": "function", "function": {
+                        "name": "windows", "description": "Lists \"all\".", "parameters": {},
+                    }},
+                    {"type": "function", "function": {
+                        "name": "look", "description": "é",
+                        "parameters": serde_json::from_str::<Value>(schema).unwrap(),
+                    }},
+                ],
+            })
+        );
+        // A model reads the arguments in the order that the client gave them.
+        assert!(
+            text.contains(&format!("\"parameters\":{schema}}}")),
+            "{text}"
+        );
+
+        // The next question of the same loop begins with the same bytes, up to where its messages go on.
+        let (before, _) = text.split_once("],\"model\"").unwrap();
+        asked.entries.push(Entry::Said(Role::User, "more".into()));
+        let longer = String::from_utf8(request("q", &settings, &asked)).unwrap();
+        assert!(longer.starts_with(before));
+    }
+
+    #[test]
+    fn a_schema_is_one_object() {
+        for good in ["{}", " {\"a\":[1,{}]}\n"] {
+            assert!(is_schema(good), "{good}");
+        }
+        let many = format!("{{\"a\":[{}0]}}", "0,".repeat(PARTS_MAX));
+        for bad in ["", "[]", "5", "null", "{", "{}{}", "{},", "\"{}\"", &many] {
+            assert!(!is_schema(bad), "{bad:.20}");
+        }
+    }
+
+    /// An event with these pieces of calls.
+    fn parts(calls: Value) -> String {
+        let event = json!({"choices": [{"delta": {"content": null, "tool_calls": calls}}]});
+        format!("data: {event}\n\n")
+    }
+
+    /// An event that ends the answer for `reason`.
+    fn finish(reason: &str) -> String {
+        let event = json!({"choices": [{"delta": {}, "finish_reason": reason}]});
+        format!("data: {event}\n\n")
+    }
+
+    /// What a client that offered tools gets of `stream`, without the signs of life.
+    fn called(stream: &str) -> Vec<Piece> {
+        let (mut came, _) = read_as(true, [stream.as_bytes()]);
+        came.retain(|piece| *piece != Piece::Thinking);
+        came
+    }
+
+    #[test]
+    fn fragments_become_one_call() {
+        let stream = [
+            said("I look."),
+            parts(
+                json!([{"index": 0, "id": "x", "type": "function", "function": {"name": "look", "arguments": ""}}]),
+            ),
+            parts(json!([{"index": 0, "function": {"arguments": "{\"win"}}])),
+            // The second call begins in the middle of the first, and after it.
+            parts(json!([{"index": 4, "id": "y", "function": {"name": "windows"}}])),
+            parts(json!([
+                {"index": 0, "function": {"name": null, "arguments": "dow\":"}},
+                {"index": 4, "function": {"arguments": "{}"}},
+            ])),
+            said(" And more."),
+            parts(json!([{"index": 0, "function": {"arguments": "\"é\"}"}}])),
+        ]
+        .concat();
+        let whole = [
+            text("I look."),
+            text(" And more."),
+            Piece::Call(call(1, "look", "{\"window\":\"é\"}")),
+            Piece::Call(call(2, "windows", "{}")),
+            END,
+        ];
+        for end in [
+            finish("tool_calls"),
+            finish("stop"),
+            "data: [DONE]\n\n".into(),
+        ] {
+            let stream = [stream.as_str(), &end].concat();
+            assert_eq!(called(&stream), whole);
+            // Wherever the connection cuts it.
+            let (came, _) = read_as(true, stream.as_bytes().chunks(1));
+            let calls = came.into_iter().filter(|piece| *piece != Piece::Thinking);
+            assert_eq!(calls.collect::<Vec<_>>(), whole);
+        }
+        // Each piece of a call says that the model is at work: a long one has no text.
+        let (came, _) = read_as(true, [stream.as_bytes()]);
+        let signs = came.iter().filter(|piece| **piece == Piece::Thinking);
+        assert_eq!(signs.count(), 6);
+        // By the index, and not by which came first.
+        let turned = [
+            parts(json!([{"index": 1, "function": {"name": "b", "arguments": "{}"}}])),
+            parts(json!([{"index": 0, "function": {"name": "a", "arguments": "{}"}}])),
+            finish("tool_calls"),
+        ];
+        let turned = called(&turned.concat());
+        assert_eq!(
+            turned[..2],
+            [
+                Piece::Call(call(1, "a", "{}")),
+                Piece::Call(call(2, "b", "{}"))
+            ]
+        );
+        // None and null are no call.
+        for none in [json!([]), json!(null)] {
+            let stream = [parts(none), said("a"), finish("stop")].concat();
+            let (came, _) = read_as(true, [stream.as_bytes()]);
+            assert_eq!(came, [text("a"), END]);
+        }
+    }
+
+    /// Who offered no tools gets what came before there were any.
+    #[test]
+    fn without_tools_a_call_is_nothing() {
+        let stream = [
+            said("a"),
+            parts(json!([{"index": 0, "function": {"name": "look", "arguments": "{}"}}])),
+            parts(json!("no call")),
+            finish("tool_calls"),
+        ];
+        assert_eq!(pieces(&stream.concat()), [text("a"), END]);
+    }
+
+    fn half_a_call() -> String {
+        parts(json!([{"index": 0, "function": {"name": "look", "arguments": "{\"w"}}]))
+    }
+
+    #[test]
+    fn an_error_in_the_stream_with_tools_is_a_broken_call() {
+        for error in [
+            json!("Generation ended with an incomplete tool call."),
+            json!({"message": "no memory"}),
+            json!({"code": 5}),
+            json!(true),
+        ] {
+            let event = format!("data: {}\n\n", json!({"error": error}));
+            for (before, given) in [
+                (String::new(), vec![]),
+                (said("a"), vec![text("a")]),
+                (half_a_call(), vec![]),
+            ] {
+                let stream = [before.as_str(), &event, &said("late")].concat();
+                let expected = [given, vec![Piece::BrokenCall, END]].concat();
+                assert_eq!(called(&stream), expected, "{error}");
+            }
+        }
+        // No error, as without tools.
+        let none = "data: {\"error\":false,\"choices\":[]}\n\n";
+        assert_eq!(called(&[none, &finish("stop")].concat()), [END]);
+        // Nor is it a call if there never was a stream, or the server's filter stopped the model.
+        assert_eq!(called("{\"error\":\"no memory\"}"), [failed("no memory")]);
+        assert_eq!(called(&finish("content_filter")), [failed(FILTERED)]);
+    }
+
+    #[test]
+    fn the_same_error_without_tools_is_a_failure() {
+        let words = "Generation ended with an incomplete tool call.";
+        let event = format!("data: {}\n\n", json!({"error": words}));
+        let stream = [said("a"), half_a_call(), event].concat();
+        assert_eq!(pieces(&stream), [text("a"), failed(words)]);
+    }
+
+    #[test]
+    fn a_call_that_is_too_long_is_broken() {
+        let one = |name: &str, arguments: &str| {
+            let half = arguments.len() / 2;
+            [
+                parts(
+                    json!([{"index": 0, "function": {"name": name, "arguments": arguments[..half]}}]),
+                ),
+                parts(json!([{"index": 0, "function": {"arguments": arguments[half..]}}])),
+                finish("tool_calls"),
+            ]
+            .concat()
+        };
+        let (name, long) = ("n".repeat(TOOL_NAME_MAX), "a".repeat(ARGUMENTS_MAX));
+        assert_eq!(
+            called(&one(&name, &long)),
+            [Piece::Call(call(1, &name, &long)), END]
+        );
+        let broken = [Piece::BrokenCall, END];
+        assert_eq!(called(&one(&(name.clone() + "n"), "{}")), broken);
+        assert_eq!(called(&one(&name, &(long + "a"))), broken);
+        let many = |calls: usize| {
+            let part = |i| json!({"index": i, "function": {"name": "n", "arguments": "{}"}});
+            let all: Vec<_> = (0..calls).map(part).collect();
+            called(&[parts(all.into()), finish("tool_calls")].concat())
+        };
+        assert_eq!(many(CALLS_MAX).len(), CALLS_MAX + 1);
+        assert_eq!(many(CALLS_MAX + 1), broken);
+        // It is over there: a server that goes on for ever is not listened to.
+        let endless =
+            parts(json!([{"index": 0, "function": {"name": "n", "arguments": "a".repeat(1000)}}]));
+        let mut writes = 0;
+        let mut last = Vec::new();
+        let mut reader = Reader::new(true, |piece| {
+            if piece != Piece::Thinking {
+                last.push(piece);
+            }
+            true
+        });
+        while writes < 100 && reader.write(endless.as_bytes()).is_ok() {
+            writes += 1;
+        }
+        reader.finish();
+        assert_eq!((writes, last), (4, broken.to_vec()));
+    }
+
+    /// Nothing is guessed: what is no call, or half of one, is broken, and the whole ones beside it
+    /// are not given.
+    #[test]
+    fn half_a_call_is_broken() {
+        let whole = parts(json!([{"index": 0, "function": {"name": "a", "arguments": "{}"}}]));
+        let broken = [Piece::BrokenCall, END];
+        for part in [
+            json!([{"index": 1, "function": {"arguments": "{}"}}]),
+            json!([{"index": 1, "function": {"name": "", "arguments": "{}"}}]),
+            json!([{"index": 1}]),
+            json!([{"function": {"name": "a", "arguments": "{}"}}]),
+            json!([{"index": -1, "function": {"name": "a"}}]),
+            json!([{"index": 1, "function": {"name": 5}}]),
+            json!([{"index": 1, "function": {"name": "a", "arguments": {"window": "b"}}}]),
+            json!(["a"]),
+            json!("a"),
+            json!({"index": 1}),
+        ] {
+            let stream = [whole.as_str(), &parts(part.clone()), &finish("tool_calls")].concat();
+            assert_eq!(called(&stream), broken, "{part}");
+        }
+        // The body ends in the middle: after an event, and within one.
+        assert_eq!(called(&half_a_call()), broken);
+        let cut = [half_a_call(), "data: {\"choices\":[{\"del".into()].concat();
+        assert_eq!(called(&cut), broken);
+        // Without a call that is an answer that ended early, as before.
+        assert_eq!(called(&said("a")), [text("a"), failed(EARLY)]);
+        // The model came to its limit, perhaps within the call.
+        assert_eq!(
+            called(&[half_a_call(), finish("length")].concat()),
+            [Piece::BrokenCall, CUT_SHORT]
+        );
+        assert_eq!(called(&finish("length")), [CUT_SHORT]);
+    }
+
+    /// As [`damaged_streams_are_only_refused`], with a call in the stream.
+    #[test]
+    fn damaged_calls_are_only_refused() {
+        let mut seed = 4002u64;
+        let mut random = |n: usize| {
+            seed ^= seed >> 12;
+            seed ^= seed << 25;
+            seed ^= seed >> 27;
+            (seed.wrapping_mul(0x2545_F491_4F6C_DD1D) % n as u64) as usize
+        };
+        let whole = [
+            &said("a"),
+            &half_a_call(),
+            &half_a_call(),
+            &finish("tool_calls"),
+        ]
+        .map(String::as_str)
+        .concat();
+        let mut buf = vec![0; 32 * 1024];
+        let (mut calls, mut broken) = (0, 0);
+        for _ in 0..20_000 {
+            let mut stream = whole.as_bytes().to_vec();
+            for _ in 0..1 + random(3) {
+                let at = random(stream.len());
+                match random(3) {
+                    0 => stream[at] = random(256) as u8,
+                    1 => stream[at] = b"\n:{}[]\",0"[random(9)],
+                    _ => drop(stream.remove(at)),
+                }
+            }
+            let (came, _) = read_as(true, [&stream[..]]);
+            for piece in &came {
+                piece.encode(&mut buf).expect("every piece can be sent");
+            }
+            let last = |p: &Piece| matches!(p, Piece::End { .. } | Piece::Failed(_));
+            assert_eq!(came.iter().position(last), Some(came.len() - 1));
+            calls += usize::from(came.iter().any(|p| matches!(p, Piece::Call(_))));
+            broken += usize::from(came.contains(&Piece::BrokenCall));
+        }
+        assert!(calls > 100 && broken > 100, "{calls} {broken}");
+    }
+
+    #[test]
+    fn debug_shows_no_words_of_a_question() {
+        let mut asked = turns(&[(Role::User, "SECRET")]);
+        asked.entries.extend([
+            Entry::Calls(vec![call(1, "SECRET", "SECRET")]),
+            Entry::Result(1, "SECRET".into()),
+        ]);
+        let shown = format!("{asked:?}");
+        assert!(
+            shown.contains("Result") && !shown.contains("SECRET"),
+            "{shown}"
+        );
     }
 }

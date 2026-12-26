@@ -46,7 +46,7 @@ pub fn run(work: Work, wake: impl Fn(), ended: impl FnOnce(Option<Piece>)) {
 fn answer(work: Work, wake: &impl Fn()) -> Option<Piece> {
     let Work {
         entry,
-        turns,
+        asked,
         pipe,
         told,
         ..
@@ -64,9 +64,10 @@ fn answer(work: Work, wake: &impl Fn()) -> Option<Piece> {
             Err(last) => return Some(last),
         },
     };
-    let mut body = chat::request(&model, &entry.settings, &turns);
+    let mut body = chat::request(&model, &entry.settings, &asked);
+    let tools = asked.offers_tools();
     // The body has it all again, and stays as long as the answer comes.
-    drop(turns);
+    drop(asked);
     body.shrink_to_fit();
     let mut server = match reach(&mut network, &entry.address) {
         Ok(server) => server,
@@ -74,7 +75,7 @@ fn answer(work: Work, wake: &impl Fn()) -> Option<Piece> {
     };
 
     let mut last = None;
-    let mut reader = Reader::new(|piece| {
+    let mut reader = Reader::new(tools, |piece| {
         match &piece {
             Piece::End { .. } | Piece::Failed(_) => {
                 last = Some(piece);
@@ -83,7 +84,10 @@ fn answer(work: Work, wake: &impl Fn()) -> Option<Piece> {
             Piece::Text(text) => {
                 told.fetch_add(text.len(), Ordering::Relaxed);
             }
-            Piece::Thinking => {}
+            Piece::Call(call) => {
+                told.fetch_add(call.name.len() + call.arguments.len(), Ordering::Relaxed);
+            }
+            Piece::Thinking | Piece::BrokenCall => {}
         }
         let put = pipe.put(piece);
         if put == Put::Wake {
@@ -283,9 +287,10 @@ mod tests {
     use std::thread;
     use std::time::Instant;
 
-    use sumi_proto::llm::{Role, WHY_MAX};
+    use sumi_proto::llm::{Call, Role, Tool, WHY_MAX};
 
     use super::*;
+    use crate::chat::Asked;
     use crate::models::{Found, List};
 
     /// Long enough for any machine: only a failure takes it.
@@ -313,7 +318,10 @@ mod tests {
         Work {
             conn: 1,
             entry: entry.clone(),
-            turns: vec![(Role::User, "hi".into())],
+            asked: Asked {
+                tools: Vec::new(),
+                entries: vec![chat::Entry::Said(Role::User, "hi".into())],
+            },
             pipe: Arc::new(Pipe::default()),
             told: Arc::new(AtomicUsize::new(0)),
         }
@@ -445,6 +453,53 @@ mod tests {
             r#"{"content":"hi","role":"user"}"#,
         ] {
             assert!(sent.contains(part), "{part}: {sent}");
+        }
+    }
+
+    /// A call comes through the pipe, for who offered a tool. For who did not it is no part of the
+    /// answer, and an error of the server's is one.
+    #[test]
+    fn a_call_goes_to_who_offered_tools() {
+        const CALL: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"a\",\"tool_calls\":[{\"index\":0,\
+                            \"function\":{\"name\":\"look\",\"arguments\":\"{}\"}}]}}]}\n\n";
+        const DONE: &str = "data: [DONE]\n\n";
+        const ERROR: &str = "data: {\"error\":\"SECRET\"}\n\n";
+        let end = || Some(Piece::End { cut_short: false });
+        let failure = || Some(Piece::Failed("My Mac: SECRET".into()));
+        let call = Piece::Call(Call {
+            number: 1,
+            name: "look".into(),
+            arguments: "{}".into(),
+        });
+        for (tools, then, given, last, bytes) in [
+            (true, DONE, Some(call), end(), 7),
+            (true, ERROR, Some(Piece::BrokenCall), end(), 1),
+            (false, DONE, None, end(), 1),
+            (false, ERROR, None, failure(), 1),
+        ] {
+            let (address, _got) = server(&format!("{OK}{CALL}{then}"));
+            let mut work = work(&address);
+            if tools {
+                work.asked.tools.push(Tool {
+                    name: "look".into(),
+                    text: "Looks.".into(),
+                    schema: "{}".into(),
+                });
+            }
+            let (pipe, told) = (work.pipe.clone(), work.told.clone());
+            assert_eq!(self::last(work), last, "{tools} {then}");
+            let mut came: Vec<_> = std::iter::from_fn(|| pipe.take()).collect();
+            came.retain(|piece| *piece != Piece::Thinking);
+            let text = Piece::Text("a".into());
+            assert_eq!(
+                came,
+                [Some(text), given]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+            );
+            // The size for the log has the call too.
+            assert_eq!(told.load(Ordering::Relaxed), bytes);
         }
     }
 

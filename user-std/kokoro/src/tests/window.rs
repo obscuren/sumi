@@ -53,7 +53,7 @@ pub fn nodes(rig: &mut Rig) -> Vec<Node> {
 }
 
 impl Rig {
-    fn new(desk: Desk) -> Rig {
+    pub fn new(desk: Desk) -> Rig {
         Rig::with_sheet(desk, Sheet::default(), (640, 480))
     }
 
@@ -252,7 +252,9 @@ impl Rig {
         };
         self.looked.push(format!("{act:?}"));
         match act {
-            Act::ListWindows(ticket) => self.window.windows(ticket, self.desk.rows.clone()),
+            Act::ListWindows(ticket) | Act::Run { ticket, .. } => {
+                self.window.windows(ticket, self.desk.rows.clone());
+            }
             Act::Read(ticket, row) => {
                 let mut all = self.desk.inside.iter();
                 let inside = all.find(|(window, _)| *window == row.window);
@@ -3438,6 +3440,8 @@ fn a_thread_that_cannot_start_is_an_error_too() {
     while rig.look() {}
     let job = rig.window.job().unwrap();
     rig.window.done(job.ticket());
+    // Without a model the windows are read all the same.
+    while rig.look() {}
     assert_eq!(rig.window.waiting(), "");
     assert!(rig.there(NOTICE) || rig.sees("The model service"));
     let mut rig = Rig::opened();
@@ -3548,7 +3552,7 @@ fn a_box_stays_as_it_was_clicked_while_kokoro_looks() {
 }
 
 const MAIN: &str = include_str!("../main.rs");
-const SOURCES: [&str; 7] = [
+const SOURCES: [&str; 9] = [
     MAIN,
     include_str!("../lib.rs"),
     include_str!("../shown.rs"),
@@ -3556,6 +3560,8 @@ const SOURCES: [&str; 7] = [
     include_str!("../view.rs"),
     include_str!("../window.rs"),
     include_str!("../work.rs"),
+    include_str!("../steps.rs"),
+    include_str!("../trail.rs"),
 ];
 
 /// A source without its comments.
@@ -3585,8 +3591,9 @@ fn ask_is_the_only_act_that_sends() {
     let window = code(include_str!("../window.rs"));
     let act = window.find("Act::Ask {").unwrap();
     assert!(window[act..].contains("work: Work::Ask {"));
-    // One thread, for one job after the other.
-    assert_eq!((count("Background::pieces("), count("thread::")), (1, 0));
+    // One thread, for one job after the other. In it a job waits for a service that is busy.
+    assert_eq!((count("Background::pieces("), count("thread::")), (1, 1));
+    assert!(code(include_str!("../work.rs")).contains("use std::thread::sleep;"));
     // The Kokoro of `kokoro-check` sends what it shows too, and only that one.
     let lines: Vec<_> = main.lines().collect();
     let checks = |line: &&[&str]| line[1].contains("guest_check");
@@ -3611,12 +3618,13 @@ fn only_the_desktop_says_what_the_windows_are() {
     for act in [
         "Act::ListWindows(ticket) => reader.windows(move |rows| window.windows(ticket, rows)),",
         "Act::Read(ticket, row) => reader.read(&row, move |inside| window.read(ticket, inside)),",
+        "Act::Run { ticket, .. } => reader.windows(move |rows| window.windows(ticket, rows)),",
     ] {
         assert_eq!(main.matches(act).count(), 1, "{act}");
     }
     assert!(!main.contains("ReadError") && !main.contains("Err("));
     let all = SOURCES.map(code).concat();
-    assert_eq!(all.matches("reader.").count(), 2);
+    assert_eq!(all.matches("reader.").count(), 3);
 }
 
 /// The log, a panic and a `Debug` output are for others than the person.
@@ -3636,7 +3644,7 @@ fn nothing_writes_words_anywhere_else() {
             assert!(!source.contains(word), "{word}");
         }
     }
-    for source in [MAIN, SOURCES[4], SOURCES[5], SOURCES[6]] {
+    for source in [MAIN, SOURCES[4], SOURCES[5], SOURCES[6], SOURCES[8]] {
         assert!(!code(source).contains("Debug"));
     }
 }

@@ -7,7 +7,8 @@
 //! A [`Context`] has the windows that go along with a question, as text. [`Context::named`] also gives
 //! the things in them short [`Names`], and a [`Reader`] finds those in the answer. [`with_input`] does
 //! for a text from a pipe or a file what a [`Context`] does for windows. The lines around such a text
-//! have the [`Code`] of the conversation.
+//! have the [`Code`] of the conversation. A model that can call [`Tools`] gets no windows with the
+//! question: it asks for what it needs, and [`Looking`] has the question until it answers.
 //!
 //! ```
 //! use sumi_ai::fake::Fake;
@@ -42,10 +43,13 @@ mod conversation;
 mod error;
 pub mod fake;
 mod input;
+mod itself;
+mod looking;
 mod names;
 mod reply;
 mod service;
 mod stop;
+mod tools;
 
 use std::fmt;
 use std::iter::FusedIterator;
@@ -54,14 +58,17 @@ use sumi_proto::llm::{NAME_MAX, PLACE_MAX};
 
 pub use code::{Code, Hiding, random};
 pub use context::{Context, RULES, RULES_FOR_INPUT, RULES_WITH_NAMES, Rules, Seen};
-pub use conversation::Conversation;
+pub use conversation::{Conversation, Entry};
 pub use error::{Error, Result};
 pub use input::{visible, with_input};
+pub use itself::{About, Date, NAME, itself, now};
+pub use looking::{Ended, Listed, Looking, Next, Outcome, list};
 pub use names::{Names, Target};
 pub use reply::{Reader, Reply, Span, What, read};
 pub use service::Service;
 pub use stop::Stop;
-pub use sumi_proto::llm::Role;
+pub use sumi_proto::llm::{Call, Role, Tool};
+pub use tools::{Filter, FindRequest, Name, Request, Tools};
 
 /// The computer a model runs on, with the name that the administrator gave it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -106,6 +113,8 @@ pub struct Model {
     pub default: bool,
     /// The service's [`mark`](sumi_proto::llm::Model::mark), or 0 if it is not from there.
     mark: u64,
+    tools: bool,
+    called: Option<String>,
 }
 
 impl Model {
@@ -118,7 +127,23 @@ impl Model {
             place,
             default,
             mark: 0,
+            tools: false,
+            called: None,
         }
+    }
+
+    /// Whether it can call tools, as the administrator says. Only then
+    /// [`offer`](Conversation::offer) it some.
+    #[must_use]
+    pub fn tools(&self) -> bool {
+        self.tools
+    }
+
+    /// What the model itself is called, such as `Qwen3.8 27B`, if the administrator says it. The
+    /// [`name`](Model::name) is only a word to ask it by.
+    #[must_use]
+    pub fn called(&self) -> Option<&str> {
+        self.called.as_deref()
     }
 
     /// Stands for the server and the model there, for a program that has to know in a later run
@@ -177,6 +202,11 @@ pub enum Piece {
     Text(String),
     /// The model is working and has no more text yet. It may come before the text and within it.
     Thinking,
+    /// The model calls a tool. Calls come after the text, and only if the conversation has an
+    /// [`offer`](Conversation::offer). Nobody has checked them: read one with [`Request::read`].
+    Call(Call),
+    /// The model tried to call a tool, and nobody can read the call.
+    BrokenCall,
     /// The answer is over.
     End {
         /// It stopped at a limit, not where the model meant to.

@@ -22,6 +22,7 @@ mod news;
 mod panel;
 mod sending;
 mod talking;
+mod tools;
 mod window;
 mod words;
 
@@ -222,7 +223,9 @@ impl Desk {
     fn answer(&mut self, act: Act) -> Vec<Act> {
         self.acts.push(format!("{act:?}"));
         match act {
-            Act::ListWindows(ticket) => self.kokoro.windows(ticket, self.rows.clone()),
+            Act::ListWindows(ticket) | Act::Run { ticket, .. } => {
+                self.kokoro.windows(ticket, self.rows.clone())
+            }
             Act::Read(ticket, row) => {
                 self.read.push(row.window);
                 let mut its = self
@@ -243,6 +246,7 @@ impl Desk {
                 let mut acts = Vec::new();
                 match self.fake.ask(To::Announced(&to), &conversation, &stop) {
                     Ok(answer) => {
+                        self.kokoro.taken(ticket);
                         for piece in answer {
                             acts.extend(self.kokoro.piece(ticket, piece));
                         }

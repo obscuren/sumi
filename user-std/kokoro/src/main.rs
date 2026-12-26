@@ -78,6 +78,8 @@ fn look(reader: &Reader, window: &Window, act: Act) {
     match act {
         Act::ListWindows(ticket) => reader.windows(move |rows| window.windows(ticket, rows)),
         Act::Read(ticket, row) => reader.read(&row, move |inside| window.read(ticket, inside)),
+        // The only thing so far that a model can look up.
+        Act::Run { ticket, .. } => reader.windows(move |rows| window.windows(ticket, rows)),
         // Those two are a `Job`.
         Act::ListModels(_) | Act::Ask { .. } => {}
     }

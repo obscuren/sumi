@@ -286,7 +286,7 @@ impl Reading {
         let skip = std::mem::take(&mut self.skip);
         match rest.as_bytes()[0] {
             b' ' if skip => self.at += 1,
-            b' ' | b'(' | b'[' | b'@' => match names.begin(rest, self.ended) {
+            b' ' | b'(' | b'[' | b'@' => match names.starts(rest, self.ended) {
                 Look::More => return false,
                 Look::No => self.show(1),
                 Look::Yes((len, numbers)) => {

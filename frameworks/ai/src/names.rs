@@ -1,4 +1,4 @@
-//! Short names for the things in a [`Context`](crate::Context).
+//! Short names for the things in a [`Context`](crate::Context), and for those that a model looks for.
 //!
 //! A name is `@`, three letters and a number, such as `@kqz12`. The letters are the tag. It is drawn at
 //! random for each question, after the windows were read, and it occurs in no text that goes along. So
@@ -6,9 +6,12 @@
 //! one. A model that repeats what it read makes no mark by that. It can still point at the wrong thing.
 
 use std::collections::BTreeMap;
+use std::fmt;
 
 use sumi_exchange::semantics::Spot;
 use sumi_proto::llm::is_unseen;
+
+use crate::code::Code;
 
 /// The letters of a tag, and how many tags there are.
 const LETTERS: usize = 3;
@@ -24,29 +27,51 @@ const TOGETHER: usize = 8;
 /// A thing that an answer points at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Target {
-    /// Its window, as a place in the list that [`Context::named`](crate::Context::named) got.
+    /// Its window, as a place in the list that [`Context::named`](crate::Context::named) got, or as
+    /// [`Listed::window`](crate::Listed::window).
     pub window: usize,
     /// What it is in that window.
     pub spot: Spot,
 }
 
-/// The names in the [`Context`](crate::Context) of one question. It has only those that stand in the
-/// text that goes. What was cut or had no room has none, so nothing can point at it.
+/// The names of one question. Those of [`Context::named`](crate::Context::named) are only the ones that
+/// stand in the text that goes. What was cut or had no room has none, so nothing can point at it.
 ///
 /// It is empty if no name could be given. Then the answer is read without marks.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+///
+/// Its `Debug` tells how many there are. What they stand for has titles and texts.
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Names {
     /// `@` and the tag.
     sign: String,
     things: BTreeMap<u32, Thing>,
 }
 
+impl fmt::Debug for Names {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Names({})", self.things.len())
+    }
+}
+
 /// What has a name.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Thing {
     pub(crate) target: Target,
     /// What its lines call it.
     pub(crate) labels: Vec<String>,
+}
+
+impl Thing {
+    fn is_called(&mut self, labels: &[&str]) {
+        for label in labels {
+            // As it was sent, and so as the model repeats it.
+            let label: String = sumi_proto::llm::seen(label).collect();
+            let label = label.trim();
+            if !label.is_empty() && !self.labels.iter().any(|known| known == label) {
+                self.labels.push(label.into());
+            }
+        }
+    }
 }
 
 /// What the start of a text is, if that can be told already.
@@ -65,13 +90,71 @@ impl<T> Look<T> {
     }
 }
 
+/// The tag of the names of kept rows, such as `@rows1`.
+const ROWS: &str = "@row";
+
 impl Names {
+    /// Names for things that come one by one, while a model [looks](crate::Looking) for them. Begin with new
+    /// ones for each question.
+    ///
+    /// `others` are all texts that are known by now: the words of the person, the conversation and the titles
+    /// of the windows. `None` if no tag could be drawn that is in none of them. What is read later can have
+    /// it only by chance, as nobody who writes a text gets to see it before.
+    ///
+    /// Draw again if the names [`could_hold`](Names::could_hold) the code of the question.
+    #[must_use]
+    pub fn begin(others: &[&str], random: &mut dyn FnMut() -> [u8; LETTERS]) -> Option<Names> {
+        let taken = others.iter().copied().chain([ROWS]);
+        Some(Names {
+            sign: ["@", &draw(taken, random)?].concat(),
+            things: BTreeMap::new(),
+        })
+    }
+
+    /// The name of this thing, such as `@kqz12`. It gets one if it has none yet.
+    pub fn name(&mut self, target: Target) -> String {
+        self.called(target, &[])
+    }
+
+    /// The same for a thing that its line calls so.
+    pub(crate) fn called(&mut self, target: Target, labels: &[&str]) -> String {
+        let known = self.things.iter().find(|(_, thing)| thing.target == target);
+        let number = known.map_or(self.things.len() as u32 + 1, |(number, _)| *number);
+        let new = || Thing {
+            target,
+            labels: Vec::new(),
+        };
+        let thing = self.things.entry(number).or_insert_with(new);
+        thing.is_called(labels);
+        format!("{}{number}", self.sign)
+    }
+
+    /// The thing with this name. `None` if it is no name of this question, whoever wrote it.
+    #[must_use]
+    pub fn target(&self, name: &str) -> Option<Target> {
+        match self.one(name, true) {
+            Look::Yes((len, number)) if len == name.len() => Some(self.get(number)?.target),
+            _ => None,
+        }
+    }
+
     /// Whether this text could hold one of these names. Ask it about words that the person typed after
     /// the names were made. If it says yes, make the [`Context`](crate::Context) again.
     #[must_use]
     pub fn clash(&self, text: &str) -> bool {
         let own = self.sign.as_bytes().get(1..);
         tags(text).any(|tag| own == Some(&tag))
+    }
+
+    /// Whether one of these names, with some number, has this code in it, as `@kqz2` has `KQZ2`. The result of
+    /// a tool would come without that name then, and every call with it would be refused.
+    #[must_use]
+    pub fn could_hold(&self, code: &Code) -> bool {
+        let tag = self.sign.trim_start_matches('@').to_ascii_uppercase();
+        let ends = (0..tag.len()).filter_map(|from| tag.get(from..));
+        // A code has four signs and a tag has three, so the last ones are of the number.
+        let mut rests = ends.filter_map(|end| code.secret().strip_prefix(end));
+        rests.any(|rest| rest.bytes().all(|sign| sign.is_ascii_digit()))
     }
 
     /// Whether nothing has a name. Then the answer gets no marks, and the model needs no
@@ -88,7 +171,7 @@ impl Names {
     /// The names that `rest` begins with, together with the spaces before them and with brackets that
     /// hold nothing else but a comma between two and single spaces: how many bytes that is, and the
     /// number of each.
-    pub(crate) fn begin(&self, rest: &str, ended: bool) -> Look<(usize, Vec<u32>)> {
+    pub(crate) fn starts(&self, rest: &str, ended: bool) -> Look<(usize, Vec<u32>)> {
         if self.things.is_empty() {
             return Look::No;
         }
@@ -107,7 +190,7 @@ impl Names {
         }
         let mut found = Vec::new();
         loop {
-            match self.name(&rest[at..], ended) {
+            match self.one(&rest[at..], ended) {
                 Look::Yes((len, number)) => {
                     at += len;
                     found.push(number);
@@ -134,7 +217,7 @@ impl Names {
     /// The name that `rest` begins with: how long it is, and its number. The tag is in no text that
     /// went out, so the name counts whatever stands around it, also in a script without spaces. Only
     /// one more digit makes it another name.
-    fn name(&self, rest: &str, ended: bool) -> Look<(usize, u32)> {
+    fn one(&self, rest: &str, ended: bool) -> Look<(usize, u32)> {
         if rest.len() < self.sign.len() && self.sign.starts_with(rest) {
             return Look::at_end(ended);
         }
@@ -250,14 +333,7 @@ impl Giving {
             target: Target { window, spot },
             labels: Vec::new(),
         });
-        for label in labels {
-            // As it was sent, and so as the model repeats it.
-            let label: String = sumi_proto::llm::seen(label).collect();
-            let label = label.trim();
-            if !label.is_empty() && !thing.labels.iter().any(|known| known == label) {
-                thing.labels.push(label.into());
-            }
-        }
+        thing.is_called(labels);
         self.now.name(spot)
     }
 
@@ -289,7 +365,31 @@ impl Giving {
 
 #[cfg(test)]
 mod tests {
-    use super::shows;
+    use super::{Names, shows};
+    use crate::code::Code;
+
+    #[test]
+    fn a_tag_that_could_become_the_code_is_known() {
+        let could = |tag: &[u8; 3], code: &str| {
+            // The letters are drawn from bytes, `a` from 0.
+            let names = Names::begin(&[], &mut || tag.map(|letter| letter - b'a')).unwrap();
+            assert!(names.sign.ends_with(str::from_utf8(tag).unwrap()));
+            names.could_hold(&Code::kept(code).unwrap())
+        };
+        for (tag, code) in [(b"kqz", "KQZ2"), (b"akq", "KQ23"), (b"abk", "K234")] {
+            assert!(could(tag, code), "{code}");
+        }
+        for (tag, code) in [
+            (b"akq", "KQ2A"),
+            (b"kqa", "KQZ2"),
+            (b"kqz", "2KQZ"),
+            (b"kqz", "K7QD"),
+            (b"kab", "K234"),
+        ] {
+            assert!(!could(tag, code), "{code}");
+        }
+        assert!(!Names::default().could_hold(&Code::kept("K234").unwrap()));
+    }
 
     #[test]
     fn a_joiner_or_a_selector_does_not_show() {

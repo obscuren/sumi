@@ -21,6 +21,15 @@
 //! conversation, they want to see the windows as they are, so only that is said. The very first model
 //! is no new one.
 //!
+//! **A model that has tools gets no window with the question**, and none is read before Enter. The label says
+//! how many names of windows it can ask for. After Enter it gets what it asks for of those, and nothing of
+//! a window that opened later. Each such [`Step`] shows the very text that went. The [`did`] line under the
+//! answer comes from the steps that ran, and never from what the model says. The answer goes along with later
+//! questions, and the steps do not.
+//!
+//! So on the first look the windows wait until the models are known. Without a model, or with one that has no
+//! tools, they are read as they always were.
+//!
 //! # How a program uses it
 //!
 //! [`Kokoro`] itself has no window, no handle and no clock. Each call gives the [`Act`]s to do next. All but
@@ -31,7 +40,8 @@
 //! | [`Act::ListWindows`] | [`Kokoro::windows`] |
 //! | [`Act::Read`] | [`Kokoro::read`] |
 //! | [`Act::ListModels`] | [`Kokoro::models`] |
-//! | [`Act::Ask`] | [`Kokoro::piece`], until [`Piece::End`](sumi_ai::Piece::End) or an error |
+//! | [`Act::Run`] | [`Kokoro::windows`] |
+//! | [`Act::Ask`] | [`Kokoro::taken`] if the service took it, and [`Kokoro::piece`] until [`Piece::End`](sumi_ai::Piece::End) or an error |
 //!
 //! **Give every act its answer, or an error.** Without one Kokoro waits. When a thread cannot start,
 //! that is an error too: [`Error::Gone`](sumi_ai::Error::Gone). An answer that is late, comes twice
@@ -60,6 +70,8 @@
 //!                 let model = Model::new("mac", place, true);
 //!                 kokoro.models(ticket, Ok(Listing { models: vec![model], ..Listing::default() }))
 //!             }
+//!             // This model has no tools.
+//!             Act::Run { .. } => vec![],
 //!             // Send it to `To::Announced(&to)`.
 //!             Act::Ask { .. } => {
 //!                 asked += 1;
@@ -89,9 +101,11 @@ mod apps;
 mod panel;
 mod shown;
 mod state;
+mod steps;
 #[cfg(test)]
 mod tests;
 mod text;
+mod trail;
 mod view;
 mod window;
 mod work;
@@ -99,6 +113,7 @@ mod work;
 pub use panel::commands;
 pub use shown::{Goes, Identity, Part};
 pub use state::{Act, Doing, Kokoro, Other, Ticket, Turn};
+pub use steps::{Did, Step, StepState, did};
 pub use view::view;
 pub use window::Window;
 pub use work::{Heard, Job};

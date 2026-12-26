@@ -27,6 +27,7 @@ use crate::{
 pub struct Fake {
     listing: Listing,
     list_fails: Option<Error>,
+    tools: bool,
     /// Behind a lock because asking takes `&self`. An [`Answer`] owns its script, so nothing
     /// holds the lock while one is read.
     state: Mutex<State>,
@@ -78,6 +79,7 @@ impl Fake {
                 ..Listing::default()
             },
             list_fails: None,
+            tools: false,
             state: Mutex::default(),
             read: Arc::default(),
         }
@@ -87,6 +89,14 @@ impl Fake {
     #[must_use]
     pub fn with_models(mut self, models: Vec<Model>) -> Fake {
         self.listing.models = models;
+        self
+    }
+
+    /// All its models can call tools: [`Model::tools`]. Their calls come from the script, as
+    /// [`Piece::Call`].
+    #[must_use]
+    pub fn with_tools(mut self) -> Fake {
+        self.tools = true;
         self
     }
 
@@ -200,9 +210,14 @@ impl Default for Fake {
 
 impl Models for Fake {
     fn list(&self) -> Result<Listing> {
-        self.list_fails
-            .clone()
-            .map_or(Ok(self.listing.clone()), Err)
+        if let Some(error) = &self.list_fails {
+            return Err(error.clone());
+        }
+        let mut listing = self.listing.clone();
+        for model in &mut listing.models {
+            model.tools |= self.tools;
+        }
+        Ok(listing)
     }
 
     fn ask(&self, to: To<'_>, conversation: &Conversation, stop: &Stop) -> Result<Answer> {
@@ -287,6 +302,22 @@ mod tests {
         assert_eq!(first.collect::<Vec<_>>(), [END]);
         assert_eq!(fake.asked(), [question("one"), question("two")]);
         assert_eq!(fake.asked_models(), [None, Some("fake".to_owned())]);
+    }
+
+    #[test]
+    fn its_models_can_have_tools() {
+        let model = |name: &str| Model::new(name, Place::ThisComputer("Sumi".into()), false);
+        let tools = |fake: &Fake| {
+            let models = fake.list().unwrap().models;
+            models.iter().map(Model::tools).collect::<Vec<_>>()
+        };
+        assert_eq!(tools(&Fake::new()), [false]);
+        assert_eq!(tools(&Fake::new().with_tools()), [true]);
+        let both = vec![model("a"), model("b")];
+        assert_eq!(
+            tools(&Fake::new().with_tools().with_models(both)),
+            [true, true]
+        );
     }
 
     #[test]

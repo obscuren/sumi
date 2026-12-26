@@ -413,7 +413,7 @@ fn only_name(app: &str, title: &str) -> String {
 
 /// A name with at most [`NAME`] bytes of what can be seen, and whether that is not all of it. It
 /// then ends in `…`.
-fn short(name: &str) -> (String, bool) {
+pub(crate) fn short(name: &str) -> (String, bool) {
     let mut out = String::new();
     for c in seen(name) {
         if out.len() + c.len_utf8() > NAME {
@@ -768,7 +768,7 @@ What is selected?
 In one word."#
         );
         assert!(!context.cut_short());
-        assert_eq!(context.no_room(), []);
+        assert!(context.no_room().is_empty());
     }
 
     #[test]
@@ -887,7 +887,7 @@ In one word."#
             ]
         );
         assert!(!context.cut_short());
-        assert_eq!(context.no_room(), []);
+        assert!(context.no_room().is_empty());
     }
 
     #[test]
@@ -1101,7 +1101,7 @@ In one word."#
             assert!(context.text().len() <= Context::MAX_BYTES);
             assert!(context.text().len() > Context::MAX_BYTES - 120);
             assert!(context.cut_short());
-            assert_eq!(context.no_room(), []);
+            assert!(context.no_room().is_empty());
             assert_eq!(context, Context::of(&windows));
         }
     }

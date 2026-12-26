@@ -5,7 +5,7 @@ use super::*;
 fn ticket(act: &Act) -> Ticket {
     match act {
         Act::ListWindows(ticket) | Act::Read(ticket, _) | Act::ListModels(ticket) => *ticket,
-        Act::Ask { ticket, .. } => *ticket,
+        Act::Run { ticket, .. } | Act::Ask { ticket, .. } => *ticket,
     }
 }
 
@@ -80,18 +80,17 @@ fn a_late_answer_is_not_taken_for_a_new_one() {
     old.iter()
         .for_each(|act| all_answers(&mut desk, ticket(act)));
     assert_eq!(desk.kokoro.doing(), Doing::Looking);
-    // A window.
-    let read = |desk: &mut Desk, acts: Vec<Act>| {
-        let mut acts = VecDeque::from(acts);
-        let list = acts.pop_front().unwrap();
-        let read = desk.answer(list).remove(0);
-        (read, acts.pop_front().unwrap())
+    // A window. Which are read is known with the model, so that comes first.
+    let read = |desk: &mut Desk, mut acts: Vec<Act>| {
+        let models = acts.pop().unwrap();
+        assert!(desk.answer(models).is_empty());
+        desk.answer(acts.remove(0)).remove(0)
     };
-    let (old, _) = read(&mut desk, new);
+    let old = read(&mut desk, new);
     let again = desk.kokoro.again();
-    let (new, models) = read(&mut desk, again);
+    let new = read(&mut desk, again);
     all_answers(&mut desk, ticket(&old));
-    desk.run(vec![models, new]);
+    desk.run(vec![new]);
     assert_eq!(desk.kokoro.labels()[0], "Print Shop – Orders, 2 selected ×");
     // An answer.
     let mut desk = Desk::opened();
@@ -110,14 +109,16 @@ fn an_answer_counts_once_and_for_its_own_act() {
     let (list, models) = (ticket(&acts[0]), ticket(&acts[1]));
     // The models' ticket does not answer the list.
     assert!(desk.kokoro.windows(models, desk.rows.clone()).is_empty());
-    let reads = desk.kokoro.windows(list, desk.rows.clone());
-    assert_eq!(reads.len(), 1);
+    // As long as nobody knows the model, no window is read.
+    assert!(desk.kokoro.windows(list, desk.rows.clone()).is_empty());
     all_answers(&mut desk, list);
-    desk.run(reads);
-    // The model is still missing, so nothing is shown yet.
+    let reads = desk.kokoro.models(models, desk.models.clone());
+    assert_eq!(reads.len(), 1);
+    all_answers(&mut desk, models);
+    // The window is still missing, so nothing is shown yet.
     assert_eq!(desk.kokoro.doing(), Doing::Looking);
     assert!(desk.kokoro.labels().is_empty());
-    desk.kokoro.models(models, desk.models.clone());
+    desk.run(reads);
     assert_eq!(desk.kokoro.doing(), Doing::Nothing);
     assert_eq!(desk.kokoro.labels().len(), 2);
     all_answers(&mut desk, models);

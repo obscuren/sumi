@@ -32,6 +32,7 @@ connects to no other.
   have already
 - [Add a server over https](#add-a-server-over-https)
 - [Make a model think less](#make-a-model-think-less)
+- [Say that a model can use tools, and what it is](#say-that-a-model-can-use-tools-and-what-it-is)
 - [What leaves this computer](#what-leaves-this-computer)
 - [Take a model out](#take-a-model-out)
 
@@ -249,6 +250,41 @@ the values that are good.
 **To undo it,** take the lines out again. The next question goes as before. An answer under way
 is not changed.
 
+## Say that a model can use tools, and what it is
+
+Two more lines tell programs about the model. Both can be left out.
+
+```toml
+[model.mac]
+# … the lines that are there already
+tools = true
+called = "Qwen3.8 27B"
+```
+
+| Key | Value | What it does |
+| --- | --- | --- |
+| `tools` | `true` or `false`, without quotes | Says that the model and its server can call *tools*: a program offers functions, and the model can ask for one in the middle of an answer. Without the line it is `false`. |
+| `called` | 1 to 64 letters, in quotes | What the model is, for people. `place` says where it runs, and `model` can be a path that nobody wants to read. |
+
+**`llmd` runs no tool.** It passes the model's call to the program that asked, and that program decides
+what happens. A program that offers no tools gets the same answers as before, whatever this line says.
+`ask` offers none.
+
+**In Kokoro's window such a model works in another way.** It gets no window with the question, and can ask only for the
+names of the open windows. So it cannot yet answer a question about what is *in* a window, which a model without
+this line can. Leave the line out if people ask such questions. The list of models on a new disk does not have it.
+
+**With tools, a question can become several requests.** The program sends what each call gave back to the same server,
+with the next question. Look at `place` and `address` again before you set `tools = true`.
+
+**Set it only if the server can do it.** It must know `tools` in the "chat completions" interface, and
+the model must be made for them. `llmd` does not try it out. A server that does not know them can
+refuse the question, or ignore them.
+
+After the change, `ask -l` must not name the entry as one that cannot be used. A wrong value makes only this
+model unusable, for example `mac: tools is neither true nor false` or `mac: called is longer than 64
+letters`. **To undo it,** take the lines out.
+
 ## Check that it works
 
 ```sh
@@ -282,11 +318,13 @@ short`, `cancelled` or `failed`.
 | The question, with the text that was piped in | Someone asks a model that is not on this computer | The server in `address`, over `https`, or without encryption to `10.0.2.2` |
 | What the server calls the model, and that `llmd` asks, with its version | With each question | The same |
 | `effort`, `temperature`, `top_p` and `top_k`, if the entry has them | With each question | The same |
+| The tools that a program offers, the model's calls, and what came of them | With each question of a program that offers tools | The same |
 | A request for the list of models, with nothing of the question | Before each question, if the entry has no `model` | The same |
 | The server's name | It is looked up, and sent when the `https` connection starts | Your DNS server, and the server. Others on the way can read it. |
 
-These are not sent: the name of the person, their earlier questions, files that they did
-not pipe in, `place`, and the names in your file. `llmd` sends nothing on its own:
+`llmd` adds nothing else to a question: not the name of the person, not `place` or `called`, and no name
+from your file. What a program writes into the question itself is its own matter. It can put `called`
+there, for example, so that the model knows what it is. `llmd` sends nothing on its own:
 without a question it connects to no server. The server sees the network address of this
 computer.
 
@@ -367,4 +405,6 @@ had stopped. The entry was on a test disk, and not on one from `cargo xtask kura
 All questions were asked in Fude, none in a terminal window of the desktop. The checks
 read `llmd`'s lines in the boot's output. No run has used `bootlog | grep llmd`.
 
-No run has asked a server on the internet over `https`.
+No run has asked a server on the internet over `https`. `called` has been checked by
+host tests only. A question with `tools` ran in `kokoro-check` on x86 and ARM (26 December 2026), with `llmfake` as the
+model. No real model has got one from Kokoro.

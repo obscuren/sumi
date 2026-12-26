@@ -10664,8 +10664,8 @@ fn user_std_host_tests(root: &Path, cargo: &str) -> Result<bool, String> {
 #[cfg(test)]
 const HOST_TEST_STEPS: [&str; 4] = ["root", "user-std", "frameworks", "fude"];
 
-/// The frameworks' host tests: every member of their own workspace, offline (the root's lock has
-/// the same crates, and its tests ran first), in the ignored `target/`.
+/// The frameworks' host tests: every member of their own workspace, offline (`user-std`'s
+/// lock has the same crates, and its tests ran first), in the ignored `target/`.
 fn frameworks_host_tests_command(cargo: &str) -> std::process::Command {
     let mut cmd = std::process::Command::new(cargo);
     cmd.args(["test", "--offline"])

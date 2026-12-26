@@ -9,12 +9,12 @@ use kami::keys::ESCAPE;
 use kami::{Color, Rect, Schema, Spec, prelude::*};
 use sumi_ai::Place;
 
-use crate::Window;
 use crate::view::{
     AGAIN, Extra, LABELED, LABELS, NOTICE, PARTS, ROW, SHOW, STOP, Seen, Size, TALK, TEXTS, TO,
     boxes, escapes, goes, input, matches, paragraph, scroll,
 };
 use crate::window::{Face, Said};
+use crate::{Window, trail};
 
 /// The name with its menu, also in a window that can go to the top.
 pub(crate) const WHO: u64 = 14;
@@ -343,13 +343,14 @@ fn talk(window: &Window, face: &Face, size: Size) -> View {
     let turn = picked.checked_sub(1).map(|at| at as usize);
     let turn = turn.and_then(|at| Some((picked, face.turns.get(at)?)));
     let newest = picked as usize == face.turns.len();
+    let is_open = turn.is_some_and(|(at, said)| trail::is_open(window, at - 1, said));
     let answer = scroll(answer(window, turn, newest), TALK + (picked << 40), window);
     Row::new((
         space(SIDE.saturating_sub(gap), 0),
         questions,
         space(BETWEEN.saturating_sub(2 * gap), 0),
         answer
-            .follow_end(true)
+            .follow_end(!is_open)
             .quiet()
             .least(wide.min(ANSWER), 0)
             .grow(0),
@@ -365,6 +366,7 @@ fn answer(window: &Window, turn: Option<(u64, &Said)>, newest: bool) -> View {
         if !said.goes {
             all.push(Text::new("This part no longer goes along.").dim());
         }
+        all.extend(trail::steps(window, at - 1, said));
         answers = !said.answer.text.is_empty();
         if answers {
             let text = paragraph(said.answer.text.clone(), window).large();
@@ -373,6 +375,7 @@ fn answer(window: &Window, turn: Option<(u64, &Said)>, newest: bool) -> View {
         if said.answer.cut {
             all.push(Text::new("Only the first 256 KiB of this text are shown.").dim());
         }
+        all.extend(trail::did(window, at - 1, said));
     }
     let waits = window.waiting();
     if newest && !waits.is_empty() && !(answers && window.answers()) {

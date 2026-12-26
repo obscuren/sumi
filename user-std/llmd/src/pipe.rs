@@ -1,12 +1,13 @@
 //! One answer on its way from the thread that reads it to the service's loop.
 
+use std::collections::VecDeque;
 use std::mem;
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use sumi_proto::llm::{PIECE_MAX, Piece};
 
-/// The most text that waits for a client, in bytes. The thread that reads the answer waits then,
+/// The most text and calls that wait for a client, in bytes. The thread that reads the answer waits then,
 /// and so the server does.
 pub const WAITING_MAX: usize = 64 * 1024;
 
@@ -53,7 +54,7 @@ type Break = Box<dyn FnOnce() + Send>;
 #[derive(Default)]
 pub struct Pipe {
     state: Mutex<State>,
-    /// Told when text was taken, and at a cancel.
+    /// Told when a text or a call was taken, and at a cancel.
     room: Condvar,
 }
 
@@ -63,6 +64,9 @@ struct State {
     thinking: bool,
     /// The text that waits, joined.
     text: String,
+    /// The calls that wait, a broken one too. Told after `text`: a reader gives them when there is no
+    /// more. An answer has at most [`CALLS_MAX`](sumi_proto::llm::CALLS_MAX).
+    calls: VecDeque<Piece>,
     /// The `End` or `Failed` that waits.
     last: Option<Piece>,
     /// There was an `End` or `Failed`. Nothing goes in after it.
@@ -75,24 +79,38 @@ struct State {
 impl State {
     /// Whether there is a piece to take.
     fn has_some(&self) -> bool {
-        self.thinking || !self.text.is_empty() || self.last.is_some()
+        self.thinking || !self.text.is_empty() || !self.calls.is_empty() || self.last.is_some()
+    }
+
+    /// The bytes that wait, of text and of calls.
+    fn waiting(&self) -> usize {
+        self.text.len() + self.calls.iter().map(size).sum::<usize>()
+    }
+}
+
+/// The bytes of a text or of a call.
+fn size(piece: &Piece) -> usize {
+    match piece {
+        Piece::Text(text) => text.len(),
+        Piece::Call(call) => call.name.len() + call.arguments.len(),
+        _ => 0,
     }
 }
 
 impl Pipe {
-    /// Adds a piece. Text waits here while it and the text before it are more than
-    /// [`WAITING_MAX`]; a text longer than that, which no reader gives, waits until it is alone. Any
+    /// Adds a piece. A text or a call waits here while it and what is before it are more than
+    /// [`WAITING_MAX`]; one longer than that, which no reader gives, waits until it is alone. Any
     /// other piece goes in at once.
     ///
     /// Waiting `Thinking` pieces are one, and one behind waiting text is dropped: the text says as
     /// much. An empty text is no piece.
     pub fn put(&self, piece: Piece) -> Put {
         let mut state = self.state();
-        if let Piece::Text(text) = &piece {
+        let size = size(&piece);
+        if size > 0 {
             let full = |state: &mut State| {
-                !state.cancelled
-                    && !state.text.is_empty()
-                    && state.text.len() + text.len() > WAITING_MAX
+                let waiting = state.waiting();
+                !state.cancelled && waiting > 0 && waiting + size > WAITING_MAX
             };
             state = self
                 .room
@@ -106,6 +124,11 @@ impl Pipe {
         match piece {
             Piece::Text(text) => state.text.push_str(&text),
             Piece::Thinking => state.thinking |= state.text.is_empty(),
+            Piece::Call(mut call) => {
+                call.arguments.shrink_to_fit();
+                state.calls.push_back(Piece::Call(call));
+            }
+            Piece::BrokenCall => state.calls.push_back(piece),
             Piece::End { .. } | Piece::Failed(_) => {
                 state.last = Some(piece);
                 state.over = true;
@@ -139,7 +162,11 @@ impl Pipe {
             return Some(Piece::Thinking);
         }
         if state.text.is_empty() {
-            return state.last.take();
+            let call = state.calls.pop_front();
+            if call.is_some() {
+                self.room.notify_all();
+            }
+            return call.or_else(|| state.last.take());
         }
         let end = state.text.floor_char_boundary(PIECE_MAX);
         let rest = state.text.split_off(end);
@@ -156,6 +183,7 @@ impl Pipe {
         state.cancelled = true;
         state.thinking = false;
         state.text = String::new();
+        state.calls = VecDeque::new();
         state.last = None;
         self.room.notify_all();
     }
@@ -214,6 +242,8 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
     use std::thread;
+
+    use sumi_proto::llm::{ARGUMENTS_MAX, CALLS_MAX, TOOL_NAME_MAX};
 
     use super::*;
 
@@ -616,5 +646,85 @@ mod tests {
             }
         });
         assert_eq!(came, (sent.concat(), Piece::End { cut_short: false }));
+    }
+
+    /// The calls of an answer come one by one, after its text and before its end.
+    #[test]
+    fn calls_come_after_the_text() {
+        let call = |number| {
+            Piece::Call(sumi_proto::llm::Call {
+                number,
+                name: "look".into(),
+                arguments: "{}".into(),
+            })
+        };
+        let end = Piece::End { cut_short: false };
+        let pipe = Pipe::default();
+        assert_eq!(pipe.put(text("a")), Put::Wake);
+        assert_eq!(pipe.put(call(1)), Put::Waits);
+        assert_eq!(pipe.put(call(2)), Put::Waits);
+        assert_eq!(pipe.put(Piece::BrokenCall), Put::Waits);
+        assert_eq!(pipe.put(end.clone()), Put::Waits);
+        for piece in [text("a"), call(1), call(2), Piece::BrokenCall, end] {
+            assert_eq!(pipe.take(), Some(piece));
+        }
+        assert_eq!(pipe.take(), None);
+
+        // One alone is something to take, and a cancel drops it.
+        let pipe = Pipe::default();
+        assert_eq!(pipe.put(call(1)), Put::Wake);
+        pipe.cancel();
+        assert_eq!(pipe.take(), None);
+        assert_eq!(pipe.put(call(2)), Put::Refused);
+    }
+
+    /// Calls take room like text: many ended answers that nobody reads must not hold more with them.
+    #[test]
+    fn calls_wait_for_room() {
+        let call = Piece::Call(sumi_proto::llm::Call {
+            number: 1,
+            name: "look".into(),
+            arguments: "a".repeat(4000),
+        });
+        let pipe = Arc::new(Pipe::default());
+        assert_eq!(pipe.put(text(&"a".repeat(WAITING_MAX - 5000))), Put::Wake);
+        assert_eq!(pipe.put(call.clone()), Put::Waits);
+        let (done, put) = channel();
+        let (other, second) = (pipe.clone(), call.clone());
+        thread::spawn(move || done.send(other.put(second)));
+        assert_eq!(put.recv_timeout(A_MOMENT), Err(RecvTimeoutError::Timeout));
+        assert!(matches!(pipe.take(), Some(Piece::Text(_))));
+        assert_eq!(put.recv_timeout(LONG), Ok(Put::Waits));
+        let calls = std::iter::from_fn(|| pipe.take()).filter(|piece| *piece == call);
+        assert_eq!(calls.count(), 2);
+    }
+
+    /// The calls of one answer can be more than there is room for, without any text. Then the worker
+    /// has to go on when a call is taken: no text comes that would wake it.
+    #[test]
+    fn a_taken_call_makes_room() {
+        let call = |number| {
+            Piece::Call(sumi_proto::llm::Call {
+                number,
+                name: "n".repeat(TOOL_NAME_MAX),
+                arguments: "a".repeat(ARGUMENTS_MAX),
+            })
+        };
+        let last = CALLS_MAX as u16;
+        let pipe = Arc::new(Pipe::default());
+        assert_eq!(pipe.put(call(1)), Put::Wake);
+        for number in 2..last {
+            assert_eq!(pipe.put(call(number)), Put::Waits);
+        }
+        let (done, put) = channel();
+        let other = pipe.clone();
+        thread::spawn(move || done.send(other.put(call(last))));
+        assert_eq!(put.recv_timeout(A_MOMENT), Err(RecvTimeoutError::Timeout));
+        assert_eq!(pipe.take(), Some(call(1)));
+        assert_eq!(put.recv_timeout(LONG), Ok(Put::Waits));
+        for number in 2..=last {
+            assert_eq!(pipe.take(), Some(call(number)));
+        }
+        assert_eq!(pipe.take(), None);
     }
 }

@@ -318,6 +318,8 @@ fn a_description_that_breaks_the_rules_is_not_used() {
     let Act::ListWindows(list) = acts.remove(0) else {
         panic!("no list")
     };
+    // Which windows are read is known with the model.
+    desk.run(acts);
     let reads = desk.kokoro.windows(list, desk.rows.clone());
     let [Act::Read(ticket, row)] = &reads[..] else {
         panic!("no read")
@@ -325,7 +327,6 @@ fn a_description_that_breaks_the_rules_is_not_used() {
     let mut bad = Inside::orders(&[1]).snapshot(row);
     bad.revision = 0;
     desk.kokoro.read(*ticket, Ok(bad));
-    desk.run(acts);
     let notice = "What Print Shop said about its window makes no sense.";
     assert_eq!(desk.kokoro.notice(), notice);
 }
