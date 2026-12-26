@@ -5,7 +5,7 @@ audience: contributing
 subsystem: assistant
 topic: changing-the-protocol
 status: current
-verified_at: "b6b5ab190fae5f9771c2df5d8eb69243fc64bfc8"
+verified_at: "531017063cd468ed471591e28d43b2c7c45ee731"
 order: 10
 sources:
   - crates/sumi-proto/src/llm.rs

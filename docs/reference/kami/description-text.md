@@ -5,7 +5,7 @@ audience: reference
 subsystem: kami
 topic: description-text
 status: current
-verified_at: "c084fa9c7c523c14e3a254bb4678c888f98e35ef"
+verified_at: "531017063cd468ed471591e28d43b2c7c45ee731"
 order: 20
 sources:
   - user-std/sumi-exchange/src/semantics/text.rs
