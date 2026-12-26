@@ -6,7 +6,7 @@ subsystem: kurafs
 topic: space-and-alerts
 status: current
 order: 60
-verified_at: "deb8cc35aa680c71b5f4f8546f3cab8f0db841e6"
+verified_at: "b6b5ab190fae5f9771c2df5d8eb69243fc64bfc8"
 sources:
   - docs/invariants.md
   - docs/superpowers/plans/2026-12-21-sumi-kura-stage7-qualification.md

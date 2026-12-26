@@ -6,7 +6,7 @@ subsystem: kurafs
 topic: file-recovery
 status: current
 order: 40
-verified_at: "deb8cc35aa680c71b5f4f8546f3cab8f0db841e6"
+verified_at: "b6b5ab190fae5f9771c2df5d8eb69243fc64bfc8"
 sources:
   - user-std/tools/src/bin/kura/restore.rs
   - user-std/tools/src/bin/kura/client.rs
