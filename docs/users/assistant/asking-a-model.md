@@ -5,7 +5,7 @@ audience: users
 subsystem: assistant
 topic: asking-a-model
 status: current
-verified_at: "260aaf9d0e56ac8a97ef0d41ebf8839582363fa6"
+verified_at: "6c5852337340d6c2672585e664e4750476802dd0"
 order: 10
 sources:
   - user-std/tools/src/ask.rs
@@ -425,6 +425,7 @@ Below the answer there can be a line such as "Worked out by the model, in no res
 in the answer, but in nothing that the model was given. It may have added them up itself, and models make mistakes
 in that. So check them. The line is only a help: a wrong number that does stand in a result gets no such line. There is none either
 if the model has seen too many numbers in your question or earlier in the conversation, as in a long pasted list.
+If an answer stops in the middle of `€49 000`, the line may name `€49`. Check the full amount in the original table.
 
 When you ask about the text of a tool call, Kokoro can show it in the answer. In **Show** you may see
 `‹tool_call>` where the original had `<tool_call>`. This helps the model quote the text without making a call.

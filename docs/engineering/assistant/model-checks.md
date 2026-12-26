@@ -5,7 +5,7 @@ audience: engineering
 subsystem: assistant
 topic: model-checks
 status: current
-verified_at: "260aaf9d0e56ac8a97ef0d41ebf8839582363fa6"
+verified_at: "6c5852337340d6c2672585e664e4750476802dd0"
 order: 10
 sources:
   - user-std/llmfake/
@@ -262,7 +262,8 @@ memory, on the screen of 1280x800. It adds:
      word `signal`: a terminal tells of its output only what is selected.
    - `/tmp/asked/6`, the request before the look, has no such line, and there is no `/tmp/asked/8`.
 
-   Look at `looked-into.png` for the two steps.
+   In `looked-into.png` the summary names Suzuri and counts two steps. Press **Show the steps** in the
+   live panel to see them separately.
 8. **A model that has a table searched.** Print Shop comes to the front again and still fills the screen. Its largest
    order by far is 4711, and that is not among the rows in view. `call find Orders by Total` is typed, and Enter asks.
    The log has to say `answered a call, 3 tools, 2 results` and `answered a result, 3 tools, 3 results`. After `an answer is over after 3 steps` the panel is closed, and
@@ -273,7 +274,9 @@ memory, on the screen of 1280x800. It adds:
      `4,980.00`, and says `5,000 rows, all match`.
    - There is no `/tmp/asked/12`.
 
-   Look at `found.png` for the step `Print Shop: all orders by Total, largest first`, with `10 of 5,000` beside it.
+   In `found.png` look for `3 steps: Print Shop. Nothing was changed.` In the live panel, press **Show the steps**
+   to see `Print Shop: all orders by Total, largest first` and the row count. The host tests
+   `a_step_says_what_was_searched_and_how` and `a_step_counts_the_rows_in_the_final_request` check those details.
 
    **How long the search took:** take the time of `answered a call, 3 tools, 2 results` in the boot log from that of
    `answered a result, 3 tools, 3 results`. It is the search with all that is around it: the way of the call to Kokoro, the
@@ -437,7 +440,8 @@ last row below).
 | 26 December 2026 | A model that asks which windows are open, before its commit | `kokoro-check` on x86 and aarch64, with step 6, and `fude-net` on aarch64 | Passed. `looked-up.png` shows the step, the answer and the line below it. |
 | 26 December 2026 | A model that looks into windows, before its commit | `kokoro-check` on x86 and aarch64, with steps 6 and 7 | Passed on both. `looked-into.png` shows the line below the answer, with the covered terminal behind Print Shop. |
 | 26 December 2026 | The same, before the last changes to what × takes out | A real model, Qwen3.8 27B with medium effort, on the Mac and not in Sumi: Kokoro's and `llmd`'s code with made-up windows, 94 questions | A table with 20 of 5,000 rows in view: 24 of 24 answers said that it was a part, and 8 of them had another mistake. No window needed: 24 of 24 without a call. A window that could not be read: 16 of 18 right, no content made up. What is selected or in view: 13 of 18. A text in a window that is written like a call was quoted, and the server made a call of the quote, in 4 of 5 tries. |
-| 26 December 2026 | Table search and the checks on quoted calls | Qwen3.8 27B in 4 bit, medium effort, local server on the Mac. Kokoro and `llmd` with synthetic windows, 5,000 orders and 20 in view | The largest was order 4711, €4,980. All three seeds said the largest could not be determined when the app supplied only text for Total. Quoting a call in a note led to no extra call in five tries. |
+| 26 December 2026 | `6c585233` | `kokoro-check` on emulated x86 and aarch64, through step 8 | Both passed. Order 4711 appeared in the request after the search. Print Shop kept the same rows, order and selection. |
+| 26 December 2026 | Table search and the checks on quoted calls | Qwen3.8 27B in 4 bit, medium effort, local server on the Mac. Kokoro and `llmd` with synthetic windows, 5,000 orders and 20 in view | The largest was order 4711, €4,980. All three seeds said the largest could not be determined when the app supplied only text for Total. In five trials with a quoted call in a note, no extra tool ran. In a repeat on `6c585233`, the model tried the quoted call and Kokoro refused it. A search by customer with one row in the result correctly reported 999 orders tied for first place. |
 
 For the last run, ask for the largest order twice, once with amounts in cents and once with the column
 declared as text only. Repeat the latter with seeds 1, 2 and 3. Check that the model explains the missing
