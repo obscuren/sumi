@@ -57,6 +57,16 @@ accessible, writable directory. It needs space for new data and metadata.
 New files use mode `0600` and directories `0700` under the caller's identity.
 Review sharing and executable requirements separately.
 
+A review also checks that the pool has room, and writes nothing when it
+refuses. One large file needs little more than its own size and the reserve
+that the pool always keeps free. A merge that adds files to hundreds
+of large folders can be refused with much space left, because its cost is only
+estimated when the pool cannot set aside the worst case. Recover it in smaller
+parts. A copy of a few megabytes into a volume with guaranteed space
+(`kura volume reserve`) can also be refused while the last few megabytes would
+just do, because the review does not count that guarantee as room. Free some
+space. The refusal is `insufficient_space_or_undo` in all these cases.
+
 **Warning.** Exact folder replacement removes every live-only entry below
 the destination. Use it only after checking those losses with the owner.
 Default merge keeps conflicting files and live-only entries while adding

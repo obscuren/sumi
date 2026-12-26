@@ -652,7 +652,7 @@ impl<D: Disk> Pool<D> {
     pub(crate) fn reserve_volume(
         &mut self,
         vol: VolId,
-        mut need: Need,
+        need: Need,
         releases: crate::data::Releases,
         purpose: Purpose,
     ) -> Result<(), Error> {
@@ -669,6 +669,18 @@ impl<D: Disk> Pool<D> {
                 Purpose::Normal,
             );
         }
+        let need = self.volume_asks(vol, need, releases)?;
+        self.reserve_for(vol, need, purpose)
+    }
+
+    /// What [`Pool::reserve_volume`] sets aside for a call that needs `need` and lets go of
+    /// `releases`.
+    pub(crate) fn volume_asks(
+        &self,
+        vol: VolId,
+        mut need: Need,
+        releases: crate::data::Releases,
+    ) -> Result<Need, Error> {
         if releases.shared > 0 {
             // Each decrement can dirty a path and one sibling per level.
             let height = self
@@ -680,8 +692,7 @@ impl<D: Disk> Pool<D> {
                 .ok_or(Error::NoSpace)?;
             need.meta = need.meta.checked_add(extra).ok_or(Error::NoSpace)?;
         }
-        let need = self.volume_need(vol, need, releases.total)?;
-        self.reserve_for(vol, need, purpose)
+        self.volume_need(vol, need, releases.total)
     }
 
     pub(crate) fn volume_need(

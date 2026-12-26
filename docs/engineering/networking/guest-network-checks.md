@@ -534,6 +534,14 @@ installed. The cause of the incomplete source is unverified. The
 fixture still uses 128 MiB. The additional all-architecture qualification
 checks have no fresh pass.
 
+On 26 December 2026 that restore passed on the 128 MiB disk, on both
+architectures, after its room was counted for the whole job. The case still
+fails, at two later places. After a restart the pool opened only after 7 to
+10 s on x86, and not within 35 s on ARM: opening reads the shared trees again for each kept
+root. On x86 the Veto launch was refused. On a copy of that disk a
+save of 100 bytes to the desktop's own storage found no room, while deleted
+files still waited for release, so that is its likely cause.
+
 ### Phase 12, 23 December 2026
 
 Both architectures ran with the code of `25b58573`, under TCG, three boots at a

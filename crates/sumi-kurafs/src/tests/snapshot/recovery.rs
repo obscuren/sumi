@@ -1,6 +1,8 @@
 use super::*;
 use crate::quota::Limits;
 use crate::recovery::*;
+
+mod room;
 fn operation(p: &P, tag: u8) -> [u8; 16] {
     let mut op = [tag; 16];
     op[..8].copy_from_slice(&p.last_commit().to_le_bytes());
@@ -630,25 +632,27 @@ fn full_manual_catalogue_and_oversize_refuse_before_undo() {
     assert_eq!(&bytes, b"two");
 }
 
+use std::sync::{Arc, Mutex};
+/// A disk with more than one owner.
+#[derive(Clone)]
+struct Shared(Arc<Mutex<SimDisk>>);
+impl Disk for Shared {
+    fn size(&self) -> u64 {
+        self.0.lock().unwrap().size()
+    }
+    fn read(&mut self, off: u64, buf: &mut [u8]) -> Result<(), DiskError> {
+        self.0.lock().unwrap().read(off, buf)
+    }
+    fn write(&mut self, off: u64, b: &[u8]) -> Result<(), DiskError> {
+        self.0.lock().unwrap().write(off, b)
+    }
+    fn flush(&mut self) -> Result<(), DiskError> {
+        self.0.lock().unwrap().flush()
+    }
+}
+
 #[test]
 fn read_window_keeps_dirty_view_and_cannot_modify_disk() {
-    use std::sync::{Arc, Mutex};
-    #[derive(Clone)]
-    struct Shared(Arc<Mutex<SimDisk>>);
-    impl Disk for Shared {
-        fn size(&self) -> u64 {
-            self.0.lock().unwrap().size()
-        }
-        fn read(&mut self, off: u64, buf: &mut [u8]) -> Result<(), DiskError> {
-            self.0.lock().unwrap().read(off, buf)
-        }
-        fn write(&mut self, off: u64, b: &[u8]) -> Result<(), DiskError> {
-            self.0.lock().unwrap().write(off, b)
-        }
-        fn flush(&mut self) -> Result<(), DiskError> {
-            self.0.lock().unwrap().flush()
-        }
-    }
     let mut p = fresh();
     let (v, f) = add(&mut p, 1, VolumeKind::File);
     let guard = p

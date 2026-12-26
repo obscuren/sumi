@@ -16,6 +16,7 @@ sources:
   - crates/sumi-kurafs/src/tests/snapshot/quota.rs
   - crates/sumi-kurafs/src/tests/snapshot.rs
   - crates/sumi-kurafs/src/tests/snapshot/recovery.rs
+  - crates/sumi-kurafs/src/tests/snapshot/recovery/room.rs
   - crates/sumi-kurafs-serve/src/tests/history.rs
   - user-std/tools/src/bin/kura/restore.rs
   - docs/invariants.md
@@ -99,7 +100,20 @@ afterwards. No pool reset is required.
 ## What the cuts leave untested
 
 The cut test starts with enough free space. It cannot establish that a
-nearly full pool will admit a restore.
+nearly full pool will admit a restore. The
+[room tests](../../../crates/sumi-kurafs/src/tests/snapshot/recovery/room.rs)
+fill a pool in steps of 1 MiB and review the same job at each step. They
+restore in the least room that is accepted, compare the blocks drawn with the
+blocks reserved, and check that a refused job left the disk, the last commit
+and the reservation as they were. They do not cut the power.
+
+```sh
+cargo test --locked --offline -p sumi-kurafs --lib recovery::room -- --nocapture
+```
+
+The ignored test `a_ceiling_holds_all_that_any_shape_uses` tries every
+combination of its file sizes, holes, deep trees and scattered free space.
+Run it in release mode after a change to what a commit writes.
 
 **Earlier observation at `3dbc3d68`.** In the separate, opt-in
 [full-pool test](../../../crates/sumi-kurafs/src/tests/snapshot/quota.rs),

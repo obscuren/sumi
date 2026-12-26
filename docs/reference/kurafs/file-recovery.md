@@ -135,7 +135,7 @@ that may since have been removed or purged.
 | 2 | `usage_or_consent` | Invalid form or missing approval |
 | 3 | `unavailable` | Missing or inaccessible selection or receipt |
 | 4 | `conflict` | Busy, changed plan or conflicting destination |
-| 5 | `insufficient_space_or_undo` | Capacity, quota or undo refusal |
+| 5 | `insufficient_space_or_undo` | Capacity, quota or undo refusal, or a job over the [limits](#resource-limits) |
 | 6 | `incomplete_or_unsupported` | Incomplete comparison or unsupported operation |
 | 7 | `io` | I/O failure or saved-only outcome |
 | 8 | `indeterminate` | Submission outcome unresolved |

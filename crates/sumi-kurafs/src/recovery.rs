@@ -2,8 +2,18 @@
 //! the ordered actions from two authenticated directory connections.
 //! Prepare and completion are ordinary CoW generations. Restart never
 //! interprets a prepared receipt as authority to continue a write.
+//!
+//! # Room
+//!
+//! A job is many calls in one commit. Each call reserves its own worst case, as if no other
+//! call dirtied the same nodes, so a file written in 128 pieces reserved some 8 000 metadata
+//! blocks and used 30: a restore was refused for room that it did not need. So the job sets one
+//! ceiling before its first change ([`Pool::reserve_job`]), the calls after it reserve only
+//! their file data, and the allocator refuses to draw past it. The review runs the whole job on
+//! a private copy of the pool's state, so a refusal always comes before the first write.
 use crate::{
-    allocator::{Need, Purpose},
+    allocator::{Need, PAGES_PER_META, Purpose},
+    chunks::ChunkKind,
     format::{Key, MAX_HEIGHT, rd64},
     snapshot::{Records, binding_id, binding_key},
     *,
@@ -18,6 +28,10 @@ pub const MERGE: u8 = 4;
 pub const MAX_ACTIONS: usize = 4096;
 pub const MAX_DATA: u64 = 8 << 20;
 const KEEP: usize = 512;
+/// The metadata a receipt reserves for itself: a path of the pool tree, split, with a new root.
+const RECEIPT_META: u64 = 2 * (2 * MAX_HEIGHT as u64 + 1);
+/// A job of more actions may run under an estimate ([`Pool::reserve_job`]).
+const FEW: usize = 16;
 pub type Id = [u8; 16];
 pub type Digest = [u8; 32];
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -175,7 +189,7 @@ impl<D: Disk> Pool<D> {
             ResultRow::parse(key, &bytes, self.next_commit()?).map_err(|_| Error::Invalid)?;
         self.store.space_mut().reserve_quiet(
             Need {
-                meta: 2 * (2 * MAX_HEIGHT as u64 + 1),
+                meta: RECEIPT_META,
                 data: 0,
                 dup: 0,
             },
@@ -333,22 +347,7 @@ impl<D: Disk> Pool<D> {
                 return Err(Error::Invalid);
             }
         }
-        if q.actions.len() > 16 {
-            // Summing a worst-case B-tree split for every create, write and
-            // mtime update makes a 1000-file directory exceed a small disk.
-            // Reserve a hard envelope and prove actual fit in a complete
-            // dry publication. Never draw beyond it on either run.
-            self.reserve_for(
-                q.dest,
-                Need {
-                    meta: 128 + 3 * q.actions.len() as u64,
-                    data: 0,
-                    dup: 0,
-                },
-                Purpose::Normal,
-            )?;
-            self.store.space_mut().start_batch();
-        }
+        self.reserve_job(q)?;
         let mut made = Vec::new();
         let mut times = Vec::new();
         let mut total = 0;
@@ -418,6 +417,203 @@ impl<D: Disk> Pool<D> {
         self.history.restoring = false;
         Ok(row)
     }
+
+    /// Reserves the metadata of a whole job (module header "Room"). Nothing is changed yet.
+    ///
+    /// **The bound.** What the job's commit can draw, term by term:
+    ///
+    /// 1. *Every action, the worst case of one call* (`reserve_volume`). That is four paths of
+    ///    the volume's tree with both halves of every split and a new root, the list of what the
+    ///    newest snapshot keeps of the nodes and extents replaced, and the pending list. A
+    ///    `Make` is several calls, but all on the same paths: the entry in its folder, the
+    ///    folder's inode, and the new object, whose items all lie side by side. A `Remove` is
+    ///    one call, with the extents that it lets go of at once.
+    /// 2. *The file data's extents.* At most one item for each page, 15 to a half-full leaf,
+    ///    and the interior nodes over those leaves, 17 or more to a node.
+    /// 3. *The bitmaps*, the one cost that grows with how scattered the free room is
+    ///    ([`Pool::bitmaps`]): the bitmap of every chunk that the blocks of 1 and 2 and the
+    ///    file data can fall in, and the nodes of the pool tree that point at them.
+    /// 4. *What the commit writes for itself*: the pool, chunk and pending trees. It is
+    ///    reserved at all times (`COMMIT_RESERVE`), as is the receipt with `record_recovery`,
+    ///    and neither is part of this ceiling.
+    ///
+    /// **When the bound does not fit.** It counts every action as if it shared no node with
+    /// another, so for a folder of a thousand files it is far above what they use.
+    ///
+    /// - A job of more than [`FEW`] actions then takes an *estimate*: 128 blocks and 3 for each
+    ///   action, with terms 2 and 3, or without them if even that is too much. New files of
+    ///   one folder stay well below it. A merge into many large folders can need more. The
+    ///   allocator then refuses the block past the ceiling, the review ends in `NoSpace`, and
+    ///   nothing was written. Such a job goes through once there is room for the bound.
+    /// - A smaller job goes on as any other calls do: each reserves for itself.
+    ///
+    /// So no job is refused that fitted before the bound was here.
+    ///
+    /// Every number comes from the job or from memory: actions and bytes are limited, tree
+    /// heights and lists are checked when they are read, chunks are those of the map.
+    fn reserve_job(&mut self, q: &Job) -> Result<(), Error> {
+        let few = q.actions.len() <= FEW;
+        let estimate = 128 + 3 * q.actions.len() as u64;
+        #[cfg(test)]
+        if self.store.space().restore.old_rule {
+            self.store.space_mut().restore.bound = false;
+            return if few {
+                Ok(())
+            } else {
+                self.start_job(q, estimate)
+            };
+        }
+        let kind = self.data_kind(q.dest)?;
+        let (pages, files) = self.job_pages(q)?;
+        let leaves = pages.div_ceil(PAGES_PER_META);
+        let extents = leaves + leaves.div_ceil(17);
+        let calls = self.job_calls(q)?;
+        let trees = calls.saturating_add(extents);
+        let bound = trees.saturating_add(self.bitmaps(kind, pages, trees));
+        // The file data must fit beside the ceiling. A file's first page can be reserved once
+        // more, by the call that gives the file its size.
+        let blocks = pages.saturating_add(files);
+        let fits = |p: &Self, meta: u64| {
+            p.store.space().fits_normal(Need {
+                meta: meta.saturating_add(RECEIPT_META),
+                data: if kind == ChunkKind::Data { blocks } else { 0 },
+                dup: if kind == ChunkKind::Data { 0 } else { blocks },
+            })
+        };
+        let trees = estimate + extents;
+        let wide = trees.saturating_add(self.bitmaps(kind, pages, trees));
+        let ceiling = if fits(self, bound) {
+            Some(bound)
+        } else if few {
+            None
+        } else if fits(self, wide) {
+            Some(wide)
+        } else {
+            Some(estimate)
+        };
+        #[cfg(test)]
+        let ceiling = {
+            let probe = &mut self.store.space_mut().restore;
+            probe.bound = ceiling == Some(bound);
+            probe.ceiling.or(ceiling)
+        };
+        match ceiling {
+            Some(meta) => self.start_job(q, meta),
+            None => Ok(()),
+        }
+    }
+
+    fn start_job(&mut self, q: &Job, meta: u64) -> Result<(), Error> {
+        let need = Need {
+            meta,
+            data: 0,
+            dup: 0,
+        };
+        self.reserve_for(q.dest, need, Purpose::Normal)?;
+        self.store.space_mut().start_batch();
+        Ok(())
+    }
+
+    /// The pages of file data that the job writes, and its files with data.
+    fn job_pages(&mut self, q: &Job) -> Result<(u64, u64), Error> {
+        let view = self.saved_view(&q.source)?;
+        let (mut pages, mut files, mut total) = (0u64, 0, 0u64);
+        for action in &q.actions {
+            let Action::Make {
+                source: Some(src),
+                kind: ObjKind::File,
+                ..
+            } = action
+            else {
+                continue;
+            };
+            let size = self.snapshot_stat(&q.source, *src)?.size;
+            for (from, to) in self.restore_ranges(view, *src, size)? {
+                total = total
+                    .checked_add(to - from)
+                    .filter(|n| *n <= MAX_DATA)
+                    .ok_or(Error::TooBig)?;
+                pages += (to - from).div_ceil(BLOCK as u64);
+            }
+            files += 1;
+        }
+        Ok((pages, files))
+    }
+
+    /// The sum of one call's worst case for every action (term 1).
+    fn job_calls(&mut self, q: &Job) -> Result<u64, Error> {
+        let one = self
+            .volume_asks(q.dest, Need::call(0, 0), Default::default())?
+            .meta;
+        let mut sum = 0u64;
+        for action in &q.actions {
+            let meta = match action {
+                Action::Make { .. } => one,
+                Action::Remove { expected, .. } => {
+                    let gone = self.retirement_need(q.dest, *expected, 0)?;
+                    self.volume_asks(q.dest, Need::call(0, gone.total), gone)?
+                        .meta
+                }
+            };
+            sum = sum.checked_add(meta).ok_or(Error::NoSpace)?;
+        }
+        Ok(sum)
+    }
+
+    /// The most metadata that the bitmaps cost a commit writing `pages` blocks of file data of
+    /// `kind` and `nodes` blocks of metadata (term 3).
+    ///
+    /// Single blocks go to the first chunk with room, so they fill one chunk after the other:
+    /// they touch the chunks, in order, whose free blocks hold them all, and new ones for the
+    /// rest. A window written as one extent can pass over chunks without a long enough run,
+    /// which is one more chunk for each window. File data that waits already goes first.
+    pub(crate) fn bitmaps(&self, kind: ChunkKind, pages: u64, nodes: u64) -> u64 {
+        let space = self.store.space();
+        let map = self.store.chunks();
+        let cb = map.chunk_blocks();
+        let touched = |kind: ChunkKind, blocks: u64| {
+            let mut left = blocks;
+            let mut chunks = 0u64;
+            for c in map.iter().filter(|c| c.kind == kind) {
+                if left == 0 {
+                    break;
+                }
+                if map.retired(c.index) || map.is_claim(c) {
+                    continue;
+                }
+                let used = space.bitmap(c.index).map_or(0, |bits| {
+                    bits.iter().map(|b| u64::from(b.count_ones())).sum()
+                });
+                let free = cb.saturating_sub(used);
+                if free > 0 {
+                    chunks += 1;
+                    left = left.saturating_sub(free);
+                }
+            }
+            chunks + left.div_ceil(cb)
+        };
+        let held = space.reserved();
+        let waiting = if kind == ChunkKind::Data {
+            held.data
+        } else {
+            held.dup
+        };
+        let data = if pages == 0 {
+            0
+        } else {
+            touched(kind, pages.saturating_add(waiting)) + pages.div_ceil(u64::from(BIG))
+        };
+        // The chunk tree has a chunk of its own, and may need a second.
+        let chunks = data + touched(ChunkKind::Meta, nodes.saturating_add(held.meta)) + 2;
+        let each = crate::space::pages(cb);
+        let blocks = chunks.saturating_mul(each);
+        // A leaf that is a quarter full holds 8 pointers, or fewer if it shares them with receipts
+        // and lists: the room that the other terms leave covers that. Written twice at the most: a commit
+        // goes over its own trees again until they name every block it took.
+        let all = (map.iter().count() as u64 + chunks).saturating_mul(each);
+        blocks.saturating_add(2 * blocks.min(all.div_ceil(8) + 1))
+    }
+
     // Hash accepted bytes before committing the undo point. Verify the
     // pinned point independently before the first live edit.
     fn preimage(&mut self, q: &Job, saved: Option<&SnapshotReader>) -> Result<Digest, Error> {

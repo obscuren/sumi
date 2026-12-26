@@ -302,6 +302,23 @@ pub(crate) struct Alloc {
     peak: Need,
     #[cfg(test)]
     overruns: u64,
+    /// Tests: what restores reserved and drew.
+    #[cfg(test)]
+    pub(crate) restore: RestoreProbe,
+}
+
+/// Tests: how a restore made room for its metadata (recovery.rs "Room").
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct RestoreProbe {
+    /// Use the rule from before the ceiling counted bytes, to compare with.
+    pub(crate) old_rule: bool,
+    /// A ceiling to set in place of the job's own.
+    pub(crate) ceiling: Option<u64>,
+    /// Whether the last job ran under the bound, and not under an estimate or call by call.
+    pub(crate) bound: bool,
+    /// The most the last commit drew, and what was reserved for it.
+    pub(crate) spent: (Need, Need),
 }
 
 /// A flag for each kind: metadata, data.
@@ -379,6 +396,8 @@ impl Alloc {
             peak: Need::default(),
             #[cfg(test)]
             overruns: 0,
+            #[cfg(test)]
+            restore: RestoreProbe::default(),
         }
     }
 
@@ -1236,6 +1255,7 @@ impl Alloc {
             {
                 self.overruns = self.overruns.saturating_add(1);
             }
+            self.restore.spent = (self.peak, self.reserved);
             self.peak = Need::default();
         }
         self.reserved = HELD;

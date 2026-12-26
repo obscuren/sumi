@@ -20,10 +20,12 @@ sources:
   - crates/sumi-kurafs/src/lib.rs
   - crates/sumi-kurafs/src/pool/
   - crates/sumi-kurafs/src/pool.rs
+  - crates/sumi-kurafs/src/alloc.rs
   - crates/sumi-kurafs/src/snapshot.rs
   - crates/sumi-kurafs/src/recovery.rs
   - crates/sumi-kurafs/src/tests/snapshot.rs
   - crates/sumi-kurafs/src/tests/snapshot/recovery.rs
+  - crates/sumi-kurafs/src/tests/snapshot/recovery/room.rs
   - crates/sumi-kurafs-serve/src/tree/history/recovery.rs
   - crates/sumi-kurafs-serve/src/tree/history/recovery/
   - crates/sumi-kurafs-serve/src/tests/history.rs
@@ -234,6 +236,50 @@ undo snapshot still exists.
 Item recovery advances the pool with a selected change. A whole-pool
 rewind (K-L3) instead selects an earlier retained pool state, with
 consequences beyond this directory.
+
+## How much room a restore needs
+
+A change needs room for more than its bytes. Every commit writes new copies
+of the tree nodes, bitmaps and lists that it alters, and a commit that runs
+out halfway stops the pool. So each call reserves the most metadata that it
+could cost before it changes anything.
+
+That most is far too much when many calls share one commit. Take the copy
+of an 8 MiB file, which is 2,048 blocks written in 128 pieces of 64 KiB. Each piece
+reserves about 60 metadata blocks, as if no other piece altered the same nodes.
+Together they reserve about 8,000. The commit draws fewer than 30, its own trees included, because
+all pieces lie side by side in a few leaves.
+
+A restore therefore sets one ceiling for the whole job, in `reserve_job`.
+The calls after it reserve only their file data, and the allocator refuses
+any metadata block past the ceiling. The ceiling is a sum.
+
+| Term | 8 MiB copy on a fresh 128 MiB pool |
+| --- | --- |
+| One call's worst case for each file or folder made or removed | 57 |
+| Leaves for the extents, at 15 pages a leaf, and the nodes above them | 146 |
+| Bitmaps of the chunks that can be written, and the nodes that name them | 110 |
+| **Ceiling** | **313** |
+
+The last term grows when free blocks lie scattered over many chunks. The
+commit's own trees and the receipt have reservations of their own.
+
+This sum is meant as a bound. In thousands of restores on random pools no
+commit drew more, and if one did, the review would refuse before anything is
+written. It is not a proof: the bitmap term counts waiting file data of the
+destination's kind only. For a job of many items it
+is generous, since it counts a thousand new files of one folder as if they
+shared nothing. When the bound does not fit, a job of more than 16 items takes an
+estimate of 128 blocks and 3 for each item. A smaller job reserves call by
+call. An estimate can be too low, for example for a merge into hundreds of
+large folders. The review runs the job to its end on a private copy
+of the pool's state, so it finds that out. It answers that there is no
+room, and nothing has been written. The same job passes on a
+pool with room for the bound.
+
+To decide whether the bound fits, `fits_normal` holds back the space that is
+guaranteed to volumes, also that of the destination. A restore into such
+a volume can therefore be refused in a small band of a few megabytes.
 
 ## Check the reasoning
 

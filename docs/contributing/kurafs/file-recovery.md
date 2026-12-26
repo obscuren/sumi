@@ -17,6 +17,7 @@ sources:
   - crates/sumi-kurafs-serve/src/tests/history.rs
   - crates/sumi-kurafs/src/recovery.rs
   - crates/sumi-kurafs/src/tests/snapshot/recovery.rs
+  - crates/sumi-kurafs/src/tests/snapshot/recovery/room.rs
   - xtask/src/shutdown.rs
   - docs/invariants.md
 ---
@@ -73,7 +74,9 @@ The new object reads `one` and the old file handle no longer reads it.
    executing `run_job`. For destructive work, preserve the destination
    home and prepared receipt durably and verify the pre-image before
    changing live entries. Keep the final receipt with the published
-   changes. For an uncertain result, trace `restore_result` back to
+   changes. `reserve_job` sets the most metadata that the job may draw. If
+   an action or a commit starts to write more, add it to that sum and run the
+   [room tests](../../../crates/sumi-kurafs/src/tests/snapshot/recovery/room.rs). For an uncertain result, trace `restore_result` back to
    `recovery_result` with the original operation, caller and source scope.
    Never assume an absent answer permits an automatic retry.
 
@@ -101,8 +104,9 @@ cargo test --locked --offline --manifest-path user-std/Cargo.toml -p sumi-recove
 ```
 
 Check that the filters ran the intended tests. The snapshot command skips
-two capacity tests by default, `eight_mib_copy_and_reopen` and
-`thousand_entry_publication`. Report those separately from the tests that ran.
+four capacity tests by default, `eight_mib_copy_and_reopen`,
+`thousand_entry_publication`, `a_ceiling_holds_all_that_any_shape_uses` and
+`a_merge_that_outgrows_the_estimate_is_refused_before_it_writes`. Report those separately from the tests that ran.
 
 Run the [interruption experiment](../../engineering/kurafs/file-recovery.md)
 and the [qualification commands](../../superpowers/plans/2026-12-15-sumi-kura-stage5-m-restore-plan.md#test-selection)
