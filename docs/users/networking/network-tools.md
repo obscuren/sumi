@@ -5,7 +5,7 @@ audience: users
 subsystem: networking
 topic: network-tools
 status: current
-verified_at: "7b6089816d59d4a351db4679db2cdcb0628aade7"
+verified_at: "c084fa9c7c523c14e3a254bb4678c888f98e35ef"
 order: 10
 sources:
   - user-std/tools/src/specs.rs

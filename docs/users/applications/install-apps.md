@@ -5,7 +5,7 @@ audience: users
 subsystem: applications
 topic: install-apps
 status: current
-verified_at: "5a7657e0f4e1a32d9fdd168bb08aa2df9d3d8fb8"
+verified_at: "c084fa9c7c523c14e3a254bb4678c888f98e35ef"
 order: 10
 sources:
   - user-std/tools/src/bin/cp.rs

@@ -5,7 +5,7 @@ audience: internals
 subsystem: kami
 topic: layout-and-measuring
 status: current
-verified_at: "b5f11071fffbee8df3134e4118677a569ee3cae5"
+verified_at: "c084fa9c7c523c14e3a254bb4678c888f98e35ef"
 order: 10
 sources:
   - user-std/sumi-ui/src/lib.rs
