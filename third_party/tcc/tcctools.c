@@ -158,7 +158,16 @@ no_ar:
 			goto finish;
 		    }
 		    fwrite(buf, fsize, 1, fo);
+#ifdef CONFIG_TCC_SUMI /* Sumi patch 8: a failed write is an error (SUMI.md) */
+		    if (tcc_close_output(fo, arhdr.ar_name, 0)) {
+			fprintf(stderr, "tcc: ar: can't write file %s: %s\n",
+				arhdr.ar_name, strerror(errno));
+			tcc_free(buf);
+			goto finish;
+		    }
+#else
 		    fclose(fo);
+#endif
 		    /* ignore date/uid/gid/mode */
 		}
 	    }
@@ -313,6 +322,13 @@ finish:
     fwrite(anames, strpos, 1, fh);
     if (fpos)
         fwrite("", 1, 1, fh);
+#ifdef CONFIG_TCC_SUMI /* Sumi patch 8: a failed write is an error (SUMI.md) */
+    if (fflush(fo) || ferror(fo)) {
+        fprintf(stderr, "tcc: ar: can't write temporary file %s: %s\n", tfile, strerror(errno));
+        ret = 2;
+        goto the_end;
+    }
+#endif
     // write objects
     fseek(fo, 0, SEEK_END);
     fsize = ftell(fo);
@@ -327,10 +343,17 @@ the_end:
         tcc_free(anames);
     if (afpos)
         tcc_free(afpos);
+#ifdef CONFIG_TCC_SUMI /* Sumi patch 8: a failed write is an error (SUMI.md) */
+    if (fh && tcc_close_output(fh, created_file, ret) && !ret) {
+        fprintf(stderr, "tcc: ar: can't write file %s: %s\n", created_file, strerror(errno));
+        ret = 2;
+    }
+#else
     if (fh)
         fclose(fh);
     if (created_file && ret != 0)
         remove(created_file);
+#endif
     if (fo)
         fclose(fo), remove(tfile);
     return ret;
@@ -644,7 +667,12 @@ ST_FUNC int gen_makedeps(TCCState *s1, const char *target, const char *filename)
     for (i = 0; i < num_targets; ++i)
         tcc_free(escaped_targets[i]);
     tcc_free(escaped_targets);
+#ifdef CONFIG_TCC_SUMI /* Sumi patch 8: a failed write is an error (SUMI.md) */
+    if (tcc_close_output(depout, strcmp(filename, "-") ? filename : NULL, 0))
+        return tcc_error_noabort("could not write '%s': %s", filename, strerror(errno));
+#else
     fclose(depout);
+#endif
     return 0;
 }
 

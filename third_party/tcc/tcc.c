@@ -407,6 +407,9 @@ redo:
             if (!s->just_deps)
                 ret = tcc_output_file(s, s->outfile);
             if (!ret && s->gen_deps)
+#ifdef CONFIG_TCC_SUMI /* Sumi patch 8: a failed write is an error (SUMI.md) */
+                ret =
+#endif
                 gen_makedeps(s, s->outfile, s->deps_outfile);
         }
     }
@@ -423,6 +426,17 @@ redo:
     else if (s->do_bench)
         tcc_print_stats(s, end_time - start_time);
 
+#ifdef CONFIG_TCC_SUMI /* Sumi patch 8: a failed write is an error (SUMI.md) */
+    /* No reason is given: errno may be of an include file looked for since the write. */
+    if (done && s->output_type == TCC_OUTPUT_PREPROCESS) {
+        if (ppfp) {
+            if (tcc_close_output(ppfp, s->outfile, 0))
+                ret = 1, tcc_error_noabort("could not write '%s'", s->outfile);
+            ppfp = NULL;
+        } else if (fflush(stdout) || ferror(stdout))
+            ret = 1, tcc_error_noabort("could not write to standard output");
+    }
+#endif
     tcc_delete(s);
     if (!done)
         goto redo;

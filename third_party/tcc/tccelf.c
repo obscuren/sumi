@@ -2888,7 +2888,12 @@ static int tcc_write_elf_file(TCCState *s1, const char *filename, int phnum,
         ret = tcc_output_elf(s1, f, phnum, phdr);
     else
         ret = tcc_output_binary(s1, f);
+#ifdef CONFIG_TCC_SUMI /* Sumi patch 8: a failed write is an error (SUMI.md) */
+    if (tcc_close_output(f, filename, ret) && !ret)
+        ret = tcc_error_noabort("could not write '%s': %s", filename, strerror(errno));
+#else
     fclose(f);
+#endif
 
     return ret;
 }

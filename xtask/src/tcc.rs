@@ -96,7 +96,7 @@ const ENV_READS: [&str; 2] = ["environ", "stdout"];
 /// What TCC says of `-run` when it is not built in: the text the fude-tcc boot looks for.
 pub const RUN_REFUSED: &str = "-run is not available in a cross compiler";
 /// The checks [`check`] makes, by name; each is named in its own error (invariant T8).
-pub const CHECKS: [&str; 12] = [
+pub const CHECKS: [&str; 13] = [
     "tcc_imports_nothing_for_run",
     "tcc_program_is_dynamic",
     "tcc_library_is_a_library",
@@ -109,6 +109,7 @@ pub const CHECKS: [&str; 12] = [
     "tcc_links_libm",
     "tcc_empty_relro_run_stays_empty",
     "static_data_rel_ro_is_in_relro",
+    "tcc_reports_a_full_disk",
 ];
 /// Sumi's static start file (phase 7.8 Task 11): its name in TCC's start-file folder
 /// (`/sys/lib`), which `tcc -static` links in place of musl's `crt1.o` (patch 5).
@@ -735,7 +736,9 @@ fn copy_verdict(guest: Guest, symbolic: &[(u32, String)]) -> Result<(), String> 
 ///   `relro_libc.c` linked `-static` have every `.data.rel.ro*` section that holds a byte (from
 ///   `libc.a` and [`STATIC_START`], clang's constant data that needs relocating) inside
 ///   `PT_GNU_RELRO` ([`data_rel_ro_in_relro`]), `relro_libc.c` musl's `.data.rel.ro.stdout`
-///   among them (the section the fude-tcc-static boot's `s7` stores into).
+///   among them (the section the fude-tcc-static boot's `s7` stores into);
+/// - `tcc_reports_a_full_disk` (patch 8): an output that does not fit is an error that names
+///   the file, and leaves no short file, for every kind of output ([`full_disk`]).
 pub fn check(root: &Path, built: &Built) -> Result<String, String> {
     check_for(Guest::X86, root, built)
 }
@@ -772,7 +775,7 @@ pub fn check_for(guest: Guest, root: &Path, built: &Built) -> Result<String, Str
             .layout(elf, Kind::Fixed)
             .map_err(|e| format!("{what} {e}"))
     };
-    let checks: [&dyn Fn() -> Result<(), String>; 12] = [
+    let checks: [&dyn Fn() -> Result<(), String>; 13] = [
         &|| {
             let undefined = undefined_names(&tools.nm, &built.tcc)?;
             run_imports_verdict(&undefined).map_err(|e| format!("{} {e}", built.tcc.display()))
@@ -989,6 +992,7 @@ pub fn check_for(guest: Guest, root: &Path, built: &Built) -> Result<String, Str
             }
             Ok(())
         },
+        &|| full_disk(built, &scratch),
     ];
     let failed: Vec<String> = CHECKS
         .iter()
@@ -1004,11 +1008,164 @@ pub fn check_for(guest: Guest, root: &Path, built: &Built) -> Result<String, Str
          relocation, forty headers compile, -run refused; hello.c, ab.c (an archive) and m.c \
          (-lm) static at fixed addresses, __ehdr_start the first segment's, {STATIC_START} \
          clashing with no library, an empty RELRO run left empty, .data.rel.ro inside the \
-         RELRO run ({})",
+         RELRO run; every output that does not fit is an error ({})",
         built.tcc.display(),
         NOT_IMPORTED.join(", "),
         CHECKS.join(", ")
     ))
+}
+
+/// The check `tcc_reports_a_full_disk`: the Mac's build under a limit on the size of a file
+/// (`ulimit -f`, with its signal ignored) gets a failed write, as on
+/// a full disk. Each output (`-c`, both files `-ar` writes, a member `-ar x` takes out, `-E`,
+/// `-MD`) must fail with a message that names the file, and leave no such file; with no limit
+/// each must be written. What TCC did not make itself stays: a file standard output goes to,
+/// and a link an output is written through.
+fn full_disk(built: &Built, scratch: &Path) -> Result<(), String> {
+    let dir = scratch.join("full");
+    mkdir(&dir)?;
+    let write = |name: &str, text: String| {
+        fs::write(dir.join(name), text).map_err(|e| format!("cannot write {name}: {e}"))
+    };
+    write("big.c", "char big[20000] = { 1 };\n".into())?;
+    write("lines.c", "int lines;\n".repeat(2000))?;
+    // Many symbols: the archive is well over a block larger than the temporary file of its members.
+    let functions = (0..40)
+        .map(|i| format!("int a_function_with_quite_a_long_name_{i}(void) {{ return {i}; }}\n"));
+    write("names.c", functions.collect())?;
+    let mut includes = String::new();
+    for i in 0..200 {
+        let name = format!("a_header_with_quite_a_long_name_{i}.h");
+        write(&name, String::new())?;
+        includes += &format!("#include \"{name}\"\n");
+    }
+    write("deps.c", includes)?;
+
+    // What `ulimit -f` counts in: 512 bytes in one `sh`, 1024 in another.
+    Command::new("/bin/sh")
+        .current_dir(&dir)
+        .args([
+            "-c",
+            "trap '' XFSZ; ulimit -f 1; head -c 4096 /dev/zero > block",
+        ])
+        .output()
+        .map_err(|e| format!("cannot run sh: {e}"))?;
+    let block = fs::metadata(dir.join("block"))
+        .map_err(|e| format!("block: {e}"))?
+        .len();
+    if !(1..4096).contains(&block) {
+        return Err(format!("ulimit -f 1 let {block} bytes through"));
+    }
+    let small = 4096_u64.div_ceil(block);
+
+    // Runs TCC in `dir`, a file of at most `blocks` blocks (0: no limit), standard output to
+    // the file `to` if it is not empty; whether it succeeded, and what it said.
+    let run = |blocks: u64, args: &[&str], to: &str| {
+        let tcc = host(built);
+        let mut sh = Command::new("/bin/sh");
+        sh.current_dir(&dir)
+            .arg("-c")
+            .arg("trap '' XFSZ; [ $0 = 0 ] || ulimit -f $0 || exit 99; exec \"$@\"")
+            .arg(blocks.to_string())
+            .arg(tcc.get_program())
+            .args(tcc.get_args())
+            .args(args);
+        if !to.is_empty() {
+            let file = fs::File::create(dir.join(to)).map_err(|e| format!("{to}: {e}"))?;
+            sh.stdout(file);
+        }
+        let done = sh.output().map_err(|e| format!("cannot run sh: {e}"))?;
+        if done.status.code() == Some(99) {
+            return Err("ulimit -f is refused".to_owned());
+        }
+        let said = String::from_utf8_lossy(&done.stderr).trim().to_owned();
+        Ok((done.status.success(), said))
+    };
+    let made = |args: &[&str]| match run(0, args, "")? {
+        (true, _) => Ok(()),
+        (false, said) => Err(format!("tcc {} with room: {said:?}", args.join(" "))),
+    };
+
+    made(&["-c", "-o", "big-in.o", "big.c"])?;
+    made(&["-c", "-o", "names.o", "names.c"])?;
+    made(&["-ar", "rcs", "in.a", "names.o", "big-in.o"])?;
+    // The members' temporary file fits, the archive does not.
+    let members = fs::metadata(dir.join("names.o"))
+        .map_err(|e| format!("names.o: {e}"))?
+        .len()
+        + 60;
+    let fits = members.div_ceil(block);
+
+    let mut wrong = Vec::new();
+    // The arguments, the limit, the file that does not fit, and those that must not be left.
+    let cases: [(&[&str], u64, &str, &[&str]); 6] = [
+        (&["-c", "-o", "big.o", "big.c"], small, "big.o", &["big.o"]),
+        (
+            &["-ar", "rcs", "big.a", "names.o", "big-in.o"],
+            small,
+            "big.a.tmp",
+            &["big.a", "big.a.tmp"],
+        ),
+        (
+            &["-ar", "rcs", "names.a", "names.o"],
+            fits,
+            "names.a",
+            &["names.a", "names.a.tmp"],
+        ),
+        (&["-ar", "x", "in.a"], small * 3, "big-in.o", &["big-in.o"]),
+        (
+            &["-E", "-o", "lines.i", "lines.c"],
+            small,
+            "lines.i",
+            &["lines.i"],
+        ),
+        (
+            &["-MD", "-c", "-o", "deps.o", "deps.c"],
+            small,
+            "deps.d",
+            &["deps.d"],
+        ),
+    ];
+    for (args, blocks, names, gone) in cases {
+        let what = format!("tcc {}", args.join(" "));
+        // With room first: what is written over is an earlier, whole output.
+        made(args)?;
+        for name in gone.iter().filter(|name| !name.ends_with(".tmp")) {
+            if !dir.join(name).exists() {
+                return Err(format!("{what} with room made no {name}"));
+            }
+        }
+        let (ok, said) = run(blocks, args, "")?;
+        if ok || !said.contains(names) {
+            wrong.push(format!(
+                "{what} without room for {names}: success {ok}, said {said:?}"
+            ));
+        }
+        for name in gone.iter().filter(|name| dir.join(name).exists()) {
+            wrong.push(format!("{what} without room left {name}"));
+        }
+    }
+
+    // Not TCC's to remove.
+    let (ok, said) = run(small, &["-E", "lines.c"], "stdout.i")?;
+    if ok || !said.contains("standard output") || !dir.join("stdout.i").exists() {
+        wrong.push(format!(
+            "tcc -E to standard output without room: success {ok}, said {said:?}"
+        ));
+    }
+    std::os::unix::fs::symlink("target.i", dir.join("link.i"))
+        .map_err(|e| format!("link.i: {e}"))?;
+    let (ok, said) = run(small, &["-E", "-o", "link.i", "lines.c"], "")?;
+    if ok || !said.contains("link.i") || dir.join("link.i").symlink_metadata().is_err() {
+        wrong.push(format!(
+            "tcc -E through a link without room: success {ok}, said {said:?}"
+        ));
+    }
+    if wrong.is_empty() {
+        Ok(())
+    } else {
+        Err(wrong.join("; "))
+    }
 }
 
 /// What `tcc_empty_relro_run_stays_empty` assembles (with clang) and links alone: an entry
@@ -1322,7 +1479,7 @@ mod tests {
         let root = crate::workspace_root().join(SOURCE);
         let mut regions = Vec::new();
         // Patch 4 (Task 11) lands in libtcc.c: counted from the start (pre-flight A11).
-        for file in ["tcc.h", "libtcc.c", "tccelf.c"] {
+        for file in ["tcc.h", "libtcc.c", "tccelf.c", "tcc.c", "tcctools.c"] {
             let text = fs::read_to_string(root.join(file)).expect(file);
             for region in marked_regions(&text) {
                 regions.push(
@@ -1333,20 +1490,28 @@ mod tests {
             }
         }
         regions.sort_unstable();
+        // Patch 8 has a region at each place that closes an output; every other has one.
+        assert!(
+            regions
+                .windows(2)
+                .all(|pair| pair[0] != pair[1] || pair[0] == 8),
+            "one region each: {regions:?}"
+        );
+        regions.dedup();
         let listed = listed_patches(&fs::read_to_string(root.join("SUMI.md")).expect("SUMI.md"));
         assert_eq!(
             regions, listed,
-            "the CONFIG_TCC_SUMI regions of tcc.h, libtcc.c and tccelf.c, by patch number, \
-             against the numbered patches of SUMI.md"
+            "the CONFIG_TCC_SUMI regions of TCC's changed files, by patch number, against the \
+             numbered patches of SUMI.md"
         );
         assert_eq!(
             listed,
             (1..=listed.len() as u32).collect::<Vec<_>>(),
             "numbered from 1"
         );
-        // Patches 1 to 3 (7.8 Task 9), 4 to 6 (7.8 Task 11: `-static`) and 7 (7.6 Task 10:
-        // `.data.rel.ro` in the RELRO run).
-        assert_eq!(listed.len(), 7, "seven patches");
+        // Patches 1 to 3 (7.8 Task 9), 4 to 6 (7.8 Task 11: `-static`), 7 (7.6 Task 10:
+        // `.data.rel.ro` in the RELRO run) and 8 (an output that does not fit is an error).
+        assert_eq!(listed.len(), 8, "eight patches");
     }
 
     #[test]

@@ -295,8 +295,10 @@ fn desktop_check(place: &Place, image: &image::Image, pressure: bool) -> Result<
     if pressure {
         // Wait on a real grant request after all four ordinary Fude
         // commands succeed. Keep the standard boot's deadlines intact.
+        // Build before the pressure: right after it, deleted blocks are still
+        // held by kept roots, and a program may not fit.
         script.extend([
-            Type("kuraqual --before-restore && kura snap scale && kuraqual --check-restore && kuraqual --desktop-pressure && cp .versions/*-qual-*/k5-note k5-restored && tcc -o k5-hello /sys/share/examples/hello.c && kura quota guest 64KiB --warn 32KiB\n"),
+            Type("kuraqual --before-restore && kura snap scale && kuraqual --check-restore && tcc -o k5-hello /sys/share/examples/hello.c && kuraqual --desktop-pressure && cp .versions/*-qual-*/k5-note k5-restored && kura quota guest 64KiB --warn 32KiB\n"),
             Within(220),
         ]);
     } else {

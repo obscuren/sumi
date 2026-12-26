@@ -1325,6 +1325,9 @@ PUB_FUNC int tcc_fclose(FILE *f);
 # define tcc_fopen fopen
 # define tcc_fclose fclose
 #endif
+#ifdef CONFIG_TCC_SUMI /* Sumi patch 8: a failed write is an error (SUMI.md) */
+PUB_FUNC int tcc_close_output(FILE *f, const char *filename, int failed);
+#endif
 ST_FUNC DLLReference *tcc_add_dllref(TCCState *s1, const char *dllname, int level);
 ST_FUNC char *tcc_load_text(int fd);
 /* for #pragma once */

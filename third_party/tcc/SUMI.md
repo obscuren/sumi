@@ -66,7 +66,8 @@ fixed-address layout check; `__ehdr_start` is absolute, at the first `PT_LOAD`: 
 and dynamic) and `tcc_empty_relro_run_stays_empty` (patch 2), and from phase 7.6 Task 10
 `static_data_rel_ro_is_in_relro` (`hello.c` and `relro_libc.c` with `-static`: every
 `.data.rel.ro*` section that holds a byte lies inside `PT_GNU_RELRO`, musl's
-`.data.rel.ro.stdout` among `relro_libc.c`'s: patch 7).
+`.data.rel.ro.stdout` among `relro_libc.c`'s: patch 7), and `tcc_reports_a_full_disk` (each
+output, under a limit on a file's size: patch 8).
 
 The Mac build's root also holds the static set: `lib/libc.a`, `lib/crt1-static.o` (below) and
 musl's eight empty archives (`libm.a`, `libpthread.a`, `librt.a`, `libdl.a`, `libutil.a`,
@@ -106,7 +107,8 @@ the staged root for the Mac's build (above).
 
 Each is a region inside `#ifdef CONFIG_TCC_SUMI` (or its `#ifndef`) whose opening line says
 `Sumi patch <n>`; xtask's host test `every_patch_is_marked_and_listed` matches those regions
-in `tcc.h`, `libtcc.c` and `tccelf.c` against this list.
+in `tcc.h`, `libtcc.c`, `tccelf.c`, `tcc.c` and `tcctools.c` against this list (one region
+each, but for patch 8).
 
 1. **No `-run`** (`tcc.h`, around the block that defines `TCC_IS_NATIVE`; phase 7.8 Task 9).
    Built for Sumi, host and target are both x86-64, so upstream would make TCC "native": it
@@ -182,6 +184,19 @@ in `tcc.h`, `libtcc.c` and `tccelf.c` against this list.
    (RELRO in a dynamic file, read-only data in a static one: ruling 78-B4).
    `static_data_rel_ro_is_in_relro` checks it on the Mac, the fude-tcc-static boot's `s7` on
    Sumi (a store into musl's `stdout` is killed at a page fault).
+8. **A failed write is an error** (`tcc_close_output` in `libtcc.c`, declared in `tcc.h`;
+   called in `tccelf.c`, `tcc_write_elf_file`; `tcctools.c`, `tcc_tool_ar` and
+   `gen_makedeps`; `tcc.c`, `main`). Upstream looks at no write and no close: on a full disk
+   it left a short program, library, object, archive, `-E` output or `-MD` file, said nothing
+   and ended with 0. Now TCC names the file (with the reason, except for `-E`), and its status
+   is not 0. A `-MD` file that cannot be opened now ends with a status that is not 0 too.
+   **What is removed:** the short file, and only if the name is still the regular file TCC
+   wrote (same device and file number). A device, a link and standard output stay, as does the
+   object beside a failed `-MD` file. `-ar` also follows this rule when it fails for another
+   reason, where upstream removed whatever had the name.
+   **An earlier file of that name is lost**, as before the patch: TCC removes it (programs,
+   libraries, objects) or empties it (`-ar`, `-E`, `-MD`) before it writes.
+   `tcc_reports_a_full_disk` checks each output on the Mac.
 
 ## The static start file
 
@@ -237,8 +252,9 @@ In a scratch folder outside the repository, extract the same archive, then compa
     git -C <tinycc clone> archive 79ba990 | tar -x -C <scratch>
     diff -r -x tests -x win32 -x examples -x .gitignore -x .github -x SUMI.md <scratch> third_party/tcc
 
-It prints exactly the patches listed above (`tcc.h`, `libtcc.c`, `tccelf.c`), `SUMI.md`'s
-own folder `sumi/` (`Only in third_party/tcc: sumi`), and nothing else.
+It prints exactly the patches listed above (`tcc.h`, `libtcc.c`, `tccelf.c`, `tcc.c`,
+`tcctools.c`), `SUMI.md`'s own folder `sumi/` (`Only in third_party/tcc: sumi`), and nothing
+else.
 
 ## Licences
 

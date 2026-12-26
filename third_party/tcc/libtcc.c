@@ -133,6 +133,28 @@ PUB_FUNC int tcc_fclose(FILE *f) {
     return fclose(f);
 }
 #endif
+#ifdef CONFIG_TCC_SUMI /* Sumi patch 8: a failed write is an error (SUMI.md) */
+#include <sys/stat.h>
+/* Closes 'f', an output, and returns -1 with errno set if a write to it, or the
+   close, failed. If so, or if 'failed' is set, removes the file 'filename' (NULL
+   for none), but only if it is the regular file 'f' wrote: never a device or a
+   link. stat stands in for lstat, which Sumi, having no links, does not have. */
+PUB_FUNC int tcc_close_output(FILE *f, const char *filename, int failed)
+{
+    struct stat a, b;
+    int err = ferror(f) ? errno ? errno : EIO : 0;
+    int known = filename && 0 == fstat(fileno(f), &a);
+
+    if (fclose(f) && !err)
+        err = errno;
+    if ((err || failed) && known
+        && (0 == lstat(filename, &b) || 0 == stat(filename, &b))
+        && S_ISREG(b.st_mode) && a.st_dev == b.st_dev && a.st_ino == b.st_ino)
+        unlink(filename);
+    errno = err;
+    return err ? -1 : 0;
+}
+#endif
 /********************************************************/
 
 PUB_FUNC void tcc_enter_state(TCCState *s1)
