@@ -635,6 +635,10 @@ impl Window {
     pub fn is_pending(&self) -> bool {
         self.pending.is_some()
     }
+    /// Whether the last picture was refused for a reason that passes, such as too little memory.
+    pub fn is_refused(&self) -> bool {
+        self.retry.picture.is_some()
+    }
     /// Whether [`Self::unregister_idle`] has something to give back.
     pub fn has_idle(&self) -> bool {
         self.live && self.buffers.iter().any(|b| b.state == LeaseState::Free)

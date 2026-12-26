@@ -32,7 +32,7 @@ impl Stage {
         self.shown(id).unwrap().image.geometry.outer()
     }
     /// Takes the edge of a closed sheet's desktop where nothing is.
-    fn take_edge(&mut self) {
+    pub(super) fn take_edge(&mut self) {
         self.point(1900, 3);
         self.button(true);
     }

@@ -15,8 +15,10 @@
 //! to pause before a key counts again (keys.rs).
 //! A program that has no such picture three seconds after windowd has opened the
 //! sheet is taken for hung. It loses the sheet and the keys that waited, and the
-//! press is owed again. Ten seconds after a sheet that went, or a press that nobody
-//! has taken, the window in front has the keys again.
+//! press is owed again. One that lives and asks to close after the first second keeps
+//! its place, and the window from before has the keys again after a pause. Ten seconds
+//! after a sheet that went, or a press that nobody has taken, the window in front has
+//! the keys again.
 use super::*;
 use sumi_proto::{
     ACCESS_DENIED, NOT_FOUND, OK, Stamp, UNAVAILABLE,
@@ -516,6 +518,17 @@ impl Desk {
     pub(super) fn may_close(&self, id: u64) -> bool {
         let hold = self.controls.hold.as_ref();
         !hold.is_some_and(|h| h.waits && h.sheet == Some(id))
+    }
+    /// Its program closes it without the picture. What was typed for it is lost, and no
+    /// other window gets the rest of that line.
+    pub(super) fn sheet_gave_up(&mut self, id: u64) {
+        let hold = self.controls.hold.as_mut();
+        if let Some(hold) = hold.filter(|h| h.sheet == Some(id)) {
+            hold.waits = false;
+        }
+        self.sheet_moved(id);
+        let s = self.sight();
+        self.controls.keys.sheet_gave_up(id, &s);
     }
     /// The sheet went to another position at the wish of its program. As a window
     /// it keeps the keys. Closed it gives them back, as it does by its key: Escape

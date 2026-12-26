@@ -71,6 +71,10 @@ struct Inner {
     /// When the memory of a picture was last given back, and until when it is kept now.
     given: Cell<Option<u64>>,
     keeps: Cell<Option<u64>>,
+    /// It has opened, and has no new picture since.
+    opened: Cell<bool>,
+    /// When it closes again, as there is no memory for that picture.
+    ends: Cell<Option<u64>>,
     rests: State<u64>,
     moved: RefCell<Option<Moved>>,
 }
@@ -105,6 +109,13 @@ const PATIENCE: u64 = 2_000_000_000;
 /// seconds draws once in each.
 #[cfg(any(test, target_os = "sumi"))]
 const QUIET: u64 = 1_500_000_000;
+/// An open sheet without memory for a picture closes after this. The desktop waits for 3 seconds, and then
+/// takes the app for hung and ends it. It ignores a close in the first second.
+#[cfg(any(test, target_os = "sumi"))]
+const SHORT: u64 = 2_000_000_000;
+/// How soon it is asked again if the sheet is still open then.
+#[cfg(any(test, target_os = "sumi"))]
+const AGAIN: u64 = 250_000_000;
 
 impl Sheet {
     #[must_use]
@@ -165,13 +176,32 @@ impl Sheet {
 #[cfg(any(test, feature = "testing", target_os = "sumi"))]
 impl Sheet {
     fn came(&self, at: At) {
+        let top = !matches!(at, At::Closed | At::Window);
+        let opens = top && self.at() == At::Closed;
+        if opens {
+            self.0.opened.set(true)
+        }
+        let ours = self.0.wish.get().filter(|its| its.taken && its.to == at);
+        if at == At::Closed && ours.is_some() {
+            // It closed by itself, so the next opening has all the time again.
+            self.0.ends.set(None)
+        }
         // The person or a lock closed it, so nothing from before may open it.
-        let stays = |wish: &Wish| at != At::Closed && !wish.taken;
+        // And what the app had still to say of that close would close it again.
+        let old = |wish: &Wish| wish.taken || opens && wish.to == At::Closed;
+        let stays = |wish: &Wish| at != At::Closed && !old(wish);
         self.0.wish.set(self.0.wish.get().filter(stays));
+        if at == At::Closed && self.0.ends.get().is_some() {
+            // The person closed it. The desktop goes on counting at the next opening, unless it hears that
+            // the app lives.
+            self.0.wish.set(Some(Wish {
+                to: at,
+                until: None,
+                taken: false,
+            }))
+        }
         let closed = self.0.at.get() == At::Closed || self.0.opening.get();
-        self.0
-            .opening
-            .set(closed && !matches!(at, At::Closed | At::Window));
+        self.0.opening.set(closed && top);
         self.0.at.set(at);
         // A window does not slide.
         self.0.moves.set(at != At::Window);
@@ -305,10 +335,16 @@ impl Sheet {
     /// app still has to draw. Says when the loop has to come round for this.
     pub(super) fn gives_back(&self, w: &mut impl Screen, due: bool, now: u64) -> u64 {
         const NOT_NOW: u64 = u64::MAX;
-        if self.0.place.get() != Place::Ready || self.at() != At::Closed {
+        let memory = w.memory();
+        if matches!(memory, Memory::Sent | Memory::Idle) {
+            self.0.ends.set(None)
+        }
+        if self.0.place.get() != Place::Ready {
             return NOT_NOW;
         }
-        let memory = w.memory();
+        if self.at() != At::Closed {
+            return self.closes_again(memory, due, now);
+        }
         if due || memory == Memory::Sent {
             // An answer can come in pieces while nobody looks. New memory for each would be two more
             // requests every time.
@@ -322,7 +358,7 @@ impl Sheet {
             }
             return NOT_NOW;
         }
-        if memory == Memory::None || self.0.wish.get().is_some() {
+        if memory != Memory::Idle || self.0.wish.get().is_some() {
             return NOT_NOW;
         }
         if let Some(until) = self.0.keeps.get().filter(|until| now < *until) {
@@ -335,6 +371,24 @@ impl Sheet {
             self.0.keeps.set(None)
         }
         NOT_NOW
+    }
+    /// An opening for which there is no memory. The app lives and keeps all that it has, and the next opening
+    /// tries again.
+    fn closes_again(&self, memory: Memory, due: bool, now: u64) -> u64 {
+        if !due && memory == Memory::Idle || self.at() == At::Window {
+            self.0.opened.set(false)
+        }
+        if memory != Memory::Refused || !due || !self.0.opened.get() {
+            return u64::MAX;
+        }
+        let ends = self.0.ends.get().unwrap_or(now.saturating_add(SHORT));
+        self.0.ends.set(Some(ends));
+        if now < ends {
+            return ends;
+        }
+        self.0.ends.set(Some(now.saturating_add(AGAIN)));
+        self.go(At::Closed);
+        0
     }
     /// When to come round to forget a wish.
     pub(super) fn wakes(&self) -> u64 {
@@ -366,6 +420,9 @@ impl Sheet {
         if at == self.at() && self.0.wish.get().is_some_and(|wish| wish.taken) {
             // The person holds the edge, or there is no more room. Nothing has moved, so nothing comes to
             // rest, and asked again at once this would go on for as long as they hold it.
+            if at == At::Closed {
+                self.0.ends.set(None)
+            }
             return self.0.wish.set(None);
         }
         self.0.until.set(None);
@@ -587,6 +644,159 @@ mod tests {
             sheet.gives_back(&mut w, false, round);
         }
         assert_eq!((w.memory, w.given_back), (Memory::None, 4));
+    }
+
+    /// The end of a round of the loop, in which a picture was due and there was no memory.
+    fn lacks(sheet: &Sheet, w: &mut Desktop, now: u64) -> u64 {
+        w.memory = Memory::Refused;
+        sheet.gives_back(w, true, now)
+    }
+
+    #[test]
+    fn an_opening_without_memory_closes_again_and_the_next_one_tries_anew() {
+        for (position, opens) in [(RUNNER, None), (CONVERSATION, None), (RUNNER, Some(222))] {
+            let mut w = Desktop::default();
+            let sheet = waiting(&mut w);
+            sheet.opens(opens);
+            for start in [0, 100 * SHORT] {
+                w.asked.clear();
+                sheet.event(position, 65);
+                assert_eq!(lacks(&sheet, &mut w, start), start + SHORT);
+                assert_eq!(lacks(&sheet, &mut w, start + SHORT - 1), start + SHORT);
+                sheet.turn(&mut w, start + SHORT - 1).unwrap();
+                assert_eq!(w.asked, []);
+                // The loop comes round at once to ask.
+                assert_eq!(lacks(&sheet, &mut w, start + SHORT), 0);
+                comes_round(&sheet, &mut w, start + SHORT);
+                assert_eq!(
+                    (w.asked.as_slice(), sheet.at()),
+                    (&[(CLOSED, 65)][..], At::Closed)
+                );
+                for round in 1..99 {
+                    assert_eq!(lacks(&sheet, &mut w, start + round * SHORT), u64::MAX);
+                    comes_round(&sheet, &mut w, start + round * SHORT);
+                }
+                assert_eq!((w.asked.len(), sheet.at()), (1, At::Closed));
+            }
+            assert!(sheet.has_place());
+        }
+    }
+
+    /// `windowd` ignores a close at first, and says the old place.
+    #[test]
+    fn it_asks_again_to_close() {
+        let mut w = Desktop {
+            holds: Some((RUNNER, 65)),
+            ..Default::default()
+        };
+        let sheet = waiting(&mut w);
+        sheet.event(RUNNER, 65);
+        lacks(&sheet, &mut w, 0);
+        for asked in 0..3 {
+            let now = SHORT + asked * AGAIN;
+            assert_eq!(lacks(&sheet, &mut w, now), 0);
+            comes_round(&sheet, &mut w, now);
+            assert_eq!(
+                (w.asked.len() as u64, sheet.at()),
+                (asked + 1, At::Runner(65))
+            );
+            // Not at each turn of the loop.
+            assert_eq!(lacks(&sheet, &mut w, now + 1), now + AGAIN);
+        }
+    }
+
+    /// The desktop goes on counting unless it hears that the app lives. So the app says that first.
+    #[test]
+    fn after_a_close_by_the_person_the_next_opening_has_all_its_time() {
+        for heard in [false, true] {
+            let mut w = Desktop::default();
+            let sheet = waiting(&mut w);
+            sheet.event(RUNNER, 65);
+            assert_eq!(lacks(&sheet, &mut w, 0), SHORT);
+            sheet.event(CLOSED, 0);
+            sheet.turn(&mut w, SHORT / 2).unwrap();
+            assert_eq!(w.asked, [(CLOSED, 65)]);
+            if heard {
+                sheet.event(CLOSED, 0);
+                for now in 1..9 {
+                    comes_round(&sheet, &mut w, SHORT * now);
+                    assert_eq!(lacks(&sheet, &mut w, SHORT * now), u64::MAX);
+                }
+                assert_eq!(w.asked.len(), 1);
+            }
+            // Else the person has opened it again before the desktop read that.
+            sheet.event(RUNNER, 65);
+            let (now, ends) = if heard {
+                (9 * SHORT, 10 * SHORT)
+            } else {
+                (SHORT / 2, SHORT)
+            };
+            assert_eq!(lacks(&sheet, &mut w, now), ends);
+        }
+        // Without a shortage it says nothing.
+        let mut w = Desktop::default();
+        let sheet = waiting(&mut w);
+        sheet.event(RUNNER, 65);
+        sheet.event(CLOSED, 0);
+        sheet.turn(&mut w, 0).unwrap();
+        assert_eq!(w.asked, []);
+    }
+
+    /// The desktop was busy when the person closed it, and they open it again before the app could say that
+    /// it lives. Said now, that would close it.
+    #[test]
+    fn what_was_to_be_said_after_a_close_is_not_said_after_the_next_opening() {
+        for position in [RUNNER, CONVERSATION] {
+            let mut w = Desktop {
+                refuses: true,
+                ..Default::default()
+            };
+            let sheet = waiting(&mut Desktop::default());
+            sheet.event(RUNNER, 65);
+            lacks(&sheet, &mut w, 0);
+            sheet.event(CLOSED, 0);
+            sheet.turn(&mut w, 1).unwrap();
+            assert_eq!(w.asked, [(CLOSED, 65)]);
+            sheet.event(position, 65);
+            (w.refuses, w.asked) = (false, vec![]);
+            sheet.turn(&mut w, 2).unwrap();
+            assert_eq!(w.asked, []);
+        }
+    }
+
+    #[test]
+    fn only_an_opening_that_gets_no_memory_closes_again() {
+        let late = 9 * SHORT;
+        let mut w = Desktop::default();
+        // It has shown its picture. A new size that gets no memory leaves the old one there.
+        let sheet = waiting(&mut w);
+        sheet.event(RUNNER, 65);
+        w.memory = Memory::Idle;
+        sheet.gives_back(&mut w, false, 0);
+        sheet.event(CONVERSATION, 222);
+        for now in [1, late] {
+            assert_eq!(lacks(&sheet, &mut w, now), u64::MAX);
+        }
+        // The memory came in the end, or the desktop has not refused it.
+        for memory in [Memory::Sent, Memory::Idle, Memory::None] {
+            let sheet = waiting(&mut w);
+            sheet.event(RUNNER, 65);
+            if memory != Memory::None {
+                lacks(&sheet, &mut w, 0);
+            }
+            w.memory = memory;
+            assert_eq!(sheet.gives_back(&mut w, true, late), u64::MAX);
+            assert_eq!(lacks(&sheet, &mut w, late), late + SHORT);
+        }
+        // A window is no opening, and other apps have no such place.
+        let sheet = waiting(&mut w);
+        sheet.event(WINDOW, 0);
+        for sheet in [sheet, Sheet::default()] {
+            for now in [0, late] {
+                assert_eq!(lacks(&sheet, &mut w, now), u64::MAX);
+            }
+        }
+        assert_eq!(w.asked, []);
     }
 
     /// New memory for each picture would be two more requests for each piece of an answer.

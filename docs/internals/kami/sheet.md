@@ -88,6 +88,28 @@ runner. Then Kami asks for the height when the edge stands still. If the person 
 picture that was made after it, for 3 seconds, if the person opened it by the edge or with Super+Space. After that
 it takes the place away, and `appd` ends the program. Kami draws at every one.
 
+**An opening without memory closes again.** `windowd` cannot see that a program has no memory, so Kami says it. If the
+memory for the first picture after an opening is refused for 2 seconds (`SHORT`), Kami asks for `CLOSED`
+(`Sheet::closes_again`). The program lives on, with the words in its field and its conversation. The sheet does not open
+again by itself, and the next opening tries anew.
+
+- `windowd` ignores such a request in the first second after the opening. It can have been on its way before the person
+  pressed. Kami asks again after 0.25 seconds.
+- A program that hangs asks for nothing, so it is still found after 3 seconds, if the person opened the sheet by the edge or
+  with Super+Space. If the program opened it by itself, as Kami does for the launcher, `windowd` sets no limit. Only Kami
+  closes it then.
+- Each opening has all its time. If the person closes the sheet while there is no memory, Kami asks for `CLOSED` once more.
+  From that `windowd` hears that the program lives, and starts to count anew at the next opening. If the person is
+  faster than this request, both go on counting where they were.
+- Before the very first picture it is not so. `windowd` tells the place of the sheet only once it has drawn, so Kami does
+  not hear of such an opening. A program that gets no memory for that picture is still taken for hung after 3 seconds.
+- What waited for the sheet is lost. The window from before has the keys again after a pause of half a second. If the
+  launcher opened the sheet, nothing waits: what is typed reaches the program at once, and only what comes after the close
+  needs the pause.
+- It is the same at every height, and if the launcher opened the sheet. An open sheet that has shown a new picture stays,
+  also if there is no memory for a new size.
+- `windowd` logs `sheet closed without a picture`.
+
 **A refused request is asked again, but not for long.** While the screen is locked, `windowd` refuses to open
 the sheet. Kami tries again at each turn of its loop for 2 seconds, and then forgets it. It wakes for that, and it looks
 at the time before it asks. Else a sheet could come down by itself after the unlock, and take the keys. If the sheet is
@@ -113,12 +135,9 @@ would not change that.
 
 ### What is still open
 
-- **No memory at an opening.** If the person opens the sheet by the edge or with Super+Space, and there is no memory for a
-  picture for 3 seconds, `windowd` cannot tell that from a program that hangs. It takes the place away, and `appd` ends the
-  program, with the words in its field and its conversation. `appd` counts that as a hang, and after two it starts none by
-  itself in this session. An opening at another height always needed new memory. One at the height that the sheet had closed
-  needs it only since Kami gives the memory back. If the launcher opens the sheet, the 3 seconds do not run: the old picture stays, and
-  Kami asks for memory four times a second.
+- **No memory at an opening, and nothing on the screen says so.** The sheet closes again after about 2 seconds, and only
+  the log says why. A notice would need memory for a picture too. The bar could show one in the picture that it has
+  already. That is not built.
 - **A close at the very moment of a request.** The person can close the sheet after Kami has looked, and before `windowd`
   reads the request. Then the sheet opens again. Kami cannot prevent this, and `windowd` cannot see it: a request
   (`Role`) has the place and the height that are wanted, and nothing of what the program knew. A change of the protocol
@@ -195,12 +214,13 @@ The app says where it wants to be, and `windowd` says where it is. Kami closes b
 again for a short time, and counts until the edge stands still.
 
 **Implementation.** `Sheet` in `user-std/kami/src/runtime/sheet.rs`: `turn` asks, `event` hears, `rest` counts,
-`gives_back` returns the memory.
+`gives_back` returns the memory, and `closes_again` ends an opening without memory. In `windowd` that is `Desk::gives_up`
+in `spaces/sheet.rs` and `sheet_gave_up` in `start.rs`.
 `run` in `runtime.rs` calls them. `panel` in `user-std/kokoro/src/panel.rs` is the view.
 
 **Evidence.** The host tests in `runtime/sheet.rs` have a desktop that takes or refuses what it is asked.
 `user-std/kami/tests/looks.rs` has the looks. `user-std/kokoro/src/tests/panel.rs` plays the desktop with
 `Sheet::without_desktop`. That the loop calls `rest` and `turn` in this order, before it draws and before it reads the next
 event, is only read from its text. `Window::sheet_waits` is built only for Sumi, and no test has run it: the
-host tests have their own list of waiting words. The same is so for `Window::is_pending` and `Window::has_idle`, which say
-whether there is memory to give back. How long the first picture takes with new memory is not measured.
+host tests have their own list of waiting words. The same is so for `Window::is_pending`, `Window::has_idle` and
+`Window::is_refused`, which say whether there is memory to give back, and whether it was refused. How long the first picture takes with new memory is not measured.

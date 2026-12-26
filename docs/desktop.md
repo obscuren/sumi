@@ -815,7 +815,7 @@ With `--frame-timings` each slide of the desktop writes one line, such as
 The time counts from the first frame to the end of the last. The numbers are the time
 `windowd` took to paint, without the time that the display needs.
 
-Four other lines of `windowd` say what became of a window. The first three come at
+Five other lines of `windowd` say what became of a window. The first three come at
 most once for a launch. In them, `launch 7` is the number of the launch.
 
 | Line | Meaning |
@@ -823,7 +823,8 @@ most once for a launch. In them, `launch 7` is the number of the launch.
 | `launch 7 got no memory for a picture of 1912x1138 (2125 pages)` | The window keeps its old picture and asks again. |
 | `launch 7 waits for the seat with its first picture` | The program is ready while another console is in front or the screen is locked. Its window comes after the return. |
 | `retired launch 7 (closed its window)` | The program is gone from the desktop. The reason is in brackets, such as `connection closed`, `read no messages` or `no memory for its messages`. With `said no hello in time` it never got as far as asking `windowd` for a window. With `no answer in time` the session's broker ended it: the program was not ready 8 seconds after its start, not counting the time in which the desktop was not on the screen, or it did not answer a request within 8 seconds. At a log-out or a shutdown that time counts too. |
-| `sheet drew nothing for 3 s` | The program of the sheet did not answer Super+Space or a pull at the edge, or got no memory for its picture. It loses its place, and the next one that takes the key gets the press. |
+| `sheet drew nothing for 3 s` | The program of the sheet did not answer Super+Space or a pull at the edge. It loses its place, and the next one that takes the key gets the press. |
+| `sheet closed without a picture` | The program of the sheet had no picture a second or more after the sheet was opened, and asked to close it. Kami does so after 2 seconds without memory. The program runs on, and the next Super+Space tries again. |
 
 When an app asks for the clipboard after a copy, a cut or a paste, `windowd` writes
 what became of that press, such as `clipboard: paste allowed 12 ms after its press`
@@ -872,8 +873,9 @@ sheet.
 Such a program must draw a new picture at every `Configure`, also if the size is the same as
 before. Super+Space sends one when it opens the sheet, unless the last one still has no
 answer, and only a picture made after it counts. A program that compares sizes and skips it is
-taken for hung after 3 seconds. So is one that gets no memory for the picture in that time. A closed Kokoro has none
-ready, as Kami gives it back until the sheet opens.
+taken for hung after 3 seconds. One that gets no memory for the picture has to ask for `CLOSED`
+before that, and keeps its place. `windowd` ignores this in the first second. Kami asks after 2 seconds. A closed Kokoro
+has no memory ready, as Kami gives it back until the sheet opens.
 
 The desktop slides down in 0.3 seconds when the sheet comes, and back when it goes. You can type
 and click meanwhile. The sheet has a handle at its lower edge. Drag it to change the height, or

@@ -958,6 +958,21 @@ impl Keys {
             self.nobody(Why::NoWindow, at);
         }
     }
+    /// The sheet closes by itself, without a picture. The person can be about to type into it, also
+    /// if nothing has waited yet. That would go on in another window. If the keys wait for
+    /// something else, or another window has them, nothing changes. `s` is from after the close.
+    pub fn sheet_gave_up(&mut self, id: u64, s: &Sight) {
+        let now = s.now;
+        let has = matches!(self.state, State::Has { .. });
+        if self.awaits_sheet() || has && self.owner.is_some_and(|o| o.root == id) {
+            self.sheet_went(now, now);
+            self.line_moves(true);
+            self.typing.last = self.typing.last.max(now);
+        } else if self.awaits_bar() && self.owner.is_some_and(|o| o.root == id) {
+            // What the bar does is not for the window behind, so that one does not end the wait.
+            self.owner = s.owner;
+        }
+    }
     /// The person does not want the sheet any more, or it closes for a lock. That is no loss.
     pub fn release_sheet(&mut self, now: u64) {
         if self.awaits_sheet() {

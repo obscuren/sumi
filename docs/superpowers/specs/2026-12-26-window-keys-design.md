@@ -133,6 +133,8 @@ after a menu or launcher is closed, and after a sheet that comes for an owed pre
 | 28 | The switcher answers after its 2 s | The keys from now on wait for that window. If it did not have them already, the line has a `Hole` |
 | 29 | After a row of its menu the bar brings a window or moves the keys | The keys from now on wait for the window that has them then |
 | 30 | After a row of its menu the bar does something else | The row started nothing. The menu counts as closed by the person, with the window behind it that is next now |
+| 30a | The program of the sheet closes it without a picture. The keys wait for the sheet, or it is the owner | The queue is lost. The line has `Moved` if nothing was, and the pause counts from now. `NoWindow`, and row 16 settles |
+| 30b | The same, and the keys wait for something else or another window has them | Nothing. That the window behind is the owner now does not end a wait for the bar (row 15) |
 | 31 | The last answer of the switcher is refused in its time | The queue is lost; settle |
 | 31a | Another request is refused, also one of the bar after a click | Nothing. The time of a wait runs on |
 

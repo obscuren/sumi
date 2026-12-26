@@ -1522,6 +1522,34 @@ one, and brings the sheet forward if it is an ordinary window.
   one that was covered has at least a second when it shows again, as it could not draw before.
   While something covers the whole sheet, its 3 seconds stand still too, but not the 10 seconds of
   the keys.
+- **A program without memory.** It lives, and says so by asking to close the sheet. `windowd` does
+  that from one second after the opening on. An earlier request can have been on its way before the
+  press, and is ignored. That second also counts the openings before, if they went on without a picture:
+  if the person closes the sheet and presses again before the request arrives, it can close the new
+  opening too. That costs a press. To ignore it there could cost the program. So a program that hangs is still found after 3 seconds, and what the person
+  opened stays open no longer than that without a picture. The keys that waited are lost, no press is owed, and the window
+  from before has the keys again after a pause or a choice, also if nothing had been typed yet. After a
+  loss only a pause helps. The next opening
+  has the full 3 seconds. It has them too if the person closed the sheet and its program then asked for
+  `CLOSED` once more, as Kami does when it is short of memory: a program that hangs cannot do that. All
+  this holds once the sheet has drawn. Before its first picture its program does not hear that it was
+  opened, so one that gets no memory for that picture is still taken for hung after 3 seconds. If the
+  person has chosen another window since, or something else that the
+  keys wait for, nothing changes for those keys. It is the same if the program opened the sheet by
+  itself, as it does for the launcher, but then nothing limits the time: a program can open its
+  sheet and show no new picture for as long as it likes, also right after it gave up. Its old picture
+  shows then, and what is typed goes to it.
+  *Checked by:* host tests `a_program_that_gets_no_picture_done_closes_the_sheet_and_stays`,
+  `only_a_later_request_closes_a_sheet_that_waits`,
+  `a_sheet_that_gives_up_takes_no_keys_from_a_window_chosen_since`,
+  `a_sheet_that_gives_up_leaves_the_switcher_its_letters`,
+  `a_sheet_that_gives_up_leaves_the_bar_its_letters`,
+  `a_program_that_answers_has_all_the_time_at_the_next_opening`,
+  `a_choice_right_after_a_sheet_gave_up_has_its_letters` and
+  `a_program_that_opened_the_sheet_itself_gives_up_in_the_same_way` (windowd `room::start`), and
+  `an_opening_without_memory_closes_again_and_the_next_one_tries_anew`,
+  `after_a_close_by_the_person_the_next_opening_has_all_its_time` and
+  `what_was_to_be_said_after_a_close_is_not_said_after_the_next_opening` (kami `runtime::sheet`).
 - **After the wait** the sheet is a window like others for a click. The person can choose
   another one and the sheet stays open. When it closes, by its key or by its program, the
   window that was in front before gets the keys, if the person chose nothing else. A window

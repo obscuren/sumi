@@ -980,6 +980,229 @@ fn an_impatient_person_does_not_keep_a_hung_sheet() {
         assert!(open > 2500, "{pause} {open}");
     }
 }
+/// Its program lives, but got no memory for the picture, and says so by closing.
+#[test]
+fn a_program_that_gets_no_picture_done_closes_the_sheet_and_stays() {
+    for new in [Stage::new, Stage::undrawn] {
+        for pulled in [false, true] {
+            let mut s = new();
+            s.draws = false;
+            if pulled && s.w.d.spaces.position(ID).is_some() {
+                s.take_edge();
+                s.pull(200);
+                assert!(s.w.d.pulling());
+            } else {
+                s.super_space();
+                s.letters(&[A]);
+            }
+            s.wait(2000);
+            s.w.go(CLOSED, 0);
+            s.turn();
+            assert_eq!((s.at(), s.failed, s.w.d.pulling()), (CLOSED, 0, false));
+            // What is still typed for it is for nobody, until a pause.
+            s.letters(&[B]);
+            assert_eq!(s.heard(), []);
+            s.pause();
+            s.letters(&[C]);
+            assert_eq!(s.heard(), [(1, C)]);
+            // It does not come back by itself, and nobody else gets the press.
+            s.wait(20_000);
+            assert_eq!((s.at(), s.failed, s.told.len()), (CLOSED, 0, 0));
+            // The next press has all its time, and a program that hangs then is found in it.
+            s.got.clear();
+            s.super_space();
+            s.letters(&[A]);
+            s.wait(2900);
+            assert_eq!((s.at(), s.failed), (RUNNER, 0));
+            s.wait(100);
+            assert_eq!((s.failed, s.heard()), (1, vec![]));
+        }
+    }
+    // With memory it is as always.
+    let mut s = Stage::new();
+    s.draws = false;
+    s.super_space();
+    s.wait(2000);
+    s.w.go(CLOSED, 0);
+    s.pause();
+    s.draws = true;
+    s.super_space();
+    s.letters(&[A]);
+    s.turn();
+    assert_eq!((s.heard(), s.failed), (vec![(ID, A)], 0));
+}
+/// Who has turned to a window meanwhile goes on typing there.
+#[test]
+fn a_sheet_that_gives_up_takes_no_keys_from_a_window_chosen_since() {
+    let mut s = Stage::new();
+    s.draws = false;
+    s.super_space();
+    s.wait(1500);
+    s.click_in(1);
+    s.letters(&[A]);
+    s.w.go(CLOSED, 0);
+    s.letters(&[B]);
+    assert_eq!((s.heard(), s.at()), (vec![(1, A), (1, B)], CLOSED));
+    s.super_space();
+    s.wait(2900);
+    assert_eq!(s.failed, 0);
+}
+/// The keys wait for the switcher's answer by then, and not for the sheet.
+#[test]
+fn a_sheet_that_gives_up_leaves_the_switcher_its_letters() {
+    let mut s = Stage::new();
+    s.bind_switcher();
+    s.draws = false;
+    s.super_space();
+    s.wait(1900);
+    s.key(TAB, mods::SUPER);
+    s.event(KEY, 0xe3, 0, 0);
+    s.letters(&[A]);
+    s.w.go(CLOSED, 0);
+    s.turn();
+    s.letters(&[B]);
+    s.activate(SWITCHER, 2).unwrap();
+    s.letters(&[C]);
+    s.turn();
+    assert_eq!((s.at(), s.heard()), (CLOSED, vec![(2, A), (2, B), (2, C)]));
+}
+/// The same with a click on the bar, if the program opened the sheet itself. After Super+Space
+/// the bar does not take the keys from the sheet, so they are lost with it.
+#[test]
+fn a_sheet_that_gives_up_leaves_the_bar_its_letters() {
+    let mut s = Stage::new();
+    s.draws = false;
+    s.w.go(RUNNER, 60);
+    s.wait(1900);
+    s.click(900, 1065);
+    s.letters(&[A]);
+    s.w.go(CLOSED, 0);
+    s.letters(&[B]);
+    s.activate(PANEL_ID, 2).unwrap();
+    s.letters(&[C]);
+    s.turn();
+    assert_eq!((s.at(), s.heard()), (CLOSED, vec![(2, A), (2, B), (2, C)]));
+}
+/// It has never been on the screen, so for the keys no window goes.
+#[test]
+fn who_starts_to_type_as_an_undrawn_sheet_closes_types_into_no_window() {
+    let mut s = Stage::undrawn();
+    s.super_space();
+    s.wait(1900);
+    s.w.go(CLOSED, 0);
+    s.turn();
+    s.letters(&[A]);
+    assert_eq!(s.heard(), []);
+    s.pause();
+    s.letters(&[B]);
+    assert_eq!(s.heard(), [(1, B)]);
+}
+/// Its program is short of memory, and says after each close that it lives.
+#[test]
+fn a_program_that_answers_has_all_the_time_at_the_next_opening() {
+    for answers in [false, true] {
+        let mut s = Stage::new();
+        s.draws = false;
+        s.super_space();
+        s.wait(1900);
+        s.super_space();
+        assert_eq!(s.at(), CLOSED);
+        if answers {
+            s.w.go(CLOSED, 60);
+        }
+        s.super_space();
+        s.wait(1900);
+        assert_eq!(s.failed, usize::from(!answers));
+        if answers {
+            assert_eq!(s.at(), RUNNER);
+            s.wait(1100);
+            assert_eq!(s.failed, 1);
+        }
+    }
+}
+/// Nothing was lost, so a choice is enough, and there need not be a pause.
+#[test]
+fn a_choice_right_after_a_sheet_gave_up_has_its_letters() {
+    for typed in [false, true] {
+        let mut s = Stage::new();
+        s.bind_switcher();
+        s.draws = false;
+        s.super_space();
+        if typed {
+            s.letters(&[A]);
+        }
+        s.wait(1900);
+        s.w.go(CLOSED, 0);
+        s.turn();
+        s.key(TAB, mods::SUPER);
+        s.event(KEY, 0xe3, 0, 0);
+        s.activate(SWITCHER, 2).unwrap();
+        s.letters(&[B]);
+        s.turn();
+        // A part of the line is gone if something was typed.
+        let want = if typed { vec![] } else { vec![(2, B)] };
+        assert_eq!(s.heard(), want);
+    }
+}
+/// The launcher asks its program, which opens it itself. It shows its old picture, and what is
+/// typed reaches the program.
+#[test]
+fn a_program_that_opened_the_sheet_itself_gives_up_in_the_same_way() {
+    let opened = |after| {
+        let mut s = Stage::new();
+        s.draws = false;
+        s.w.go(RUNNER, 60);
+        s.turn();
+        s.letters(&[A]);
+        s.wait(after);
+        s
+    };
+    let mut s = opened(2000);
+    assert!(s.w.d.gives_up(ID, CLOSED));
+    s.w.go(CLOSED, 0);
+    s.turn();
+    s.letters(&[B]);
+    assert_eq!((s.at(), s.heard()), (CLOSED, vec![(ID, A)]));
+    s.pause();
+    s.letters(&[C]);
+    assert_eq!(s.heard(), [(ID, A), (1, C)]);
+    s.super_space();
+    s.wait(2900);
+    assert_eq!((s.at(), s.failed), (RUNNER, 0));
+    // One that has drawn since, or closes at once, does it for another reason.
+    let mut s = opened(100);
+    assert!(!s.w.d.gives_up(ID, CLOSED));
+    s.commit += 1;
+    s.w.sheet_picture(s.commit);
+    s.wait(5000);
+    assert!(!s.w.d.gives_up(ID, CLOSED));
+    // Another window has the keys since, and keeps them.
+    let mut s = opened(1500);
+    s.click_in(1);
+    s.letters(&[B]);
+    s.w.go(CLOSED, 0);
+    s.letters(&[C]);
+    assert_eq!(s.heard(), [(ID, A), (1, B), (1, C)]);
+}
+/// A request can have been on its way for a while, and it says nothing about this opening.
+#[test]
+fn only_a_later_request_closes_a_sheet_that_waits() {
+    for (after, closes) in [(0, false), (900, false), (1100, true)] {
+        let mut s = Stage::new();
+        s.draws = false;
+        s.super_space();
+        s.wait(after);
+        assert_eq!(s.w.d.gives_up(ID, CLOSED), closes, "{after}");
+        assert!(!s.w.d.gives_up(ID, RUNNER) && !s.w.d.gives_up(1, CLOSED));
+        s.w.go(CLOSED, 0);
+        assert_eq!(s.at() == CLOSED, closes, "{after}");
+        if !closes {
+            // One that is ignored gives no time.
+            s.wait(3000 - after);
+            assert_eq!(s.failed, 1);
+        }
+    }
+}
 /// The client of a sheet without a picture knows its place only by this.
 #[test]
 fn a_sheet_that_was_never_drawn_hears_its_new_place() {

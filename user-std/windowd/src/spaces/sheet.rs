@@ -23,6 +23,8 @@ pub(super) struct Sheet {
     runner: Option<u32>,
     form: Form,
     picture: Picture,
+    /// Since when it is open without a picture from after that, also by its own program.
+    bare_since: Option<u64>,
 }
 /// The picture that Super+Space waits for, and how long still.
 #[derive(Default)]
@@ -50,6 +52,8 @@ const DRAW_NS: u64 = 3_000_000_000;
 /// So much of it is left at least when a sheet that was covered shows again. It
 /// could not draw then.
 const AGAIN_NS: u64 = 1_000_000_000;
+/// A request to close that comes so long after an opening was not on its way before it.
+const MEANT_NS: u64 = 1_000_000_000;
 /// The window that it was, or will be.
 #[derive(Clone, Copy)]
 struct Form {
@@ -82,6 +86,7 @@ impl Sheet {
         Self {
             id: by.id,
             picture: Picture::default(),
+            bare_since: None,
             position: WINDOW,
             height: g.content.h,
             runner: None,
@@ -156,10 +161,11 @@ impl Spaces {
     }
     /// A picture of this surface is in place.
     pub(crate) fn drawn(&mut self, id: u64, commit: u64) {
-        if let Some(s) = self.sheet.as_mut().filter(|s| s.id == id)
-            && s.picture.state == Drawn::Asked
-        {
-            s.picture.state = Drawn::Came(commit);
+        if let Some(s) = self.sheet.as_mut().filter(|s| s.id == id) {
+            s.bare_since = None;
+            if s.picture.state == Drawn::Asked {
+                s.picture.state = Drawn::Came(commit);
+            }
         }
     }
     pub(crate) fn fresh_picture(&self, id: u64) -> Option<u64> {
@@ -193,6 +199,22 @@ impl Spaces {
     pub(crate) fn picture_deadline(&self) -> u64 {
         let s = self.sheet.as_ref();
         s.and_then(|s| s.picture.until).unwrap_or(u64::MAX)
+    }
+    /// Whether the picture is late already, but not yet too late. If nobody waits for one, as when
+    /// its program opened the sheet, it is never too late.
+    fn picture_is_late(&self, now: u64) -> bool {
+        let Some(s) = self.sheet.as_ref().filter(|s| is_open(s.position)) else {
+            return false;
+        };
+        match s.picture.state {
+            Drawn::Wanted | Drawn::Asked => {
+                let left = s.picture.until.map(|until| until.saturating_sub(now));
+                // Earlier openings count too. To ignore a request because this opening is young could
+                // leave the program less than that second to ask again before it is taken for hung.
+                left.is_some_and(|left| left <= DRAW_NS - MEANT_NS)
+            }
+            _ => (s.bare_since).is_some_and(|at| now >= at.saturating_add(MEANT_NS)),
+        }
     }
     /// Another epoch of the seat.
     pub(crate) fn restart_picture(&mut self) {
@@ -313,6 +335,13 @@ impl Spaces {
     }
 }
 impl Desk {
+    /// Whether this request says that the program of the sheet gets no picture done, as when
+    /// it has no memory. So it does not hang, and the next opening has all its time.
+    pub fn gives_up(&self, id: u64, position: u32) -> bool {
+        position == CLOSED
+            && self.spaces.sheet_id() == Some(id)
+            && self.spaces.picture_is_late(self.controls.now)
+    }
     /// A client asks for a role. The right to the sheet is looked at first, so
     /// a program without it hears the same at any time.
     pub fn ask_role(
@@ -368,9 +397,10 @@ impl Desk {
         if matches!(q.x, CLOSED | RUNNER) && q.y >= LEAST {
             sheet.runner = Some(q.y);
         }
-        let stays = q.x == CLOSED && !self.may_close(by.id);
+        let gives_up = self.gives_up(by.id, q.x);
+        let stays = q.x == CLOSED && !gives_up && !self.may_close(by.id);
         let position = if stays { sheet_position } else { q.x };
-        let moved = if self.pulling() {
+        let moved = if self.pulling() && !gives_up {
             // The edge is in the person's hand.
             let shown = self
                 .scene
@@ -383,7 +413,17 @@ impl Desk {
         if new && moved.is_err() {
             self.spaces.sheet = None;
         }
-        self.sheet_moved(by.id);
+        if q.x == CLOSED && moved.is_ok() && (gives_up || sheet_position == CLOSED) {
+            // It lives, so the next opening has all its time.
+            if let Some(sheet) = &mut self.spaces.sheet {
+                sheet.picture = Picture::default();
+            }
+        }
+        if gives_up && moved.is_ok() {
+            self.sheet_gave_up(by.id);
+        } else {
+            self.sheet_moved(by.id);
+        }
         moved
     }
     /// Brings the sheet to one of its positions. A height of 0 is the one that
@@ -456,6 +496,9 @@ impl Desk {
         }
         if let Some(s) = &mut self.spaces.sheet {
             (s.position, s.height) = (position, height);
+            if !is_open(was) && is_open(position) {
+                s.bare_since = Some(self.controls.now);
+            }
         }
         let Some((i, _)) = mapped else {
             return Ok(g);

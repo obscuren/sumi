@@ -27,6 +27,8 @@ pub(super) trait Screen {
 pub(super) enum Memory {
     #[default]
     None,
+    /// The same, and the last request for it was refused.
+    Refused,
     /// The picture in it is on its way, and the desktop has not answered yet.
     Sent,
     Idle,
@@ -66,6 +68,7 @@ impl Screen for sumi_window::Window {
         match (self.is_pending(), self.has_idle()) {
             (true, _) => Memory::Sent,
             (false, true) => Memory::Idle,
+            (false, false) if self.is_refused() => Memory::Refused,
             (false, false) => Memory::None,
         }
     }

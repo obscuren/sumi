@@ -945,8 +945,10 @@ impl Client {
                             || s.mapped && s.state.geometry.role == 0,
                         saved: s.restore,
                     };
+                    let mut gives_up = false;
                     match desktop::Role::decode(msg).and_then(|q| {
                         let (rights, generation) = (self.observer.grants, self.binding.generation);
+                        gives_up = q.role == desktop::SHEET && desk.gives_up(self.id, q.x);
                         let g = desk.ask_role(l, rights, generation, &q, by)?;
                         if let Some(profile) = self.component {
                             crate::budget::check(profile, g)?;
@@ -954,6 +956,12 @@ impl Client {
                         Ok((q.role, g))
                     }) {
                         Ok((desktop::SHEET, g)) => {
+                            if gives_up {
+                                let _ = sumi_rt::debug_write(
+                                    self.log,
+                                    "sheet closed without a picture",
+                                );
+                            }
                             // `desk` has it all now, and gives a window form its
                             // state and its place.
                             (s.restore, s.initial) = (None, None);
