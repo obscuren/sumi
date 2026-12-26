@@ -13,6 +13,8 @@ const HEADER: usize = 44;
 const RECORD: usize = 5;
 /// Records from here on are for later versions, and a reader that does not know them goes on.
 const LATER: u8 = 128;
+/// What a column is worth, right after the node of its header. Readers from before this go on without it.
+const WORTH: u8 = 130;
 
 /// What a snapshot is made of, in the order of the kinds.
 #[derive(Clone, Copy)]
@@ -22,6 +24,7 @@ pub(super) enum Record<'a> {
     Item(&'a Item),
     Command(&'a CommandNote),
     Node(&'a Node),
+    Worth(u64, &'a Worth),
 }
 /// Takes the bytes of a record, or only counts them.
 trait Out {
@@ -54,6 +57,7 @@ impl Record<'_> {
             Self::Item(_) => 2,
             Self::Command(_) => 3,
             Self::Node(_) => 4,
+            Self::Worth(..) => WORTH,
         }
     }
     /// How long its body is.
@@ -144,6 +148,11 @@ impl Record<'_> {
                 b.put(&[n.cells.len() as u8]);
                 n.cells.iter().for_each(|cell| b.text(cell))
             }
+            Self::Worth(node, worth) => {
+                b.put(&node.to_le_bytes());
+                b.put(&[worth.digits]);
+                b.text(&worth.unit)
+            }
         }
     }
 }
@@ -173,6 +182,12 @@ impl Packing {
         Ok(begins)
     }
 }
+impl Node {
+    pub(super) fn records(&self) -> impl Iterator<Item = Record<'_>> {
+        let worth = self.worth.iter().map(|w| Record::Worth(self.id, w));
+        std::iter::once(Record::Node(self)).chain(worth)
+    }
+}
 impl Snapshot {
     /// All but the nodes.
     pub(super) fn head(&self) -> impl Iterator<Item = Record<'_>> {
@@ -185,7 +200,7 @@ impl Snapshot {
             .chain(self.commands.iter().map(Record::Command))
     }
     pub(super) fn records(&self) -> impl Iterator<Item = Record<'_>> {
-        self.head().chain(self.nodes.iter().map(Record::Node))
+        self.head().chain(self.nodes.iter().flat_map(Node::records))
     }
     /// The messages that carry it, in their order. Fails if `check` does, so nothing that is
     /// hidden can be written.
@@ -439,6 +454,7 @@ impl<'a> Reader<'a> {
             key: self.maybe(there(4), Self::u64)?,
             thing: self.maybe(there(5), Self::thing)?,
             cells: self.list(CELLS, |b| b.text(CELL))?,
+            worth: None,
             enabled: there(6),
             focused: there(7),
         })
@@ -539,6 +555,20 @@ impl Begun {
         }
     }
     fn record(&mut self, kind: u8, body: &[u8]) -> Result<()> {
+        if kind == WORTH {
+            let mut b = Reader(body);
+            let id = b.u64()?;
+            let worth = Worth {
+                digits: b.u8()?,
+                unit: b.text(UNIT * 4)?,
+            };
+            b.end()?;
+            // `check` looks at the rest.
+            let node = self.snapshot.nodes.last_mut();
+            let node = node.filter(|n| n.id == id && n.worth.is_none());
+            node.ok_or(Error::Invalid)?.worth = Some(worth);
+            return Ok(());
+        }
         if kind >= LATER {
             return Ok(());
         }

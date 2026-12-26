@@ -16,11 +16,14 @@ sources:
   - user-std/kami/src/keys.rs
   - user-std/kami/src/state.rs
   - user-std/kami/src/runtime.rs
+  - user-std/kami/src/runtime/finding.rs
+  - user-std/kami/src/runtime/finding/tests.rs
   - user-std/kami/src/runtime/batches/tables.rs
   - user-std/kami/tests/tables.rs
   - user-std/kami/examples/keypress.rs
   - user-std/sumi-ui/src/table.rs
   - user-std/sumi-ui/src/semantics.rs
+  - user-std/sumi-ui/src/semantics/search.rs
   - user-std/sumi-ui/src/semantics/tests/table.rs
   - user-std/sumi-ui/src/command.rs
   - user-std/sumi-exchange/src/semantics/text.rs
@@ -290,6 +293,8 @@ fn a_person_marks_the_two_largest_orders_as_paid() {
 | `grow` | Its share of the room that is left when each column has its `width`. With 0 it stays as it is | 1 |
 | `end` | Puts the texts at the end of the column, as is usual for numbers | `false` |
 | `sorts` | Its name can be pressed, to sort | `false` |
+| `amount` | Says that its cells are numbers, and of what. See [Let an assistant search all rows](#let-an-assistant-search-all-rows) | `None` |
+| `private` | Shows it to the person, and [tells nobody else of it](#a-column-that-only-the-person-sees) | `false` |
 
 - **A new column grows.** For one with a fixed width give both `width` and `grow: 0`.
 - **Give each column a `width`,** also one that grows. If the window is too narrow for all of
@@ -556,7 +561,8 @@ A table of 50,000 rows is as quick to scroll as one of 5,000. It reads only what
 | Your function | Is called |
 | --- | --- |
 | `len`, `version` | For each new window |
-| `row` | For the rows on the screen, in each new window and after each scroll. For a description also for up to 64 selected rows that are out of view |
+| `row` | For the rows on the screen, in each new window and after each scroll. For a description also for up to 64 selected rows that are out of view. For [a search](#let-an-assistant-search-all-rows) for all rows |
+| `amount` | Only for a search, for all rows |
 | `key` | For the rows on the screen too. Once for *all* rows when the table first has to find one, as after the first click or key. With Shift for each row of the range, and for all rows when all are selected |
 
 - **Keep `row` and `key` quick.** `key` should only look a number up. If something takes long to
@@ -604,13 +610,102 @@ contents:
   the names of their columns.
 - **Selected rows are told also when they are out of view,** the first 64 of them. Of other rows
   only those on the screen are told, and the number of all.
-- Only the columns that you show are told. If a reader must not get them, mark the whole table
+- Only the columns that you show are told, and of them not those that are
+  [`private`](#a-column-that-only-the-person-sees). To keep back the whole table, mark it
   [`.private()`](describing-your-window.md#keep-a-part-to-the-app).
 - A cell cannot say what it belongs to. So say what a row stands for with
   `RowData::default().thing(...)`, such as the order with its number.
 - A reader gets the keys of the rows too. Do not use a number that is itself private.
 
-Nothing on the desktop reads this so far.
+## Let an assistant search all rows
+
+A person asks: "Which order is the largest?" It is order 4,711, far below what the window shows. An
+assistant can ask your app for it, and Kami answers. You need no code for that, but one thing only you can
+say: that "€ 1,310.00" is a number. **Kami never reads a text as a number.** It could not know what
+"1.310" is.
+
+So give the column an `amount`, and each cell its value:
+
+```rust
+use kami::{prelude::*, table::*};
+
+const CUSTOMER: u64 = 1;
+const TOTAL: u64 = 2;
+
+struct Bills {
+    version: Version,
+    /// The customer, and the total in cents, if it is known by now.
+    list: Vec<(String, Option<i64>)>,
+}
+impl Rows for Bills {
+    fn len(&self) -> usize {
+        self.list.len()
+    }
+    fn version(&self) -> Version {
+        self.version
+    }
+    fn key(&self, at: usize) -> u64 {
+        at as u64 + 1
+    }
+    fn row(&self, at: usize) -> RowData {
+        let (customer, cents) = &self.list[at];
+        let total = cents.map(|c| format!("€ {}.{:02}", c / 100, c % 100));
+        RowData::default()
+            .cell(CUSTOMER, customer)
+            .cell(TOTAL, total.unwrap_or("open".into()))
+    }
+    fn amount(&self, at: usize, column: u64) -> Option<i64> {
+        self.list[at].1.filter(|_| column == TOTAL)
+    }
+}
+fn columns() -> Vec<TableColumn> {
+    let total = TableColumn {
+        end: true,
+        amount: Some(Amount::Number { digits: 2, unit: "EUR".into() }),
+        ..TableColumn::new(TOTAL, "Total")
+    };
+    vec![TableColumn::new(CUSTOMER, "Customer"), total]
+}
+```
+
+- **An amount is a whole number of the smallest unit.** With `digits: 2` the value 131000 is 1,310.00. A
+  number of pieces has `digits: 0` and the unit `""`.
+- `digits` is at most 6. The unit has at most 8 letters, so write "EUR" and not "€". With anything else it is as
+  if there were no `amount`, and [a line says so](describing-your-window.md#mistakes).
+- **If a value is not known, return `None`,** and never 0. The assistant hears how many are not known. Of
+  a sum it then hears that it is not that of all rows.
+- The amount and the text must say the same. The person reads the one, and the assistant counts with
+  the other.
+- For a column without an `amount` an assistant can look for words, and sort by letters if no text begins
+  with a digit. "Which is the largest" gets no answer then, instead of a wrong one.
+
+What happens during a search:
+
+- **Nothing moves in the window.** The rows, what is selected, how far it is scrolled and how it is sorted stay
+  as they are.
+- **The person goes first.** Kami searches for about 4 milliseconds at a time, and only when there is no input. After 2.5
+  seconds it stops and says that it has not seen all rows. Then the assistant gets no largest one, and no
+  sum. 5,000 rows like those above took about 1 ms on the Mac of a developer.
+- **If you give the table another `Version` meanwhile, the search ends,** and the assistant is told that the rows
+  changed. An app that changes its rows several times a second may never have an answer to a long search. Sorting does not end it.
+- It is allowed only [when your window may be described](describing-your-window.md#when-your-app-is-asked), and never in
+  a private part.
+
+### A column that only the person sees
+
+What an order costs *you* is for the person at the screen. Set `private: true` on such a column. It looks as
+ever, and can be sorted. But no description has its name or its cells, and no search can ask for it.
+
+Three signs of it remain:
+
+- **Its place.** A description says where on the screen each of the other columns stands. That is always true, so
+  a gap between two of them shows that something is there, and how wide it is.
+- **The order of the rows**, if the person sorts by it. It shows which is more.
+- **A new `Version`**, if you take one because one of its cells changed. A reader sees that something did.
+
+If nobody may even know that there is such a column, make the whole table
+[`.private()`](describing-your-window.md#keep-a-part-to-the-app). Do not put
+what is in it into the texts of other cells, or into a [`thing`](describing-your-window.md#say-what-this-is).
 
 ## What does not work yet
 

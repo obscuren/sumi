@@ -45,7 +45,7 @@ const WRONG: usize = 3;
 // (`the_limits_leave_room_for_our_sentences`, `no_answer_makes_it_too_long`).
 
 /// The most bytes of one result.
-const RESULT: usize = 16 * 1024;
+pub(crate) const RESULT: usize = 16 * 1024;
 /// With more than this the model is told with the next request that no more steps are left. If it calls again
 /// all the same, one more request follows, which tells it that this was not done. All counts that goes along:
 /// results, calls, and the text beside them, each as it goes out.
@@ -375,13 +375,15 @@ impl Looking {
     /// one that the model wrote as text. What it says beside that is no answer, however the question ends.
     ///
     /// Ask when no more of it comes, as after a [`Stop`](crate::Stop). A call as text counts as soon as it
-    /// has begun with three signs, such as `<to`. With the next [`Next::Ask`] there is none again.
+    /// has begun with a letter that shows it, such as `<to` or `</to`. With the next [`Next::Ask`] there is none again.
     #[must_use]
     pub fn has_call(&self) -> bool {
         let answer = &self.answer;
-        let held = answer.text.len() - answer.shown;
-        // From where a call as text begins, all is held back. `<` and `</` alone are more often something else.
-        held > 2 || answer.broken || !answer.calls.is_empty()
+        // From where a call as text begins, all is held back. What is shorter is more often HTML, as `</t` of
+        // `</td>`.
+        let held = &answer.text[answer.shown..];
+        let has_begun = held.trim_start_matches(['<', '/']).len() >= 2;
+        has_begun || answer.broken || !answer.calls.is_empty()
     }
 
     /// Whether the model has repeated the code of this question, in a text or in a call, also with signs between
@@ -721,7 +723,7 @@ fn only_ours(text: &str, code: &Code) -> String {
 
 /// A text with at most `limit` bytes, cut at a line. If a part from outside is in it, the end of that part
 /// stays and so does what we say after it, or all that follows would belong to the part.
-fn cut(text: &str, limit: usize) -> String {
+pub(crate) fn cut(text: &str, limit: usize) -> String {
     if text.len() <= limit {
         return text.into();
     }

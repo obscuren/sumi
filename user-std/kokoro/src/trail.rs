@@ -33,11 +33,11 @@ pub(crate) fn steps(window: &Window, turn: u64, said: &Said) -> Vec<View> {
         .collect()
 }
 
-/// Whether the text of a step is open here. Then the area does not go to its end, or the button that the
-/// person has just pressed goes out of view.
-pub(crate) fn is_open(window: &Window, turn: u64, said: &Said) -> bool {
+/// Whether the person has opened the text of a step here since the last question. Then the area does not go
+/// to its end, or the button that they have just pressed goes out of view.
+pub(crate) fn holds(window: &Window, turn: u64, said: &Said) -> bool {
     let steps = in_view(window, turn, said);
-    steps.iter().any(|(key, _)| window.is_step_open(*key))
+    steps.iter().any(|(key, _)| window.holds(*key))
 }
 
 fn in_view<'a>(window: &Window, turn: u64, said: &'a Said) -> Vec<(u64, &'a Step)> {

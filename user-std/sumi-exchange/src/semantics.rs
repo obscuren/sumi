@@ -13,9 +13,9 @@ mod parts;
 #[cfg(test)]
 mod tests;
 mod text;
+use parts::Packing;
 pub use parts::{Assembler, PART, PARTS, TOTAL};
-use parts::{Packing, Record};
-pub use text::{NameOf, Text, named_text, text};
+pub use text::{COLUMNS_MISSING, NameOf, Text, named_text, text};
 /// How many nodes a snapshot has at most.
 pub const NODES: usize = 4096;
 /// How long the open thing and the subject may be together, counted as they are printed.
@@ -39,6 +39,8 @@ const COMMAND_ID: usize = 63;
 const COMMAND_TEXT: usize = 256;
 const ARGUMENTS: usize = 8;
 const ARGUMENT: usize = 32;
+const DIGITS: u8 = 6;
+const UNIT: usize = 8;
 pub const FOCUS: u8 = 1;
 pub const PRESS: u8 = 2;
 pub const SELECT: u8 = 4;
@@ -190,9 +192,62 @@ impl Position {
         (1..=self.of).contains(&self.at)
     }
 }
+/// What the numbers of a column count. The app writes each cell as it likes, such as "€ 1.310,00", and says
+/// beside it what it is worth: a whole number in the smallest unit, here 131000 with two digits and "EUR".
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Worth {
+    /// How many digits stand after the point, 0 to 6.
+    pub digits: u8,
+    /// At most 8 letters, or none for a plain number.
+    pub unit: String,
+}
+impl Worth {
+    pub fn check(&self) -> Result<()> {
+        let letters = self.unit.chars().take(UNIT + 1);
+        if self.digits > DIGITS || !self.unit.chars().all(char::is_alphabetic) {
+            return Err(Error::Invalid);
+        }
+        if letters.count() > UNIT {
+            return Err(Error::TooLarge);
+        }
+        Ok(())
+    }
+    /// An amount as Sumi writes it, where the app has no text for it: "1,310.00 EUR".
+    ///
+    /// ```
+    /// use sumi_exchange::semantics::Worth;
+    /// let worth = Worth { digits: 2, unit: "EUR".into() };
+    /// assert_eq!(worth.show(-131_000), "-1,310.00 EUR");
+    /// ```
+    pub fn show(&self, amount: i128) -> String {
+        let digits = usize::from(self.digits.min(DIGITS));
+        let all = format!("{:0width$}", amount.unsigned_abs(), width = digits + 1);
+        let (whole, rest) = all.split_at(all.len() - digits);
+        let mut out = String::new();
+        if amount < 0 {
+            out.push('-')
+        }
+        for (i, digit) in whole.chars().enumerate() {
+            if i > 0 && (whole.len() - i) % 3 == 0 {
+                out.push(',')
+            }
+            out.push(digit)
+        }
+        if !rest.is_empty() {
+            out.push('.');
+            out.push_str(rest)
+        }
+        if !self.unit.is_empty() {
+            out.push(' ');
+            out.push_str(&self.unit)
+        }
+        out
+    }
+}
 /// One element, or one row or part of it. Start from [`Node::new`] or [`Node::private`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Node {
+    /// Those of the columns of a table rise in the order of the cells of its rows.
     pub id: u64,
     /// Comes before this node. Only the first node has none.
     pub parent: Option<u64>,
@@ -213,6 +268,8 @@ pub struct Node {
     pub key: Option<u64>,
     pub thing: Option<Thing>,
     pub cells: Vec<String>,
+    /// Only of a [`Role::Header`]: what the cells of its column are worth. None if the app does not say it.
+    pub worth: Option<Worth>,
     pub enabled: bool,
     pub focused: bool,
     pub actions: u8,
@@ -235,6 +292,7 @@ impl Node {
             key: None,
             thing: None,
             cells: Vec::new(),
+            worth: None,
             enabled: true,
             focused: false,
             actions: 0,
@@ -281,6 +339,7 @@ impl Node {
             || !self.enabled && (self.focused || self.actions != 0)
             || self.position.is_some_and(|p| !p.valid())
             || self.bare().is_some_and(|bare| bare != *self)
+            || self.worth.is_some() && self.role != Role::Header
         {
             return Err(Error::Invalid);
         }
@@ -289,6 +348,7 @@ impl Node {
         short(&self.description, DESCRIPTION)?;
         few(&self.cells, CELLS)?;
         self.cells.iter().try_for_each(|cell| short(cell, CELL))?;
+        self.worth.as_ref().map_or(Ok(()), Worth::check)?;
         self.thing.as_ref().map_or(Ok(()), Thing::check)
     }
     /// Make it pass `check`, in a node with these bounds. Returns whether something is missing now.
@@ -309,6 +369,12 @@ impl Node {
         }
         self.cells.iter_mut().for_each(|cell| cut.text(cell, CELL));
         cut.thing(&mut self.thing);
+        // A column of which nothing is said is one of texts, and nobody adds it up.
+        let fits = |w: &Worth| self.role == Role::Header && w.check().is_ok();
+        if self.worth.as_ref().is_some_and(|w| !fits(w)) {
+            cut.any = true;
+            self.worth = None
+        }
         if self.position.is_some_and(|p| !p.valid()) {
             cut.any = true;
             self.position = None
@@ -682,7 +748,7 @@ impl Snapshot {
             // The limits of the subject and the commands are far below one of these.
             let _ = packing.add(r.size());
         }
-        let fits = |n: &&Node| packing.add(Record::Node(n).size()).is_ok();
+        let fits = |n: &&Node| n.records().all(|r| packing.add(r.size()).is_ok());
         let count = self.nodes.iter().take(NODES).take_while(fits).count();
         cut.any |= count < self.nodes.len();
         self.nodes.truncate(count)
@@ -710,6 +776,17 @@ impl Snapshot {
         }
         self.request(q.node, q.action).map(drop)
     }
+}
+/// Puts the columns first among what is directly in a table, in the order of the cells of its rows.
+///
+/// A snapshot has what is out of sight last, so without this the names can stand over the wrong cells. The
+/// numbers of the columns tell the order: they rise from the first one to the last.
+pub fn columns_first(inside: &mut [&Node]) {
+    // The others all have the same key, and equal ones stay as they are.
+    inside.sort_by_key(|n| match n.role {
+        Role::Header => (false, n.id),
+        _ => (true, 0),
+    })
 }
 /// What a node is to the nodes in it.
 #[derive(Clone, Copy)]

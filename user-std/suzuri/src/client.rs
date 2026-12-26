@@ -418,7 +418,7 @@ pub fn run() -> Result<(), Error> {
             window,
         },
         size: None,
-        visible: false,
+        on_desk: false,
         ending: false,
     };
     let mut describing = Describing::default();
@@ -481,7 +481,7 @@ pub fn run() -> Result<(), Error> {
                     // Mapped windows on another desktop can be restored
                     // without receiving keyboard focus or a display fence.
                     visible |= app.activity(&a);
-                    shown.visible = a.main_visibility == VISIBLE;
+                    shown.heard(a.main_visibility)
                 }
                 Event::Focus(f) => {
                     if !win.tracks_activity() {

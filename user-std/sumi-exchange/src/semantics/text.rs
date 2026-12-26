@@ -17,6 +17,10 @@ use std::fmt;
 #[cfg(test)]
 mod tests;
 
+/// The line under a table that has more cells in a row than columns. A cell can then be of another column than
+/// the one at its place.
+pub const COLUMNS_MISSING: &str =
+    "(not all columns are given, so nobody knows which cell is in which)";
 /// What [`text`] makes of a window. `Display` prints both.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Text {
@@ -367,7 +371,13 @@ fn contents(out: &mut Out, s: &Snapshot, spots: &Spots, name: &mut NameOf<'_>) {
             }
             out.ours("\n");
             level += 1;
-            above = n.bounds.is_none()
+            above = n.bounds.is_none();
+            if s.cut_short && inside.lacks_columns(n) {
+                (0..level).for_each(|_| {
+                    out.ours("  ");
+                });
+                out.ours(COLUMNS_MISSING).ours("\n");
+            }
         }
         let parts = inside.parts(n).iter().rev();
         next.extend(parts.map(|n| (level, above, *n)))
@@ -376,7 +386,8 @@ fn contents(out: &mut Out, s: &Snapshot, spots: &Spots, name: &mut NameOf<'_>) {
         out.ours("(cut short)\n");
     }
 }
-/// What is in what. A snapshot has what is on screen first, so what is in a node can be far from it.
+/// What is in what. A snapshot has what is on screen first, so what is in a node can be far from it. The
+/// columns of a table are in their order again.
 struct Inside<'a>(BTreeMap<u64, Vec<&'a Node>>);
 impl<'a> Inside<'a> {
     fn new(nodes: &'a [Node]) -> Self {
@@ -386,11 +397,24 @@ impl<'a> Inside<'a> {
                 inside.entry(parent).or_default().push(n)
             }
         }
+        for table in nodes.iter().filter(|n| n.role == Role::Table) {
+            if let Some(inside) = inside.get_mut(&table.id) {
+                columns_first(inside)
+            }
+        }
         Self(inside)
     }
     /// The nodes directly in this one.
     fn parts(&self, n: &Node) -> &[&'a Node] {
         self.0.get(&n.id).map_or(&[], Vec::as_slice)
+    }
+    /// Whether this is a table with more cells in a row than columns. Of a window that is cut, the columns out
+    /// of sight are the first to go.
+    fn lacks_columns(&self, n: &Node) -> bool {
+        let parts = self.parts(n);
+        let columns = parts.iter().filter(|n| n.role == Role::Header).count();
+        // Without any, no cell can seem to be of a wrong one.
+        columns > 0 && parts.iter().any(|n| n.cells.len() > columns)
     }
     /// The first and the last row on screen of a table, a list or a tree.
     ///

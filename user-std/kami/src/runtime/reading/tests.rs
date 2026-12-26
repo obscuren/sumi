@@ -546,7 +546,7 @@ fn an_app_can_read_its_own_window() {
     let mut answer = |serial, part| {
         let shown = Shown {
             size: Some((400, 300, 1)),
-            visible: true,
+            on_desk: true,
         };
         let window = Target::new(&mut scene, SESSION, (104, 4), shown);
         let asked = Asked {
@@ -575,4 +575,149 @@ fn an_app_can_read_its_own_window() {
     desk.run();
     desk.say(Message::Describe(2, 4, 0));
     assert!(desk.told().is_empty());
+}
+fn question() -> Query {
+    Query {
+        table: 3,
+        first: 2,
+        keep: true,
+        ..Query::default()
+    }
+}
+/// All rows of a table that has so many.
+fn found(rows: u64) -> Found {
+    let row = |n| find::Cell {
+        text: format!("{n}{}", "x".repeat(1_000)),
+        amount: None,
+    };
+    Found {
+        all: rows,
+        matching: rows,
+        walked: rows,
+        complete: true,
+        kept: true,
+        columns: vec![find::FoundColumn {
+            name: "Order".into(),
+            worth: None,
+        }],
+        rows: (0..rows).map(|n| vec![row(n)]).collect(),
+        ..Found::default()
+    }
+}
+impl Desk {
+    fn find(&self, window: u64, q: Query) {
+        let log = self.log.clone();
+        self.reader.find(&row(window), q.clone(), move |found| {
+            let said = found.map(|answer| answer.map(|f| (f.matching, f.page(&q).len())));
+            log.borrow_mut().push(format!("find {said:?}"))
+        })
+    }
+}
+#[test]
+fn a_question_goes_along_with_each_part() {
+    let desk = Desk::default();
+    desk.find(4, question());
+    let parts = find::parts(&Ok(found(120))).unwrap();
+    assert!(parts.len() > 2);
+    for (n, part) in parts.iter().enumerate() {
+        assert_eq!(desk.asked(), [Message::Seek(1, 4, n as u16, question())]);
+        assert!(desk.told().is_empty());
+        desk.say(Message::SeekPart(1, part.clone()));
+    }
+    assert_eq!(desk.told(), ["find Ok(Ok((120, 2)))"]);
+    // A refusal by the app is an answer, and one by the desktop is not.
+    desk.find(4, question());
+    desk.run();
+    let refused = find::parts(&Err(Refused::Changed)).unwrap().remove(0);
+    desk.say(Message::SeekPart(2, refused));
+    desk.find(4, question());
+    desk.run();
+    desk.say(Message::ReadFailed(3, ReadError::Gone));
+    assert_eq!(desk.told(), ["find Ok(Err(Changed))", "find Err(Gone)"]);
+}
+#[test]
+fn an_answer_to_another_question_is_refused() {
+    let whole = |found| find::parts(&Ok(found)).unwrap().remove(0);
+    let page = Query {
+        keep: false,
+        ..question()
+    };
+    let desk = Desk::default();
+    let part = parts(surface(4), 7, 1).remove(0);
+    let refused = |why| find::parts(&Err(why)).unwrap().remove(0);
+    let bad = [
+        // More than was asked for.
+        (page, Message::SeekPart(1, whole(found(3)))),
+        // Nonsense, a description, and a list.
+        (question(), Message::SeekPart(2, vec![1, 2, 3])),
+        (question(), Message::ReadPart(3, part)),
+        (question(), Message::WindowRows(4, vec![row(4)])),
+        // A refusal of what was not asked.
+        (
+            question(),
+            Message::SeekPart(5, refused(Refused::NoWorth(9))),
+        ),
+        (
+            question(),
+            Message::SeekPart(6, refused(Refused::TooManyGroups)),
+        ),
+    ];
+    for (q, answer) in bad {
+        desk.find(4, q);
+        desk.run();
+        desk.say(answer);
+        assert_eq!(desk.told(), ["find Err(Bad)"]);
+        desk.asked();
+    }
+    // Nor are rows an answer to a look.
+    desk.read(4);
+    desk.run();
+    desk.say(Message::SeekPart(7, whole(found(3))));
+    assert_eq!(desk.told(), ["4 Err(Bad)"]);
+}
+#[test]
+fn a_question_that_breaks_a_rule_is_not_sent() {
+    let desk = Desk::default();
+    let q = Query {
+        table: 0,
+        ..question()
+    };
+    desk.find(4, q);
+    assert!(desk.told().is_empty());
+    assert!(desk.asked().is_empty());
+    assert_eq!(desk.told(), ["find Ok(Err(NoColumn(0)))"]);
+    desk.reader.close();
+    desk.find(4, Query::default());
+    desk.run();
+    assert!(desk.told().is_empty());
+}
+/// The app has 3 seconds for the first part and the desktop 1 more, which is later than a look may take.
+#[test]
+fn a_search_has_more_time_than_a_look() {
+    let mut desk = Desk {
+        now: S,
+        ..Desk::default()
+    };
+    desk.find(4, question());
+    desk.read(4);
+    desk.find(9, question());
+    desk.run();
+    desk.now = 5 * S;
+    desk.run();
+    assert!(desk.told().is_empty());
+    assert_eq!(desk.reader.deadline(false), 6 * S);
+    // What waits behind it still has its own time then.
+    desk.now = 6 * S;
+    desk.run();
+    assert_eq!(desk.told(), ["find Err(NoAnswer)"]);
+    assert_eq!(desk.reader.deadline(false), 9 * S);
+    desk.say(Message::ReadPart(2, parts(surface(4), 1, 1).remove(0)));
+    assert_eq!(desk.told(), ["4 Ok((4, 2))"]);
+    assert_eq!(desk.reader.deadline(false), 11 * S);
+    desk.now = 11 * S;
+    desk.run();
+    // A look alone has 3 seconds, as ever.
+    desk.read(4);
+    desk.run();
+    assert_eq!(desk.reader.deadline(false), 14 * S);
 }

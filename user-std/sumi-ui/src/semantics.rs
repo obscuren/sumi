@@ -13,12 +13,14 @@ use std::{
     hash::{BuildHasher, Hash, RandomState},
     ops::Range,
 };
+mod search;
+pub use search::Searched;
 pub use sumi_exchange::Error;
 use sumi_exchange::Result;
 pub use sumi_exchange::semantics::{
     ArgumentKind, Assembler, Bounds, COMMANDS, CommandNote, Effect, FOCUS, Item, NODES, Node, PART,
     PARTS, PRESS, Position, Request, Role, SELECT, SUBJECT, Snapshot, Subject, Surface, Synthetic,
-    TOTAL, Thing, quoted, state, text,
+    TOTAL, Thing, Worth, quoted, state, text,
 };
 
 /// One part of what an app draws itself, such as a bar of a chart.
@@ -158,8 +160,9 @@ impl Content {
     fn table(&mut self, t: &Table, number: u64) {
         self.add(("table", number, t.version));
         // Two columns can have the same name.
-        for column in &t.columns {
-            self.add(("column", number, column.key))
+        for column in t.told() {
+            let worth = column.worth().map(|w| (w.digits, w.unit));
+            self.add(("column", number, column.key, worth))
         }
         for key in t.picked_keys() {
             self.add(("picked", number, key))
@@ -500,7 +503,7 @@ impl<F: Fn(Id) -> About> Collector<'_, F> {
                 node.rows = Some(n.table.as_ref().map_or(0, |t| t.count as u64));
                 if let Some(t) = &n.table {
                     self.content.table(t, node.id);
-                    let columns = t.columns.iter().map(|c| c.key);
+                    let columns = t.told().map(|c| c.key);
                     self.names.columns.insert(id, columns.collect());
                     let focused = tree.focused_column().filter(|_| tree.focus == Some(id));
                     inside = headers(n, t, &node, focused);
@@ -562,6 +565,8 @@ fn rows(n: &super::Node, list: &Node) -> Vec<Node> {
 /// The columns of a table, also those that are out of sight, as the cells need their names.
 fn headers(n: &super::Node, t: &Table, table: &Node, focused: Option<Id>) -> Vec<Node> {
     let places = t.columns.iter().zip(&t.places);
+    // A private one leaves no gap in the numbers.
+    let places = places.filter(|(column, _)| !column.private);
     let all = places.enumerate().map(|(at, (column, &place))| {
         let sort = t.sort.filter(|sort| sort.column == column.key);
         let sorted = |down| sort.is_some_and(|sort| sort.down == down);
@@ -569,6 +574,7 @@ fn headers(n: &super::Node, t: &Table, table: &Node, focused: Option<Id>) -> Vec
             role: Role::Header,
             bounds: bounds(clip(n.clip, n.head_place(place))),
             label: column.name.clone(),
+            worth: column.worth(),
             states: when(sorted(false), state::SORTED_UP) | when(sorted(true), state::SORTED_DOWN),
             focused: focused == Some(column.key),
             actions: if table.enabled && column.sorts {
@@ -594,7 +600,7 @@ fn table_rows(n: &super::Node, t: &Table, table: &Node) -> Vec<Node> {
         }),
         key: Some(row.key),
         thing: row.thing.clone(),
-        cells: row.cells.clone(),
+        cells: t.told_cells(row.cells.clone()),
         more: row.more,
         // The columns come before the rows.
         ..part(table, COLUMNS + row.at)
@@ -782,11 +788,11 @@ impl Tree {
             let picked = t.picked_places();
             let rows: Vec<_> = picked.iter().take(PICKED).map(|at| t.get(*at)).collect();
             let cut = rows.iter().any(|row| row.more > 0);
-            let names = || t.columns.iter().map(|column| column.name.clone());
+            let names = || t.told().map(|column| column.name.clone());
             let item = |row: super::table::Shown| Item {
                 key: row.key,
                 thing: row.thing,
-                cells: names().zip(row.cells).collect(),
+                cells: names().zip(t.told_cells(row.cells)).collect(),
             };
             let subject = Subject::Items {
                 node,

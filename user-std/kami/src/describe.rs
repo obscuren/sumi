@@ -353,6 +353,14 @@ impl Scene {
                 for thing in parts.chain([&about.thing]).flatten() {
                     note_wrong(thing, || view.called(), &wrong)
                 }
+                for column in self.tree.wrong_amounts(id) {
+                    let (name, of) = (quoted(column), view.called());
+                    let why =
+                        "it has more than 6 digits, or its unit is no word of up to 8 letters";
+                    wrong.borrow_mut().insert(format!(
+                        "the amount of column {name} in {of} is left out: {why}"
+                    ));
+                }
             }
             about
         };

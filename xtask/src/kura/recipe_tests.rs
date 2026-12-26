@@ -308,6 +308,12 @@ address = \"http://10.0.2.2:8081/v1\"
 place = \"My Mac\"
 # This address never leaves the Mac. That of another computer must be https.
 plain_http = true
+# The model may ask Sumi for the open windows, and for what is in them, during an answer.
+tools = true
+# What the model is, for people.
+called = \"Qwen3.8 27B\"
+# How hard it thinks: none, low or medium. Without this line the server decides.
+effort = \"medium\"
 ",
             "{list:?}"
         );

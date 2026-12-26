@@ -239,7 +239,7 @@ An entry. All start with `NAME: `.
 | --- | --- |
 | A new one from `cargo xtask kura-image --run` | One entry, `mac`, for a server on port 8081 of the computer that runs QEMU |
 | The disks of the login, Doom and `fude-net` test boots | [The test file](../../../user/testconf/models.toml), for `llmfake` |
-| The disk of [`kokoro-check`](../../engineering/assistant/model-checks.md#kokoro-check) | One model, `llmfake` as `fake` |
+| The disk of [`kokoro-check`](../../engineering/assistant/model-checks.md#kokoro-check) | `llmfake` twice: as `fake`, and as `calls` with `tools = true` |
 | Any other, also every run disk that is already there | None. Nothing adds it later. |
 
 The host tests of `llmd` (`models.rs`, `file.rs`) check the rules and the messages. On 24

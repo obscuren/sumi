@@ -252,10 +252,18 @@ impl Rig {
         };
         self.looked.push(format!("{act:?}"));
         match act {
-            Act::ListWindows(ticket) | Act::Run { ticket, .. } => {
+            Act::ListWindows(ticket)
+            | Act::Run {
+                ticket,
+                what: Wants::Windows,
+            } => {
                 self.window.windows(ticket, self.desk.rows.clone());
             }
-            Act::Read(ticket, row) => {
+            Act::Read(ticket, row)
+            | Act::Run {
+                ticket,
+                what: Wants::Inside(row),
+            } => {
                 let mut all = self.desk.inside.iter();
                 let inside = all.find(|(window, _)| *window == row.window);
                 let inside = inside.unwrap().1.clone();
@@ -3618,13 +3626,14 @@ fn only_the_desktop_says_what_the_windows_are() {
     for act in [
         "Act::ListWindows(ticket) => reader.windows(move |rows| window.windows(ticket, rows)),",
         "Act::Read(ticket, row) => reader.read(&row, move |inside| window.read(ticket, inside)),",
-        "Act::Run { ticket, .. } => reader.windows(move |rows| window.windows(ticket, rows)),",
+        "Wants::Windows => look(reader, &window, Act::ListWindows(ticket)),",
+        "Wants::Inside(row) => look(reader, &window, Act::Read(ticket, row)),",
     ] {
         assert_eq!(main.matches(act).count(), 1, "{act}");
     }
     assert!(!main.contains("ReadError") && !main.contains("Err("));
     let all = SOURCES.map(code).concat();
-    assert_eq!(all.matches("reader.").count(), 3);
+    assert_eq!(all.matches("reader.").count(), 2);
 }
 
 /// The log, a panic and a `Debug` output are for others than the person.

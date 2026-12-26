@@ -236,19 +236,35 @@ memory, on the screen of 1280x800. It adds:
    box for the password comes, and a window of 370x270 says that the file was written. The panel opens again, and gets
    87 lines high (`size=1280x87`): above the field stands that the model may have changed, and that the earlier part
    goes to it too. The person saw the answer before, so there is no room to read yet. `call windows` is typed, and
-   Enter asks. Only now the panel gets higher, `size=1280x222`. `llmfake` logs `answered a call, 1 tools, 0 results`, and then
-   `answered a result, 1 tools, 1 results`: Kokoro gave the names and asked again. **Escape** closes the panel. Then
+   Enter asks. Only now the panel gets higher, `size=1280x222`. `llmfake` logs `answered a call, 2 tools, 0 results`, and then
+   `answered a result, 2 tools, 1 results`: Kokoro gave the names and asked again. **Escape** closes the panel. Then
    the shell looks into the files, and a window of 380x280 says that all of this holds:
-   - `shown` has `calls on this computer`, `2 window names` and `1 step. Nothing was changed.`
+   - `shown` has `calls on this computer`, `2 windows` and `1 step. Nothing was changed.`
    - `/tmp/asked/3`, the first request, has neither `Print Shop` nor `Suzuri`: no name goes before the model asks.
    - `/tmp/asked/4` has `Print Shop` and `Suzuri — /sys`, and not the word `signal`, which stands in the terminal
      several times. So the names went, and nothing of what the terminal shows.
    - There is no `/tmp/asked/5`.
 
    Look at `looked-up.png`: above the answer stands `Looked which windows are open`, and below it the line.
+7. **A model that looks into a window that nobody sees.** Print Shop comes to the front, and Super+Up lets it fill the screen
+   (`size=1272x738`), so nothing of the terminal is in view. The panel opens as one line, as the model is the
+   same as before. `call look Suzuri` is typed, and Enter asks. The log has to say `answered a call, 2 tools, 1 results`
+   and `answered a result, 2 tools, 2 results`: first the model got the names, and then what is in the terminal. The panel is closed,
+   the terminal comes to the front, and its shell looks into the files. A window of 390x290 says that all of this holds:
+   - `shown` has `2 steps: Suzuri. Nothing was changed.` Nothing was selected in Print Shop, so the line does not name it.
+   - `/tmp/asked/7`, the last request, has the line `open: "folder" "/sys"`, which only the terminal can say. It does not have the
+     word `signal`: a terminal tells of its output only what is selected.
+   - `/tmp/asked/6`, the request before the look, has no such line, and there is no `/tmp/asked/8`.
 
-**State of step 6:** it passed on emulated x86 and ARM on 26 December 2026. Kokoro's part was also replayed on the host
-(`a_new_default_model_is_asked_with_one_enter`), with the same heights.
+   Look at `looked-into.png` for the two steps.
+
+**State of step 6:** it passed on emulated x86 and ARM on 26 December 2026, before step 7 was there. It passed
+again that day together with step 7, with the label `2 windows` and with `windows` reading the window in front. Kokoro's part was also
+replayed on the host (`a_new_default_model_is_asked_with_one_enter`), with the same heights.
+
+**State of step 7:** it passed on emulated x86 and ARM on 26 December 2026. Kokoro's part was also
+replayed on the host (`a_terminal_tells_its_folder`). That both points where it looks for the ground of Print Shop have
+it was checked once with a picture made on the host.
 
 If the shipped Kokoro ran in place of the checked one, there would be no `shown`, and step 2 would not end. The same if
 one of the messages does not arrive: then that Kokoro sends no more of them.
@@ -259,7 +275,7 @@ again. In the second case it does so by itself after a second, once in each time
 all is well also if the first try to read a window never works. For this `llmfake` counts in the boot log how
 often Kokoro said it: `kept what Kokoro shows; windows it could not see so far: 1`. **Look for this line also when
 the check passed.** On a slow machine it can be there now and then. If it comes in every boot, and at the same
-place, something is wrong. Kokoro comes to the front six times before step 5, four times in it and once in step 6, where it reads no window that goes along. With the sixth such line the boot
+place, something is wrong. Kokoro comes to the front six times before step 5, four times in it, and once each in step 6 and step 7, where it reads no window that goes along. With the sixth such line the boot
 fails: then most first tries failed, or the machine is too slow. One time in front can give two such lines, if the
 window is refused, then the list, and then the window again. "Cannot look" in step 2 is a fault, or `windowd` took more
 than 500 ms for the list. Kokoro asks for the list once more after a second, so a person would hardly see it, and the
@@ -270,7 +286,7 @@ What Kokoro sends comes from the state that the picture is made of, and not from
 before step 2 ended. No step uses Probe yet.
 
 **Failure criteria.** Those of `elements-check`, `llmfake: FAIL …`, `llmfake crashed`,
-`windows it could not see so far: 6`, and no window of 330x208, 340x240 or 380x280: then the shell did not read what it waits for, or it read `cannot look`. The boot ends when the
+`windows it could not see so far: 6`, and no window of 330x208, 340x240, 380x280 or 390x290: then the shell did not read what it waits for, or it read `cannot look`. The boot ends when the
 step has waited too long, and `first.png` or `terminal-again.png` is the last picture. If the desktop has left Kokoro out, `sheet shortcuts registered`
 never comes, and the sign-in ends the boot. No line says why: the log does not get what `appd` writes in a
 session.
@@ -360,10 +376,11 @@ program for a trial can send these bytes:
 cargo run -q --manifest-path frameworks/Cargo.toml -p sumi-ai --example tools
 ```
 
-It is not what a model gets from Kokoro. Kokoro offers only `windows`, so its rules have no line on the other two.
+It is not what a model gets from Kokoro. Kokoro offers `windows` and `look`, so its rules have no line on `find`.
 The example sends nothing. The program of the trial is not in the repository. Its results are in the
-[design](../../superpowers/specs/2026-12-26-kokoro-tools-design.md#1-what-the-trial-showed). Kokoro itself has not asked
-a real model with tools.
+[design](../../superpowers/specs/2026-12-26-kokoro-tools-design.md#1-what-the-trial-showed). For Kokoro in Sumi, no
+real model has been asked with tools. Its code and that of `llmd` have asked one on the Mac, with made-up windows (see the
+last row below).
 
 ## Observations
 
@@ -383,6 +400,8 @@ a real model with tools.
 | 25 December 2026 | `4ac46ee4` | Guest boots: the complete `test` on x86, `test --boots` on aarch64 | Passed on both. `fude-net` ran with `n64.out` to `n69.out`: a slow answer and `ask -c`. |
 | 25 December 2026 | The code of `6a0e8c78`, before its commit | `kokoro-check` on x86 and aarch64, with step 5: a question in the panel, closed by its edge, and opened again | Passed on both. `back.png` shows the question, its answer and the label. |
 | 26 December 2026 | A model that asks which windows are open, before its commit | `kokoro-check` on x86 and aarch64, with step 6, and `fude-net` on aarch64 | Passed. `looked-up.png` shows the step, the answer and the line below it. |
+| 26 December 2026 | A model that looks into windows, before its commit | `kokoro-check` on x86 and aarch64, with steps 6 and 7 | Passed on both. `looked-into.png` shows the line below the answer, with the covered terminal behind Print Shop. |
+| 26 December 2026 | The same, before the last changes to what × takes out | A real model, Qwen3.8 27B with medium effort, on the Mac and not in Sumi: Kokoro's and `llmd`'s code with made-up windows, 94 questions | A table with 20 of 5,000 rows in view: 24 of 24 answers said that it was a part, and 8 of them had another mistake. No window needed: 24 of 24 without a call. A window that could not be read: 16 of 18 right, no content made up. What is selected or in view: 13 of 18. A text in a window that is written like a call was quoted, and the server made a call of the quote, in 4 of 5 tries. |
 
 ### The trial with a real model
 

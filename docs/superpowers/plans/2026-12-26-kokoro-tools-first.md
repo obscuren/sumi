@@ -8,7 +8,7 @@
 
 **Tech stack:** Rust, `sumi-proto`, `sumi-exchange`, Kami; `serde_json` as in `llmd`, now also in `sumi-ai`.
 
-**Status:** K1 (Tasks 1 to 6) is built and tested on the host, and in `kokoro-check` and `fude-net` in a guest (26 December 2026). The boxes are not kept up to date. Where the code decided something else, the spec says **[as built]**, and the code counts before the sketches of types below.
+**Status:** K1 (Tasks 1 to 6) is built and tested on the host, and in `kokoro-check` and `fude-net` in a guest (26 December 2026). K2 (Tasks 7 to 9) is built and tested on the host, and in `kokoro-check` in a guest (26 December 2026). Of K3 the question, the engine, Kami's part and `appd`'s (Tasks 10 to 12) are built and tested on the host, and Kokoro does not use them yet. The boxes are not kept up to date. Where the code decided something else, the spec says **[as built]**, and the code counts before the sketches of types below.
 
 **Spec:** [Kokoro looks things up itself](../specs/2026-12-26-kokoro-tools-design.md) (§ below is its section). Planned against `53b9b313`; line numbers move, names count.
 
@@ -259,6 +259,7 @@ enum Act { .., Run { ticket: Ticket, what: Request } }       // handled in main.
 - `look` on a name that is not in the label is a bad call. Reads go one by one through `Reader::read`.
 - `windows` now also reads the front window, to say "nothing selected" or "2 selected", as in the trial. That read is part of the step.
 - Step texts: "Print Shop: looked in “Orders”"; refused: "Print Shop: the window is closed".
+- **[as built]** `MODELS` also has `effort = "medium"`. In the window form a click on the label takes all out, and **Show** opens the list. `NotNow` is tried three times while Kokoro is in front. The spec, §5, has the rest.
 
 - [ ] **Step 1: failing tests:** `the_label_counts_the_windows`; `a_window_without_its_box_cannot_be_looked_at`; `a_look_shows_the_very_text_that_went`; `these_files_with_nothing_selected`; `a_covered_window_is_looked_at`; `forty_nine_looks_wait` (`Busy` is waited for once, 1 s, then `Silent`).
 - [ ] **Step 2 to 4** as in Task 5. **Guest:** Print Shop maximised over the terminal, `call look Suzuri`: `/tmp/asked/N` holds the terminal's folder. Both architectures.
@@ -319,6 +320,7 @@ impl kami::Reader { pub fn find(&self, window: &WindowRow, query: Query, done: i
 ```
 **Decisions**
 - Kami says `Finds` where it says `Describes`. One search at a time; a new one ends the old one. It holds the `Rc<dyn Rows>` it began with, so it never mixes two versions, and walks for at most 4 ms in a turn of the loop, then lets input through. After 2.5 s it ends with `complete: false`.
+  **[as built]** If the app gives the table another version meanwhile, the search ends with `Refused::Changed`. It does not go on with the old rows.
 - The same conditions as for a description: on the desktop, not in a private part, the table's number known. A window that leaves the desktop in the middle gives `NotNow`.
 - A private column is in no description and no search; asked for by its number it is `NoColumn`, as if it were not there.
 - Print Shop: `amount` for Order (digits 0, no unit) and Total (2, "EUR"); order 4711 of West Print has €4,980.00 and is the only largest. 1044 stays as it is.

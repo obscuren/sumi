@@ -84,8 +84,10 @@ fn shop() -> Snapshot {
     };
     let column = Node {
         states: state::SORTED_DOWN,
-        ..node(3, 2, Role::Header, "Date")
+        ..node(3, 2, Role::Header, "Order")
     };
+    let customer = node(8, 2, Role::Header, "Customer");
+    let total = node(9, 2, Role::Header, "Total");
     let row = Node {
         position: Some(Position { at: 3, of: 5000 }),
         thing: Some(thing("1042")),
@@ -131,7 +133,7 @@ fn shop() -> Snapshot {
             ],
         },
         commands: vec![paid, rename],
-        ..window([table, column, row, name, secret, private])
+        ..window([table, column, row, name, secret, private, customer, total])
     }
 }
 /// The text with nothing between its quotes, and what was there. It reads as a model would: a
@@ -219,7 +221,9 @@ commands:
         text.contents,
         r#"contents:
   table "Orders", 5000 rows, row 3 shown
-    column "Date", sorted down
+    column "Order", sorted down
+    column "Customer"
+    column "Total"
     row 3 of 5000, "order" "1042", type "text/x-order", selected, cells "1042" | "North Paper" | "€ 120.00"
   field "Name", required, empty
   password field "Password", content never told
@@ -1255,7 +1259,9 @@ commands:
   "rename" "Rename": changes, cannot be undone, needs text "name", not possible now. "Gives the order another name."
 contents:
   table "Orders", 5000 rows, row 3 shown @kqz3
-    column "Date", sorted down
+    column "Order", sorted down
+    column "Customer"
+    column "Total"
     row 3 of 5000, "order" "1042", type "text/x-order", selected, cells "1042" | "North Paper" | "€ 120.00" @kqz1
   field "Name", required, empty @kqz4
   password field "Password", content never told
@@ -1274,7 +1280,7 @@ contents:
     );
     // Its place and its number change when the table is sorted. Its name does not.
     let mut sorted = keyed();
-    sorted.nodes[3].id = 9;
+    sorted.nodes[3].id = 10;
     sorted.nodes[3].position = Some(Position { at: 1, of: 5000 });
     assert_eq!(named(&sorted).1, spots);
 }
@@ -1503,4 +1509,63 @@ fn a_name_is_asked_for_with_what_the_line_calls_the_thing() {
             (None, "Name")
         ]
     );
+}
+/// What is out of sight comes last in a snapshot, but the cells of a row keep their order.
+#[test]
+fn the_columns_of_a_table_stand_in_the_order_of_the_cells() {
+    let row = Node {
+        cells: ["1042", "North Paper"].map(String::from).into(),
+        ..node(9, 2, Role::Row, "")
+    };
+    let narrow = Node {
+        bounds: None,
+        ..node(3, 2, Role::Header, "Order")
+    };
+    let mut s = window([
+        node(2, 1, Role::Table, "Orders"),
+        narrow,
+        node(4, 2, Role::Header, "Customer"),
+        row,
+    ]);
+    s.fit();
+    assert_eq!(s.nodes.last().unwrap().label, "Order");
+    assert_eq!(
+        contents(&s),
+        r#"contents:
+  table "Orders"
+    column "Order", out of sight
+    column "Customer"
+    row, cells "1042" | "North Paper"
+"#
+    );
+}
+/// The end of a very long window is cut, and there stand the columns that are out of sight.
+#[test]
+fn columns_that_are_missing_are_told() {
+    let row = |cells: &[&str]| Node {
+        cells: cells.iter().map(|cell| cell.to_string()).collect(),
+        ..node(9, 2, Role::Row, "")
+    };
+    let says = "    (not all columns are given, so nobody knows which cell is in which)\n";
+    let told = |cells: &[&str], cut_short| {
+        let mut s = window([
+            node(2, 1, Role::Table, "Orders"),
+            node(4, 2, Role::Header, "Customer"),
+            Node::private(5, Some(2), Role::Header),
+            row(cells),
+        ]);
+        s.cut_short = cut_short;
+        contents(&s).contains(says)
+    };
+    assert!(told(&["1042", "North Paper", "€ 120.00"], true));
+    assert!(!told(&["North Paper", ""], true));
+    // Then the app has no names for its cells, and nothing was left out.
+    assert!(!told(&["1042", "North Paper", "€ 120.00"], false));
+    // Without any name no cell can seem to be of a wrong column.
+    let mut s = window([
+        node(2, 1, Role::Table, "Orders"),
+        row(&["1042", "North Paper"]),
+    ]);
+    s.cut_short = true;
+    assert!(!contents(&s).contains(says));
 }

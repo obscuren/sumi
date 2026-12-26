@@ -619,7 +619,7 @@ fn a_call_and_its_result_go_round() {
 /// the answer to `looking`. What it wants after the last one.
 fn hears(list: &List, conversation: &Conversation, looking: &mut Looking) -> Next {
     let mut work = work(list, "", "");
-    work.asked.tools = Tools::WINDOWS.list();
+    work.asked.tools = (Tools::WINDOWS | Tools::LOOK).list();
     let entries = conversation.entries().map(|entry| match entry {
         Kept::Said(role, text) => Entry::Said(role, text.into()),
         Kept::Calls(calls) => Entry::Calls(calls.to_vec()),
@@ -656,7 +656,7 @@ fn a_looking_question_goes_round() {
     let list = List::parse(&listed).unwrap();
     let (log, line) = channel();
     thread::spawn(move || {
-        for client in listener.incoming().take(2) {
+        for client in listener.incoming().take(5) {
             log.send(llmfake::serve(client.unwrap(), Some(&keep)))
                 .unwrap();
         }
@@ -669,9 +669,10 @@ fn a_looking_question_goes_round() {
         called: None,
     };
     let mut conversation = Conversation::default();
-    conversation.system(Tools::WINDOWS.rules(&about, &code));
+    let tools = Tools::WINDOWS | Tools::LOOK;
+    conversation.system(tools.rules(&about, &code));
     conversation.user(Context::default().question(&code, "call windows"));
-    let (mut looking, next) = Looking::begin(conversation, Tools::WINDOWS, &code);
+    let (mut looking, next) = Looking::begin(conversation.clone(), tools, &code);
     let Next::Ask(first) = next else {
         panic!("{next:?}")
     };
@@ -707,8 +708,8 @@ fn a_looking_question_goes_round() {
     assert_eq!(
         logged,
         [
-            "answered a call, 1 tools, 0 results",
-            "answered a result, 1 tools, 1 results",
+            "answered a call, 2 tools, 0 results",
+            "answered a result, 2 tools, 1 results",
         ]
     );
     let kept = |n: &str| fs::read_to_string(dir.join(n)).unwrap();
@@ -722,6 +723,40 @@ fn a_looking_question_goes_round() {
     };
     assert!(two.lines().any(has));
     assert!(!two.contains("signal"));
+
+    // The next question (`SAW`): the model asks for the windows again, and then for what is in the terminal.
+    conversation.user(Context::default().question(&code, "call look Suzuri"));
+    let (mut looking, next) = Looking::begin(conversation, tools, &code);
+    let mut next = match next {
+        Next::Ask(first) => hears(&list, &first, &mut looking),
+        next => panic!("{next:?}"),
+    };
+    let text = sumi_ai::list(&windows, &mut names, &code);
+    for said in [text, "open: \"folder\" \"/sys\"\n".to_owned()] {
+        let Next::Run { number, what } = next else {
+            panic!("{next:?}")
+        };
+        if let Request::Look { window } = what {
+            let its = names.target(window.as_str()).unwrap();
+            assert!(its.is_window() && its.window == 0);
+        }
+        next = match looking.ran(number, Outcome::Good(said)) {
+            Next::Ask(again) => hears(&list, &again, &mut looking),
+            next => panic!("{next:?}"),
+        };
+    }
+    assert!(matches!(next, Next::Over(Ended::Answered)), "{next:?}");
+    let logged: Vec<_> = (0..3).map(|_| line.recv_timeout(LONG).unwrap()).collect();
+    assert_eq!(
+        logged,
+        [
+            "answered a call, 2 tools, 0 results",
+            "answered a call, 2 tools, 1 results",
+            "answered a result, 2 tools, 2 results",
+        ]
+    );
+    let folder = "open: \"folder\" \"/sys\"";
+    assert!(kept("5").lines().any(|line| line.contains(folder)) && !kept("4").contains("open: "));
     fs::remove_dir_all(&dir).unwrap();
 }
 

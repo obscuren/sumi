@@ -1,6 +1,6 @@
 ---
 title: How one program reads the window of another
-description: How appd lets Kokoro ask which windows are open and what is in one of them, and where a question stops for a program that may not ask, a lock and an app that sends nonsense.
+description: How appd lets Kokoro ask which windows are open, what is in one of them and which rows of a table match, and where a question stops for a program that may not ask, a lock and an app that sends nonsense.
 audience: internals
 subsystem: desktop
 topic: reading-a-window
@@ -19,6 +19,8 @@ sources:
   - user-std/sumi-exchange/src/wire.rs
   - user-std/sumi-exchange/src/semantics.rs
   - user-std/sumi-exchange/src/semantics/parts.rs
+  - user-std/sumi-exchange/src/find.rs
+  - user-std/sumi-exchange/src/find/parts.rs
   - user-std/kami/src/runtime/describing.rs
   - user-std/kami/src/runtime/reading.rs
   - user-std/windowd/src/observe.rs
@@ -48,11 +50,17 @@ itself](../kami/describing-windows.md) shows what a description is and how an ap
 - follow a description of several parts, and say who holds it when;
 - say at which points a lock or another window in front ends a read;
 - say why `appd` writes a description anew and does not pass it on;
+- say what a search in a table has in common with a read, and what is its own;
 - find the code and the tests that hold this.
 
 **What runs today.** Kokoro is in the image of the desktop since 25 December 2026. All of this has run in
 tests on the host. In a guest (`kokoro-check`, on x86 and aarch64) Kokoro has asked for the list and read
-the terminal's window, again after it came back to the front. No guest has read the window of a Kami app yet.
+the terminal's window, again after it came back to the front. In step 7 of `kokoro-check` (x86 and aarch64, 26 December 2026) it also
+asked Print Shop, a Kami app, for what is selected. The check does not look at that answer.
+`appd` can also pass on [a search in a table](#a-search-in-a-table). Every Kami app answers
+one, but so far that has run on the host only, and Kokoro does not ask yet. That a model has Kokoro
+[look into a window](#which-windows-kokoro-reads-and-when) ran in `kokoro-check` too, on 26 December 2026: into a terminal that
+another window covers.
 
 ## The problem: three parties without trust
 
@@ -139,9 +147,28 @@ still read the windows that would have gone along: the window in front, and thos
 begins no new one once the list of models is there. These descriptions are dropped. They are never shown and never sent,
 as `Shown` for a model with tools holds names only, and nothing goes before the person has pressed Enter for the new label.
 
-A step of the model that asks for the list hears `NotNow` if the person has gone to another window. Then it waits for
-the next `DidBecomeActive`. While Kokoro is in front, `NotNow` can only mean a lock or a slow desktop, and Kokoro asks
-three times at most, a second apart. The tests are in `user-std/kokoro/src/tests/tools.rs`.
+After Enter the model decides what is read, among the windows that the label counted. Suppose that it counted five, and the
+person asks "Which of these is paid?" with two orders selected:
+
+1. The model calls `windows`. Kokoro asks for the list, and then reads the window that was in front, 40. This is
+   one step. The model gets five names, such as `@kqz1`, and that two rows are selected in the first window. `Search` keeps
+   which name stands for which window.
+2. The model calls `look` with `@kqz1`. Kokoro finds window 40 for it, reads it again, and sends the text that
+   `sumi_ai::look` makes of the description. A name that is in no result of this question finds no window, so nothing
+   is read.
+
+So the reader is Kokoro, but the choice is made by a model that has read texts from other windows, and one of
+them can tell it to look into another. That is why the person sets the limit before the question, and not the model:
+a window that was taken out, or that opened later, has no name. `appd` does not know of this limit. It lets Kokoro read
+any window while it is in front.
+
+One read runs at a time, so a question never uses more than one of the eight open ones.
+
+A step hears `NotNow` if the person has gone to another window. Then it waits for
+the next `DidBecomeActive`. While Kokoro is in front, `NotNow` can mean a lock, a slow desktop or a window that is
+minimised, and Kokoro asks three times at most, a second apart. After `Busy` it asks once more, a second later. Every other
+word is final, and goes to the model in a sentence (`sumi_ai::why`). The tests are in
+`user-std/kokoro/src/tests/tools.rs` and `looks.rs` beside it.
 
 ### One read, step by step
 
@@ -216,6 +243,48 @@ that is cut off, one that is missing, or parts of two moments. It may also name 
 copy of the app, or another desktop. The app is not ended for it. It may be an app of a later version,
 and it is the person's.
 
+### A search in a table
+
+The print shop has 5,000 orders, and a description has the rows that are in view. "Which order is
+the largest?" cannot be answered from it. So a reader can also ask the app to search all rows of a table. The
+question (`Query`) says which rows, sorted by what, and how many. The answer (`Found`) has these rows, how
+many match and what they add up to. Or it is a refusal, such as "there is no such column", which is an answer too.
+
+For `appd` a search **is a read with a question in it**. It goes through the same functions of `Reads`, so
+nothing that holds for a read can be forgotten for a search: the right, who is in front, the lock, the two
+numbers, the eight open questions, the 48 in ten seconds, and one at a time over both kinds. If Kokoro
+begins a search while it reads, the read ends, and the other way round.
+
+| | A read | A search |
+| --- | --- | --- |
+| The app says at its start that it answers | `Describes` | `Finds` |
+| Reader to `appd` | `Read` | `Seek`, with the question |
+| `appd` to the app | `Describe` | `Find`, with the question |
+| The app to `appd` | `Described` | `Found` |
+| `appd` to the reader | `ReadPart` | `SeekPart` |
+| No answer, from either | `ReadFailed` | `ReadFailed` |
+| The app's time | 1 second for all parts | 3 seconds up to the first part, then 1 second for all others |
+| The reader's time to fetch | 2 seconds | 2 seconds |
+
+**Why the time is in two pieces.** To search 5,000 rows takes an app longer than to describe a window, and it
+goes on answering the person in between. But when the first part comes, all is found. What is left is
+only sending, for which a second is enough, as for a description.
+
+**What `appd` checks.** The parts are put together, read and written anew, as with a description. The answer
+must make sense in itself (`Found::check`): no more rows than match, no sum that the smallest and the largest
+value make impossible. And it must fit the question (`Found::answers`, `Refused::answers`): exactly the rows that
+were asked for, neither more nor fewer, and all rows only for a reader that asked for all. The totals are there if
+all rows were looked at, and no row has an amount beyond the largest or the smallest one. A refusal names a column of
+the question, and only of groups there can be too many.
+Otherwise the reader gets `Bad`. An app must also answer in the kind in which it was asked: a description is
+no answer to a search.
+
+`appd` cannot check whether the answer is true. It does not see the table. An app can claim that any order is
+the largest, as it can write anything in its window.
+
+**A late answer.** An app can answer a new read while it still works on an old search. So the answer to the old
+question can come after that to the new one. Its number fits nothing any more, and it is dropped.
+
 ### What a lock does
 
 When the person locks the screen, `logind` tells `appd` and waits for its answer. `appd` then drops the read
@@ -252,8 +321,9 @@ An app needs time to describe itself: about 6 ms for a window of 5,000 elements.
 time in which it draws and answers the person. A reader that asks without end would make every other app
 slow.
 
-So `appd` asks apps for 48 descriptions in any ten seconds, and answers `Busy` after that. That is
-about 3 % of an app's time. A list has 8 windows at most, so a person who opens the
+So `appd` asks apps for 48 descriptions and searches together in any ten seconds, and answers `Busy` after
+that. For descriptions that is about 3 % of an app's time. A search can take longer, and it is the app's part
+to let the person go first. A list has 8 windows at most, so a person who opens the
 assistant and presses Enter four times does not get there, even if all windows are read each time. Requests
 that end before an app is asked do not count.
 
@@ -263,15 +333,16 @@ that end before an app is asked do not count.
 | --- | --- | --- |
 | The program may not read windows | `Denied` | Nothing was begun |
 | The window is closed, or its app ends meanwhile | `Gone` | Nothing |
-| The app has never said that it can describe itself | `NotDescribed`, and the app is not asked | Nothing was begun |
-| The app says that its window is hidden | `NotNow` | Nothing |
-| The app is silent, or takes no messages | `NoAnswer`, after a second at most | One open question more. A late answer is dropped |
+| The app has never said that it can describe itself, or for a search that it can search | `NotDescribed`, and the app is not asked | Nothing was begun |
+| The app says that its window is minimised, on another desktop or without a picture so far | `NotNow` | Nothing |
+| The app is silent, or takes no messages | `NoAnswer`, after a second at most, and for a search after three | One open question more. A late answer is dropped |
 | The app owes eight answers | `NoAnswer`, and the app is not asked | Nothing was begun |
-| The app sends nonsense | `Bad` | The app runs on |
+| The app sends nonsense, or more rows than were asked for | `Bad` | The app runs on |
 | Another window, or a menu of the reader's own, is in front | `NotNow` | Nothing |
 | The screen is locked, or the session ends | `NotNow` | Nothing |
 | `windowd` does not answer in half a second | `NotNow` | Nothing. `appd` has waited that long |
-| 48 windows were read in the last ten seconds | `Busy` | |
+| 48 windows were read or searched in the last ten seconds | `Busy` | |
+| The reader asks something new | The answer to the new question alone | One open question more, if the app had not answered. A late answer is dropped |
 | The reader ends | | Nothing |
 
 ## Invariants
@@ -297,6 +368,18 @@ most of it at the last part:
 
 These are of `reads.rs` alone, on 25 December 2026, in a release build on the Mac of a developer. In Sumi
 nobody has measured it.
+
+The answer to a search has at most 1 MiB too, and `appd` holds it for six seconds at most: 3 for the first
+part, 1 for the others, 2 for the reader. Of many small cells it takes much more memory while it is
+checked, as each cell is a text of its own then. Measured in the same way on 26 December 2026:
+
+| An answer | Parts | Longest step | Memory at most | Kept until it is fetched |
+| --- | --- | --- | --- | --- |
+| A page: 50 rows of 8 columns, 9 KiB | 1 | 0.02 ms | 0.05 MB | nothing |
+| 20,000 rows of 2 columns, 586 KiB | 13 | 1.8 ms | 6.2 MB | 0.6 MB |
+| 20,000 rows of 16 empty cells, 938 KiB | 20 | 5.4 ms | 15.7 MB | 0.9 MB |
+
+The last one is about the worst that an app can send.
 
 Other ways were considered:
 

@@ -1,6 +1,7 @@
 use super::*;
-use crate::table::{Column, Pick, Picked, RowData, Rows, Sort, Version};
+use crate::table::{Amount, Column, Pick, Picked, RowData, Rows, Sort, Version};
 use std::{cell::Cell, collections::BTreeSet, rc::Rc};
+use sumi_exchange::{find::Refused, semantics::Worth};
 
 const ORDER: Id = 31;
 const TOTAL: Id = 30;
@@ -556,4 +557,328 @@ fn a_status_bar_is_one_line_with_its_texts() {
     let s = described(&t);
     let bar = s.nodes.iter().find(|n| n.role == Role::Status).unwrap();
     assert!(bar.enabled);
+}
+/// Orders with a total, and with what they cost the shop, which is private.
+struct Costs {
+    version: Version,
+    prefix: String,
+    rows: Vec<(Id, Option<i64>)>,
+}
+const COST: Id = 29;
+impl Rows for Costs {
+    fn len(&self) -> usize {
+        self.rows.len()
+    }
+    fn version(&self) -> Version {
+        self.version
+    }
+    fn key(&self, at: usize) -> Id {
+        self.rows[at].0
+    }
+    fn row(&self, at: usize) -> RowData {
+        let (key, cents) = self.rows[at];
+        let total = cents.map_or("open\n".into(), |c| format!("€ {c}"));
+        RowData::default()
+            .cell(COST, format!("{}cost{key}", self.prefix))
+            .cell(TOTAL, total)
+            .cell(ORDER, key.to_string())
+    }
+    fn amount(&self, at: usize, column: Id) -> Option<i64> {
+        assert_eq!(column, TOTAL, "nobody may ask for this");
+        self.rows[at].1
+    }
+}
+fn costs(prefix: &str) -> Rc<Costs> {
+    let row = |key| (key, (key != 2).then_some(key as i64 * 100));
+    Rc::new(Costs {
+        version: Version::new(),
+        prefix: prefix.into(),
+        rows: (1..=40).map(row).collect(),
+    })
+}
+fn amount(digits: u8, unit: &str) -> Option<Amount> {
+    Some(Amount::Number {
+        digits,
+        unit: unit.into(),
+    })
+}
+/// The private one stands in the middle, and sorts.
+fn with_costs(private: bool) -> Vec<Column> {
+    let mut columns = columns();
+    columns[1].amount = amount(2, "EUR");
+    let cost = Column {
+        width: 60,
+        sorts: true,
+        amount: amount(2, "USD"),
+        private,
+        ..Column::new(COST, "Our cost")
+    };
+    columns.insert(1, cost);
+    columns
+}
+fn costs_window(columns: Vec<Column>, rows: Rc<dyn Rows>) -> Tree {
+    let mut t = window(rows.clone(), &[]);
+    let by = Sort {
+        column: COST,
+        down: true,
+    };
+    t.table(2, columns, rows, picked(&[2, 39]), Some(by))
+        .unwrap();
+    again(&mut t);
+    t
+}
+fn told(t: &Tree, names: &mut Names) -> Snapshot {
+    t.describe(names, SURFACE, |_| About::default(), nothing)
+        .unwrap()
+}
+#[test]
+fn a_column_tells_its_worth() {
+    let worths = |amount: Option<Amount>| {
+        let mut columns = columns();
+        columns[1].amount = amount;
+        let s = described(&costs_window(columns, costs("")));
+        assert!(!s.cut_short);
+        let headers = s.nodes.into_iter().filter(|n| n.role == Role::Header);
+        headers.map(|n| n.worth).collect::<Vec<_>>()
+    };
+    let worth = |digits, unit: &str| {
+        let unit = unit.into();
+        Some(Worth { digits, unit })
+    };
+    assert_eq!(worths(None), [None, None]);
+    assert_eq!(worths(amount(2, "EUR")), [None, worth(2, "EUR")]);
+    assert_eq!(worths(amount(0, "")), [None, worth(0, "")]);
+    // One that cannot be is none, and the window is told all the same.
+    for (digits, unit) in [(7, "EUR"), (2, "€"), (0, "kilometre")] {
+        assert_eq!(worths(amount(digits, unit)), [None, None]);
+    }
+    // It is a part of what the window says.
+    let mut names = Names::default();
+    let rows = costs("");
+    let mut t = window(rows.clone(), &[]);
+    let before = told(&t, &mut names).revision;
+    let mut changed = columns();
+    changed[1].amount = amount(2, "EUR");
+    t.table(2, changed, rows, picked(&[]), None).unwrap();
+    again(&mut t);
+    assert_eq!(told(&t, &mut names).revision, before + 1);
+}
+#[test]
+fn a_private_column_is_told_nowhere() {
+    let mut t = costs_window(with_costs(true), costs(""));
+    let mut names = Names::default();
+    let s = told(&t, &mut names);
+    let all = format!("{s:?} {}", text("A", "W", &s));
+    for secret in ["cost", "Our", "USD"] {
+        assert!(!all.contains(secret), "{secret}");
+    }
+    // On the screen it stands as ever.
+    let shown = t.nodes[&2].table.as_ref().unwrap();
+    assert_eq!(shown.columns[1].name, "Our cost");
+    assert_eq!(shown.shown.as_ref().unwrap()[0].cells[1], "cost1");
+    // Without it the window would say the very same, but for where the other columns stand. Those places are true,
+    // so a gap shows that something is there. They are left out here for that.
+    let mut without = with_costs(true);
+    without.remove(1);
+    let other = described(&costs_window(without, costs("")));
+    let what = |s: &Snapshot| {
+        let nodes = s.nodes.iter();
+        let what = |n: &Node| (n.id, n.label.clone(), n.cells.clone(), n.more, n.states);
+        nodes.map(what).collect::<Vec<_>>()
+    };
+    assert_eq!(what(&s), what(&other));
+    assert_eq!(s.subject, other.subject);
+    // Also not by its length, or by the focus.
+    let long = described(&costs_window(with_costs(true), costs(&"x".repeat(2_000))));
+    assert_eq!(what(&s), what(&long));
+    assert_eq!((long.cut_short, &long.subject), (false, &s.subject));
+    t.focus_column(2, COST).unwrap();
+    assert!(told(&t, &mut names).nodes.iter().all(|n| !n.focused));
+    // No number leads to it, so nobody can press it either.
+    let table = table(&s).id;
+    let columns: Vec<_> = (0..4).map(|at| names.column(within(table, at))).collect();
+    assert_eq!(columns, [Some((2, ORDER)), Some((2, TOTAL)), None, None]);
+}
+/// Only the version, which counts for all rows, says that something changed.
+#[test]
+fn a_private_column_that_comes_changes_no_revision() {
+    let (mut names, rows) = (Names::default(), costs(""));
+    let mut without = with_costs(true);
+    without.remove(1);
+    let mut t = costs_window(without, rows.clone());
+    let before = told(&t, &mut names).revision;
+    t.table(2, with_costs(true), rows, picked(&[2, 39]), None)
+        .unwrap();
+    again(&mut t);
+    assert_eq!(told(&t, &mut names).revision, before);
+}
+#[test]
+fn a_search_sees_what_the_window_tells() {
+    use sumi_exchange::find::Rows as _;
+    let first = costs("");
+    let mut t = costs_window(with_costs(true), first.clone());
+    let mut names = Names::default();
+    let s = told(&t, &mut names);
+    let number = table(&s).id;
+    let found = t.searched(&names, number).unwrap();
+    let headers = s.nodes.iter().filter(|n| n.role == Role::Header);
+    let headers: Vec<_> = headers.collect();
+    let columns = found.columns();
+    assert_eq!(columns.len(), 2);
+    for (at, (column, header)) in columns.iter().zip(&headers).enumerate() {
+        assert_eq!(
+            (&column.name, &column.worth),
+            (&header.label, &header.worth)
+        );
+        assert_eq!(found.place(&names, header.id), Some(at));
+    }
+    // The private one is asked for by no number.
+    for no in [0, 1, number, headers[1].id + 1, u64::MAX] {
+        assert_eq!(found.place(&names, no), None);
+    }
+    // Also rows out of view, as they would stand there.
+    assert_eq!(found.len(), 40);
+    let cell = |at, column| {
+        let cell = found.cell(at, column);
+        (cell.text, cell.amount)
+    };
+    assert_eq!(cell(38, 1), ("€ 3900".into(), Some(3_900)));
+    assert_eq!(cell(1, 1), ("open\u{fffd}".into(), None));
+    assert_eq!(cell(38, 0), ("39".into(), None));
+    // The same rows in another order are no change. Another version, name, amount or column is.
+    assert_eq!(t.still(&names, &found), Ok(()));
+    let mut set = |columns: Vec<Column>, rows: Rc<dyn Rows>| {
+        t.table(2, columns, rows, picked(&[]), None).unwrap();
+        t.still(&names, &found)
+    };
+    let sorted = Rc::new(Costs {
+        version: first.version,
+        prefix: String::new(),
+        rows: vec![(3, None)],
+    });
+    assert_eq!(set(with_costs(true), sorted), Ok(()));
+    let changed = Err(Refused::Changed);
+    assert_eq!(set(with_costs(true), costs("")), changed);
+    assert_eq!(set(with_costs(false), first.clone()), changed);
+    let mut other = with_costs(true);
+    other[2].amount = None;
+    assert_eq!(set(other, first.clone()), changed);
+    let mut other = with_costs(true);
+    other[2].name = "Sum".into();
+    assert_eq!(set(other, first.clone()), changed);
+    let mut other = with_costs(true);
+    other[2].private = true;
+    assert_eq!(set(other, first.clone()), changed);
+    // How it stands on the screen does not matter.
+    let mut wide = with_costs(true);
+    wide[2].width = 200;
+    assert_eq!(set(wide, first), Ok(()));
+}
+#[test]
+fn a_search_finds_no_table_that_is_not_told() {
+    let mut t = tree(
+        (300, 200),
+        [
+            (1, Widget::new(3, Kind::Column)),
+            (3, Widget::new(2, Kind::Table).label("Orders")),
+            (1, Widget::new(4, Kind::List).label("List")),
+            (1, Widget::new(5, Kind::Table).label("Costs").private(true)),
+        ],
+    );
+    for id in [2, 5] {
+        t.table(id, with_costs(true), costs(""), picked(&[]), None)
+            .unwrap();
+    }
+    lay_out(&mut t, (300, 200));
+    let mut names = Names::default();
+    // Nobody has a number of it yet.
+    let refused = |t: &Tree, names: &Names, number| t.searched(names, number).err();
+    assert_eq!(refused(&t, &names, 2), Some(Refused::NoTable));
+    let s = told(&t, &mut names);
+    let number = s.nodes.iter().find(|n| n.label == "Orders").unwrap().id;
+    let found = t.searched(&names, number).unwrap();
+    for n in s.nodes.iter().filter(|n| n.id != number) {
+        assert_eq!(refused(&t, &names, n.id), Some(Refused::NoTable));
+    }
+    // What it is in became private, or went away, since it was told.
+    t.nodes.get_mut(&3).unwrap().private = true;
+    assert_eq!(refused(&t, &names, number), Some(Refused::Private));
+    assert_eq!(t.still(&names, &found), Err(Refused::Private));
+    t.nodes.get_mut(&3).unwrap().private = false;
+    t.show(3, false).unwrap();
+    assert_eq!(refused(&t, &names, number), Some(Refused::NoTable));
+    assert_eq!(t.still(&names, &found), Err(Refused::NoTable));
+}
+#[test]
+fn a_column_of_another_table_is_no_column_of_this_one() {
+    let mut t = tree(
+        (300, 200),
+        [
+            (1, Widget::new(2, Kind::Table).label("Orders")),
+            (1, Widget::new(5, Kind::Table).label("Customers")),
+        ],
+    );
+    for id in [2, 5] {
+        t.table(id, with_costs(false), costs(""), picked(&[]), None)
+            .unwrap();
+    }
+    lay_out(&mut t, (300, 200));
+    let mut names = Names::default();
+    let s = told(&t, &mut names);
+    let number = |label: &str| s.nodes.iter().find(|n| n.label == label).unwrap().id;
+    let (orders, customers) = (number("Orders"), number("Customers"));
+    let found = t.searched(&names, orders).unwrap();
+    // They have the same keys.
+    for at in 0..3 {
+        assert_eq!(found.place(&names, within(orders, at)), Some(at));
+        assert_eq!(found.place(&names, within(customers, at)), None);
+    }
+}
+/// The app should not change rows that it gave away. If it does and says so, no search mixes them.
+#[test]
+fn rows_that_change_in_place_are_changed() {
+    struct Loose(Cell<Version>);
+    impl Rows for Loose {
+        fn len(&self) -> usize {
+            1
+        }
+        fn version(&self) -> Version {
+            self.0.get()
+        }
+        fn key(&self, _: usize) -> Id {
+            1
+        }
+        fn row(&self, _: usize) -> RowData {
+            RowData::default()
+        }
+    }
+    let rows = Rc::new(Loose(Cell::new(Version::new())));
+    let t = window(rows.clone(), &[]);
+    let mut names = Names::default();
+    let number = table(&told(&t, &mut names)).id;
+    let found = t.searched(&names, number).unwrap();
+    assert_eq!(t.still(&names, &found), Ok(()));
+    rows.0.set(Version::new());
+    assert_eq!(t.still(&names, &found), Err(Refused::Changed));
+}
+/// The numbers of the columns rise in the order of the cells. A reader has nothing else to put them in that
+/// order, as those out of sight come last.
+#[test]
+fn a_column_without_a_place_is_told_in_its_order() {
+    let mut t = window(Sold::new(1..=2), &[]);
+    let mut narrow = columns();
+    narrow[0].width = 0;
+    narrow[0].grow = 0;
+    t.table(2, narrow, Sold::new(1..=2), picked(&[]), None)
+        .unwrap();
+    again(&mut t);
+    let s = described(&t);
+    let titles = s.nodes.iter().filter(|n| n.role == Role::Header);
+    let titles: Vec<_> = titles
+        .map(|n| (n.label.as_str(), n.bounds.is_some()))
+        .collect();
+    assert_eq!(titles, [("Total", true), ("Order", false)]);
+    let said = contents(&s);
+    let order = "    column \"Order\", out of sight\n    column \"Total\"\n    row 1 of 2, cells \"1\" | \"€ 1";
+    assert!(said.contains(order), "{said}");
 }

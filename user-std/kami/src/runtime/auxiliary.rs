@@ -1,7 +1,7 @@
 //! An additional root owns its input, configuration and frame state.
 //! Registration and application lifecycle remain with the primary root.
 use super::{draw::draw, *};
-use sumi_proto::window::{Configure, VISIBLE};
+use sumi_proto::window::{Configure, OFF_DESK, VISIBLE};
 use sumi_rt::clock_get;
 use sumi_window::{Event as Wire, Window};
 
@@ -10,7 +10,7 @@ pub(super) struct Surface {
     scene: Scene,
     config: Option<Configure>,
     active: bool,
-    visible: bool,
+    visibility: u8,
     text: bool,
     redraw: bool,
     more: bool,
@@ -24,7 +24,7 @@ impl Surface {
             scene,
             config: None,
             active: false,
-            visible: false,
+            visibility: OFF_DESK,
             text: false,
             redraw: false,
             more: false,
@@ -34,13 +34,18 @@ impl Surface {
 
     /// For somebody who asks what is in this window.
     pub(super) fn target(&mut self, session: u64) -> describing::Target<'_> {
-        let shown = describing::Shown::new(self.config.as_ref(), self.visible, self.more);
+        let shown = describing::Shown::new(self.config.as_ref(), self.visibility, self.more);
         describing::Target::new(&mut self.scene, session, self.window.identity(), shown)
     }
 
     pub(super) fn arm(&self, port: sumi_rt::Handle, key: u64) -> Result<()> {
         self.window.arm(port, key)?;
         Ok(())
+    }
+
+    /// It has events that `pump` has not looked at.
+    pub(super) fn has_more(&self) -> bool {
+        self.more
     }
 
     /// When to pump again even if nothing arrives. Synchronous surface requests can queue
@@ -56,6 +61,7 @@ impl Surface {
         &mut self,
         prepared: bool,
         describing: &mut describing::Describing,
+        finding: &mut finding::Finding,
     ) -> Result<bool> {
         if prepared && !self.prepared {
             self.scene.cancel();
@@ -92,10 +98,13 @@ impl Surface {
                     self.redraw = true;
                 }
                 Wire::Activity(a) => {
-                    self.visible = a.main_visibility == VISIBLE;
-                    if !self.visible {
-                        self.scene.cancel();
-                        describing.hidden(self.window.identity().1)
+                    self.visibility = a.main_visibility;
+                    if self.visibility != VISIBLE {
+                        self.scene.cancel()
+                    }
+                    if self.visibility == OFF_DESK {
+                        describing.hidden(self.window.identity().1);
+                        finding.hidden(self.window.identity().1)
                     }
                 }
                 event @ (Wire::Input(_) | Wire::Ordered(_)) => {

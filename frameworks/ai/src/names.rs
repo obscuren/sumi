@@ -111,6 +111,11 @@ impl Names {
         })
     }
 
+    /// Whether these are from [`Names::begin`], so that a new thing can get a name.
+    pub(crate) fn can_give(&self) -> bool {
+        !self.sign.is_empty()
+    }
+
     /// The name of this thing, such as `@kqz12`. It gets one if it has none yet.
     pub fn name(&mut self, target: Target) -> String {
         self.called(target, &[])

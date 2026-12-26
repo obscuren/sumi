@@ -2,7 +2,12 @@
 use super::*;
 use crate::system::APPS;
 use std::cell::{Cell, RefCell};
-use sumi_exchange::semantics::{NODES, Node, Role, Snapshot, TOTAL};
+use sumi_exchange::{
+    find::{
+        self, By, Cell as Shown, Filter, Found, FoundColumn, PAGE, Refused, Test, Total, Value,
+    },
+    semantics::{NODES, Node, Role, Snapshot, TOTAL, Worth},
+};
 
 const S: u64 = 1_000_000_000;
 const KOKORO: Peer = peer(1);
@@ -60,8 +65,17 @@ impl Desk {
         }
     }
     fn begin_at(&mut self, reader: Peer, serial: u64, window: Option<Window>) -> Told {
+        self.start(reader, serial, window, None)
+    }
+    fn start(
+        &mut self,
+        reader: Peer,
+        serial: u64,
+        window: Option<Window>,
+        query: Option<&Query>,
+    ) -> Told {
         let (now, slow, front, count) = (self.now, self.slow, &self.front, &self.asked_front);
-        let told = self.reads.begin(reader, serial, window, now, |who| {
+        let told = self.reads.begin(reader, serial, window, query, now, |who| {
             count.set(count.get() + 1);
             (front.get() == Some(who)).then_some(now + slow)
         });
@@ -78,12 +92,32 @@ impl Desk {
             told => panic!("{told:?}"),
         }
     }
+    /// Kokoro searches the table in the window of the shop.
+    fn seek(&mut self, serial: u64, q: &Query) -> Told {
+        self.start(KOKORO, serial, Some(shop(WINDOW)), Some(q))
+    }
+    /// The same, if the shop is asked. Gives the number of the question.
+    fn seeks(&mut self, serial: u64, q: &Query) -> u64 {
+        match self.seek(serial, q) {
+            (SHOP, Message::Find(asked, WINDOW, 0, its)) if its == *q => asked,
+            told => panic!("{told:?}"),
+        }
+    }
     fn answers(&mut self, from: Peer, serial: u64, bytes: &[u8]) -> Option<Told> {
+        self.hears(from, serial, bytes, false)
+    }
+    /// An answer to a search.
+    fn finds(&mut self, from: Peer, serial: u64, bytes: &[u8]) -> Option<Told> {
+        self.hears(from, serial, bytes, true)
+    }
+    fn hears(&mut self, from: Peer, serial: u64, bytes: &[u8], search: bool) -> Option<Told> {
         let (now, slow, front, count) = (self.now, self.slow, &self.front, &self.asked_front);
-        let told = self.reads.answered(from, serial, bytes, now, |who| {
-            count.set(count.get() + 1);
-            (front.get() == Some(who)).then_some(now + slow)
-        });
+        let told = self
+            .reads
+            .answered(from, (serial, bytes, search), now, |who| {
+                count.set(count.get() + 1);
+                (front.get() == Some(who)).then_some(now + slow)
+            });
         told.map(sent)
     }
     /// The shop answers every question until something goes to somebody else.
@@ -98,9 +132,28 @@ impl Desk {
         }
         panic!("no end")
     }
+    /// The same for a search.
+    fn all_found(&mut self, asked: u64, q: &Query, parts: &[Vec<u8>]) -> Told {
+        for (n, bytes) in parts.iter().enumerate() {
+            match self.finds(SHOP, asked, bytes).unwrap() {
+                (SHOP, Message::Find(again, WINDOW, next, its)) => {
+                    assert_eq!((again, usize::from(next)), (asked, n + 1));
+                    assert_eq!(its, *q)
+                }
+                told => return told,
+            }
+        }
+        panic!("no end")
+    }
     fn part_for(&mut self, reader: Peer, serial: u64, window: u64, part: u16) -> Told {
+        self.fetch(reader, (serial, window, part), false)
+    }
+    fn found_part(&mut self, serial: u64, part: u16) -> Told {
+        self.fetch(KOKORO, (serial, WINDOW, part), true)
+    }
+    fn fetch(&mut self, reader: Peer, its: (u64, u64, u16), search: bool) -> Told {
         let (now, slow, front, count) = (self.now, self.slow, &self.front, &self.asked_front);
-        let told = self.reads.part(reader, (serial, window, part), now, |who| {
+        let told = self.reads.part(reader, its, search, now, |who| {
             count.set(count.get() + 1);
             (front.get() == Some(who)).then_some(now + slow)
         });
@@ -124,6 +177,59 @@ fn shop(window: u64) -> Window {
         owner: Some(SHOP),
         surface: surface(window),
     }
+}
+/// The largest orders first, all of them if `keep`.
+fn query(keep: bool) -> Query {
+    Query {
+        table: 9,
+        sort: Some((By::Column(12), true)),
+        first: 5,
+        keep,
+        ..Query::default()
+    }
+}
+/// So many rows of one column, each with a text of this length.
+fn found(rows: usize, text: usize, kept: bool) -> Found {
+    // What is kept is all that matches.
+    let all = if kept { rows as u64 } else { 5000 };
+    let cell = |n| Shown {
+        text: "x".repeat(text),
+        amount: Some(n as i64),
+    };
+    Found {
+        all,
+        matching: all,
+        shares_first: 1,
+        walked: all,
+        complete: true,
+        columns: vec![FoundColumn {
+            name: "Total".into(),
+            worth: Some(Worth {
+                digits: 2,
+                unit: "EUR".into(),
+            }),
+        }],
+        // The other rows have no amount.
+        totals: vec![Total {
+            column: 0,
+            sum: Some((0..rows as i128).sum()),
+            smallest: 0,
+            largest: rows as i64 - 1,
+            unknown: all - rows as u64,
+        }],
+        rows: (0..rows).map(|n| vec![cell(n)]).collect(),
+        kept,
+        ..Found::default()
+    }
+}
+/// An answer of more than three parts, to `query(true)`.
+fn many() -> Vec<Vec<u8>> {
+    let parts = find::parts(&Ok(found(400, 500, true))).unwrap();
+    assert!(parts.len() > 3);
+    parts
+}
+fn few() -> Vec<u8> {
+    find::parts(&Ok(found(5, 10, false))).unwrap().remove(0)
 }
 fn no(serial: u64, why: ReadError) -> Told {
     (KOKORO, Message::ReadFailed(serial, why))
@@ -730,7 +836,7 @@ fn asks(reads: &mut Reads, m: Message, machine: &Machine) -> Told {
 
 #[test]
 fn the_right_comes_before_all_that_is_done_for_a_reader() {
-    use Message::{Read, Windows};
+    use Message::{Read, Seek, Windows};
     let suzuri = APPS.iter().find(|app| !app.rights.reads_windows);
     assert!(suzuri.is_some());
     let machine = Machine::new();
@@ -742,7 +848,8 @@ fn the_right_comes_before_all_that_is_done_for_a_reader() {
         (suzuri, false, ReadError::Denied),
         (kokoro(), true, ReadError::NotNow),
     ] {
-        for m in [Windows(3), Read(3, 40, 0), Read(3, 40, 1)] {
+        let (first, next) = (Seek(3, 40, 0, query(false)), Seek(3, 40, 1, query(false)));
+        for m in [Windows(3), Read(3, 40, 0), Read(3, 40, 1), first, next] {
             let told = reads.message(KOKORO, app, protected, &m, &machine);
             assert_eq!(told, Some(no(3, why)));
         }
@@ -1017,6 +1124,11 @@ fn only_what_is_about_reading_goes_to_the_reads() {
         (Read(1, 40, 0), true),
         (Described(1, vec![1]), true),
         (ReadFailed(1, ReadError::Gone), true),
+        (Seek(1, 40, 0, query(false)), true),
+        (Found(1, vec![1]), true),
+        (Finds, false),
+        (Find(1, 40, 0, query(false)), false),
+        (SeekPart(1, vec![1]), false),
         (Describes, false),
         (MoveSupport, false),
         (Describe(1, 40, 0), false),
@@ -1126,6 +1238,8 @@ fn a_reader_without_the_right_is_denied() {
             // Without this the channel is never looked at again.
             "ifc.arm().is_err(){returnSome(i);}",
             "ifm==Clip::Describes{self.reads.describes(peer);returnNone;}",
+            "ifm==Clip::Finds{self.reads.finds(peer);returnNone;}",
+            "ifprotected{self.stop_reading();}",
             "ifreads::concerns(&m){letout=Outside{clients:&self.clients,child,children,desk:&desk};",
             "letreads=&mutself.reads;",
             "lettold=reads.message(peer,child.system(),protected,&m,&out);",
@@ -1208,4 +1322,398 @@ fn a_retired_client_leaves_its_read() {
     assert!(deadline.contains(".min(self.reads.deadline())}"));
     let expire = function(&text, "fnexpire(", "fnlock(");
     assert!(expire.contains("self.transfers.expire(clock_get());lettold=self.reads.expire(clock_get());self.tell(told);}"));
+}
+
+/// A search goes to the app of the window, and only if that has said that it answers one. All that a
+/// program needs to read a window it needs for this too.
+#[test]
+fn a_search_needs_the_same_right() {
+    let mut machine = Machine::new();
+    let mut reads = Reads::default();
+    let seek = |part| Message::Seek(3, 40, part, query(false));
+    // It describes its windows. That is not the same.
+    reads.describes(SHOP);
+    reads.finds(EDIT);
+    assert_eq!(
+        asks(&mut reads, seek(0), &machine),
+        no(3, ReadError::NotDescribed)
+    );
+    reads.finds(SHOP);
+    machine.asked();
+    let suzuri = APPS.iter().find(|app| !app.rights.reads_windows);
+    for (app, protected, why) in [
+        (None, false, ReadError::Denied),
+        (suzuri, true, ReadError::Denied),
+        (kokoro(), true, ReadError::NotNow),
+    ] {
+        for part in [0, 1] {
+            let told = reads.message(KOKORO, app, protected, &seek(part), &machine);
+            assert_eq!(told, Some(no(3, why)));
+        }
+    }
+    assert_eq!(machine.asked(), [""; 0]);
+    // In front, and nothing locked, as for a look.
+    machine.front = SHOP;
+    assert_eq!(
+        asks(&mut reads, seek(0), &machine),
+        no(3, ReadError::NotNow)
+    );
+    machine.front = KOKORO;
+    machine.locked = true;
+    assert_eq!(
+        asks(&mut reads, seek(0), &machine),
+        no(3, ReadError::NotNow)
+    );
+    assert!(reads.read.is_none() && reads.starts.is_empty());
+    machine.locked = false;
+    machine.asked();
+    let told = asks(&mut reads, seek(0), &machine);
+    assert_eq!(told, (SHOP, Message::Find(1, 40, 0, query(false))));
+    assert_eq!(machine.asked(), ["apps", "now", "active", "calm", "now"]);
+    // The app needs no right to answer.
+    let m = Message::Found(1, few());
+    let told = reads.message(SHOP, None, false, &m, &machine);
+    assert_eq!(told, Some((KOKORO, Message::SeekPart(3, few()))));
+    assert_eq!(machine.asked(), ["now", "active", "calm", "now"]);
+    let gone = Message::Seek(4, 77, 0, query(false));
+    assert_eq!(asks(&mut reads, gone, &machine), no(4, ReadError::Gone));
+    // Neither goes on after a lock or behind another window that comes while the app searches.
+    for locked in [false, true] {
+        machine.front = KOKORO;
+        machine.locked = false;
+        let (_, Message::Find(asked, ..)) = asks(&mut reads, seek(0), &machine) else {
+            panic!("not asked")
+        };
+        machine.locked = locked;
+        machine.front = if locked { KOKORO } else { SHOP };
+        let m = Message::Found(asked, few());
+        let told = reads.message(SHOP, None, false, &m, &machine);
+        assert_eq!(told, Some(no(3, ReadError::NotNow)));
+        assert!(reads.read.is_none());
+    }
+    // An app that has gone has said nothing any more.
+    machine.front = KOKORO;
+    machine.locked = false;
+    reads.left(SHOP, ReadError::Gone);
+    assert_eq!(
+        asks(&mut reads, seek(0), &machine),
+        no(3, ReadError::NotDescribed)
+    );
+}
+
+/// The 48 in ten seconds and the eight debts are of looks and searches together.
+#[test]
+fn a_search_counts_as_a_look() {
+    let q = query(false);
+    let mut desk = Desk::new();
+    for n in 0..24 {
+        let asked = desk.asks(1 + n);
+        desk.reads.failed(SHOP, asked, ReadError::NotNow).unwrap();
+        let asked = desk.seeks(1 + n, &q);
+        desk.finds(SHOP, asked, &few()).unwrap();
+    }
+    assert_eq!(desk.seek(60, &q), no(60, ReadError::Busy));
+    assert_eq!(desk.begin(61), no(61, ReadError::Busy));
+    desk.now += 10 * S;
+    // Now it hangs.
+    for n in 0..8 {
+        if n % 2 == 0 {
+            desk.asks(70 + n);
+        } else {
+            desk.seeks(70 + n, &q);
+        }
+    }
+    assert_eq!(desk.seek(80, &q), no(80, ReadError::NoAnswer));
+    assert_eq!(desk.begin(81), no(81, ReadError::NoAnswer));
+    // An answer to the last search settles the looks before it.
+    let last = desk.reads.asked;
+    assert_eq!(desk.finds(SHOP, last, &few()), None);
+    assert!(desk.reads.owe.is_empty());
+    // A question that the app did not take is none that it owes.
+    let question = desk.seek(82, &q);
+    let sent = RefCell::new(Vec::new());
+    desk.reads.send(Some(question.clone()), |to, m| {
+        sent.borrow_mut().push((to, m));
+        to != SHOP
+    });
+    assert_eq!(sent.take(), [question, no(82, ReadError::NoAnswer)]);
+    assert!(desk.empty() && desk.reads.owe.is_empty());
+}
+
+#[test]
+fn a_search_goes_on_part_by_part() {
+    let (q, parts) = (query(true), many());
+    let mut desk = Desk::new();
+    let asked = desk.seeks(7, &q);
+    let mut told = desk.all_found(asked, &q, &parts);
+    for (n, bytes) in parts.iter().enumerate() {
+        assert_eq!(told, (KOKORO, Message::SeekPart(7, bytes.clone())), "{n}");
+        // An app that answers twice, or more than it was asked for.
+        assert_eq!(desk.finds(SHOP, asked, bytes), None);
+        assert_eq!(desk.reads.failed(SHOP, asked, ReadError::Gone), None);
+        if n + 1 < parts.len() {
+            assert!(!desk.empty());
+            told = desk.found_part(7, n as u16 + 1)
+        }
+    }
+    assert!(desk.empty());
+    // What the app refuses is an answer too.
+    for why in [
+        Refused::NoTable,
+        Refused::NoColumn(12),
+        Refused::Letters(12),
+        Refused::Changed,
+    ] {
+        let part = find::parts(&Err(why)).unwrap().remove(0);
+        let asked = desk.seeks(8, &q);
+        let told = desk.finds(SHOP, asked, &part);
+        assert_eq!(told, Some((KOKORO, Message::SeekPart(8, part))));
+        assert!(desk.empty());
+    }
+    // And its reasons for no answer are those of a look.
+    let asked = desk.seeks(9, &q);
+    let told = desk.reads.failed(SHOP, asked, ReadError::NotNow);
+    assert_eq!(told, Some(no(9, ReadError::NotNow)));
+}
+
+#[test]
+fn a_search_ends_a_read_and_the_other_way_round() {
+    let q = query(true);
+    let (looked, found) = (parts(WINDOW, 1, 300), many());
+    // While the app is asked, and while the reader fetches. All have the reader's number 7.
+    for fetching in [false, true] {
+        let mut desk = Desk::new();
+        let look = desk.asks(7);
+        if fetching {
+            desk.all(look, &looked);
+        }
+        let search = desk.seeks(7, &q);
+        assert_ne!(look, search);
+        // The late answer reaches nobody, and does not harm the search.
+        assert_eq!(desk.answers(SHOP, look, &looked[0]), None);
+        let told = desk.all_found(search, &q, &found);
+        assert_eq!(told, (KOKORO, Message::SeekPart(7, found[0].clone())));
+
+        let mut desk = Desk::new();
+        let search = desk.seeks(7, &q);
+        if fetching {
+            desk.all_found(search, &q, &found);
+        }
+        let look = desk.asks(7);
+        assert_eq!(desk.finds(SHOP, search, &found[0]), None);
+        let told = desk.all(look, &looked);
+        assert_eq!(told, (KOKORO, Message::ReadPart(7, looked[0].clone())));
+
+        // A search ends a search.
+        let first = desk.seeks(7, &q);
+        if fetching {
+            desk.all_found(first, &q, &found);
+        }
+        let second = desk.seeks(8, &query(false));
+        assert_eq!(desk.finds(SHOP, first, &few()), None);
+        let told = desk.finds(SHOP, second, &few());
+        assert_eq!(told, Some((KOKORO, Message::SeekPart(8, few()))));
+    }
+    // A part of one is not fetched as a part of the other.
+    let mut desk = Desk::new();
+    let look = desk.asks(7);
+    desk.all(look, &looked);
+    assert_eq!(desk.found_part(7, 1), no(7, ReadError::NoAnswer));
+    assert!(desk.empty());
+    let search = desk.seeks(7, &q);
+    desk.all_found(search, &q, &found);
+    assert_eq!(desk.part(7, 1), no(7, ReadError::NoAnswer));
+    assert!(desk.empty());
+    // Another program with the right waits for either.
+    desk.seeks(8, &q);
+    desk.front.set(Some(EDIT));
+    let busy = (EDIT, Message::ReadFailed(1, ReadError::Busy));
+    let told = desk.start(EDIT, 1, Some(shop(WINDOW)), Some(&q));
+    assert_eq!(told, busy);
+    assert_eq!(desk.begin_at(EDIT, 1, Some(shop(WINDOW))), busy);
+}
+
+#[test]
+fn a_search_has_three_seconds() {
+    let (q, parts) = (query(true), many());
+    let mut desk = Desk::new();
+    desk.slow = S / 5;
+    let asked = desk.seeks(7, &q);
+    let until = desk.now + desk.slow + 3 * S;
+    assert_eq!(desk.reads.deadline(), until);
+    assert_eq!(desk.reads.expire(until - 1), None);
+    assert_eq!(desk.reads.expire(until), Some(no(7, ReadError::NoAnswer)));
+    assert!(desk.empty());
+    assert_eq!(desk.finds(SHOP, asked, &parts[0]), None);
+    // An answer that is taken before the clock is looked at is late too.
+    let asked = desk.seeks(8, &q);
+    desk.now = desk.reads.deadline();
+    let told = desk.finds(SHOP, asked, &parts[0]);
+    assert_eq!(told, Some(no(8, ReadError::NoAnswer)));
+    // It has found all with the first part. For the others together it has a second.
+    let asked = desk.seeks(9, &q);
+    desk.now = desk.reads.deadline() - 1;
+    assert_eq!(desk.finds(SHOP, asked, &parts[0]).unwrap().0, SHOP);
+    let until = desk.now + S;
+    assert_eq!(desk.reads.deadline(), until);
+    desk.now = until - 1;
+    assert_eq!(desk.finds(SHOP, asked, &parts[1]).unwrap().0, SHOP);
+    assert_eq!(desk.reads.deadline(), until);
+    assert_eq!(desk.reads.expire(until), Some(no(9, ReadError::NoAnswer)));
+    // The reader has two to fetch them.
+    let asked = desk.seeks(10, &q);
+    desk.all_found(asked, &q, &parts);
+    let until = desk.now + desk.slow + 2 * S;
+    assert_eq!(desk.reads.deadline(), until);
+    desk.now = until;
+    assert_eq!(desk.found_part(10, 1), no(10, ReadError::NoAnswer));
+    assert!(desk.empty());
+}
+
+#[test]
+fn an_app_that_ends_is_gone() {
+    let (q, parts) = (query(true), many());
+    // While it searches, between two parts, and while the reader fetches.
+    for step in 0..3 {
+        for leaves in [SHOP, KOKORO] {
+            let mut desk = Desk::new();
+            desk.reads.finds(leaves);
+            let asked = desk.seeks(7, &q);
+            match step {
+                0 => {}
+                1 => drop(desk.finds(SHOP, asked, &parts[0])),
+                _ => drop(desk.all_found(asked, &q, &parts)),
+            }
+            // If the reader is the one that has gone, nobody is there to be told.
+            let told = desk.reads.left(leaves, ReadError::Gone);
+            assert_eq!(told, (leaves == SHOP).then(|| no(7, ReadError::Gone)));
+            assert!(desk.empty() && desk.reads.find.is_empty());
+            assert_eq!(desk.finds(SHOP, asked, &parts[0]), None);
+        }
+    }
+}
+
+#[test]
+fn a_lock_forgets_what_was_found() {
+    let (q, parts) = (query(true), many());
+    for step in 0..3 {
+        let mut desk = Desk::new();
+        let asked = desk.seeks(7, &q);
+        match step {
+            0 => {}
+            1 => drop(desk.finds(SHOP, asked, &parts[0])),
+            _ => drop(desk.all_found(asked, &q, &parts)),
+        }
+        assert_eq!(desk.reads.lock(), Some(no(7, ReadError::NotNow)));
+        assert!(desk.empty());
+        // The app may answer when the screen is open again.
+        assert_eq!(desk.finds(SHOP, asked, &parts[0]), None);
+        assert_eq!(desk.found_part(7, 1), no(7, ReadError::NoAnswer));
+    }
+    // Another window in front between two parts does the same.
+    let mut desk = Desk::new();
+    let asked = desk.seeks(7, &q);
+    desk.all_found(asked, &q, &parts);
+    desk.front.set(Some(SHOP));
+    assert_eq!(desk.found_part(7, 1), no(7, ReadError::NotNow));
+    assert!(desk.empty());
+}
+
+#[test]
+fn an_answer_that_makes_no_sense_is_bad() {
+    let (q, good) = (query(true), many());
+    let refusal = |why| find::parts(&Err(why)).unwrap();
+    // A column that the question does not have, and groups that it does not ask for.
+    let named = [
+        Refused::NoColumn(13),
+        Refused::NoWorth(0),
+        Refused::Letters(9),
+        Refused::TooManyGroups,
+    ];
+    let mut bad = vec![
+        vec![b"nonsense".to_vec()],
+        // The same part twice, and a part left out.
+        vec![good[0].clone(), good[0].clone()],
+        vec![good[0].clone(), good[2].clone()],
+        // Something after the end.
+        vec![[few(), vec![0]].concat()],
+    ];
+    bad.extend(named.map(refusal));
+    let mut desk = Desk::new();
+    for (n, parts) in bad.iter().enumerate() {
+        let asked = desk.seeks(7, &q);
+        let told = desk.all_found(asked, &q, parts);
+        assert_eq!(told, no(7, ReadError::Bad), "{n}");
+        assert!(desk.empty());
+    }
+    // A description is no answer to a search, and what was found describes no window.
+    let asked = desk.seeks(7, &q);
+    let look = &parts(WINDOW, 1, 1)[0];
+    let told = desk.answers(SHOP, asked, look);
+    assert_eq!(told, Some(no(7, ReadError::Bad)));
+    let asked = desk.asks(7);
+    let told = desk.finds(SHOP, asked, &few());
+    assert_eq!(told, Some(no(7, ReadError::Bad)));
+    // Nor are the right bytes in the other message.
+    let asked = desk.seeks(7, &q);
+    let told = desk.answers(SHOP, asked, &few());
+    assert_eq!(told, Some(no(7, ReadError::Bad)));
+    let asked = desk.asks(7);
+    let told = desk.finds(SHOP, asked, look);
+    assert_eq!(told, Some(no(7, ReadError::Bad)));
+    // Every column of a question can be refused.
+    let all = Query {
+        filters: vec![Filter {
+            column: 13,
+            test: Test::Is,
+            value: Value::Text("x".into()),
+        }],
+        group: Some((14, Some(15))),
+        sort: Some((By::Column(16), true)),
+        ..q
+    };
+    for column in 13..=16 {
+        let asked = desk.seeks(8, &all);
+        let part = refusal(Refused::NoColumn(column)).remove(0);
+        let told = desk.finds(SHOP, asked, &part);
+        assert_eq!(told, Some((KOKORO, Message::SeekPart(8, part))));
+    }
+}
+
+/// An app can write what `Found::check` takes and what is still no answer to this question.
+#[test]
+fn more_rows_than_allowed_is_bad() {
+    let page = usize::from(PAGE);
+    let largest = Query {
+        first: PAGE,
+        ..query(false)
+    };
+    for (q, found, good) in [
+        (&query(false), found(5, 10, false), true),
+        (&query(false), found(6, 10, false), false),
+        (&largest, found(page, 10, false), true),
+        (&largest, found(page + 1, 10, false), false),
+        // All rows only for who asks for them.
+        (&query(true), found(3000, 10, true), true),
+        (&query(false), found(5, 10, true), false),
+        (&query(true), found(6, 10, false), false),
+    ] {
+        let parts = find::parts(&Ok(found)).unwrap();
+        let mut desk = Desk::new();
+        let asked = desk.seeks(7, q);
+        let told = desk.all_found(asked, q, &parts);
+        let expected = if good {
+            (KOKORO, Message::SeekPart(7, parts[0].clone()))
+        } else {
+            no(7, ReadError::Bad)
+        };
+        assert_eq!(told, expected);
+    }
+    // More bytes than an answer may have. The app is not asked for the rest.
+    let mut desk = Desk::new();
+    let asked = desk.seeks(7, &query(true));
+    let mut part = many()[0].clone();
+    part[6..8].copy_from_slice(&(find::PARTS as u16 + 1).to_le_bytes());
+    let told = desk.finds(SHOP, asked, &part);
+    assert_eq!(told, Some(no(7, ReadError::Bad)));
 }

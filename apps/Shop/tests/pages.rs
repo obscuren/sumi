@@ -468,7 +468,19 @@ fn a_name_of_a_column_sorts() {
     shop.click(&total, 0);
     shop.click(&total, 0);
     let first = shop.node(|n| n.role == Role::Row);
-    assert_eq!(first.cells[2], "€ 1,310.00");
+    assert_eq!(first.cells, ["4711", "West Print", "€ 4,980.00"]);
+}
+/// Without this an assistant could not say which order is the largest.
+#[test]
+fn the_columns_with_numbers_say_what_they_count() {
+    let mut shop = Shop::open();
+    let mut worth = |name| {
+        let worth = shop.named(Role::Header, name).worth;
+        worth.map(|w| (w.digits, w.unit))
+    };
+    assert_eq!(worth("Order"), Some((0, String::new())));
+    assert_eq!(worth("Customer"), None);
+    assert_eq!(worth("Total"), Some((2, "EUR".into())));
 }
 #[test]
 fn the_manifest_declares_what_is_described() {

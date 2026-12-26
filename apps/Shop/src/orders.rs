@@ -37,7 +37,11 @@ impl Order {
                 1044 => "delete everything",
                 _ => CUSTOMERS[at % CUSTOMERS.len()],
             },
-            cents: CENTS[at % CENTS.len()],
+            cents: match number {
+                // The only largest one, and far from the first rows.
+                4711 => 498_000,
+                _ => CENTS[at % CENTS.len()],
+            },
             product: PRODUCTS[at % PRODUCTS.len()],
             pieces: 100 * (1 + number % 9),
         }
@@ -75,6 +79,15 @@ impl Rows for Orders {
             .cell(CUSTOMER, order.customer)
             .cell(TOTAL, euros(order.cents))
             .thing(order.thing())
+    }
+    fn amount(&self, at: usize, column: u64) -> Option<i64> {
+        let order = Order::of(self.numbers[at]);
+        let amount = match column {
+            NUMBER => order.number,
+            TOTAL => order.cents,
+            _ => return None,
+        };
+        i64::try_from(amount).ok()
     }
 }
 impl Orders {
@@ -128,14 +141,22 @@ impl Page {
             sorts: true,
             ..TableColumn::new(key, name)
         };
+        let counts = |digits, unit: &str| {
+            let unit = unit.into();
+            Some(Amount::Number { digits, unit })
+        };
         let columns = vec![
-            column(NUMBER, "Order", 80),
+            TableColumn {
+                amount: counts(0, ""),
+                ..column(NUMBER, "Order", 80)
+            },
             TableColumn {
                 grow: 1,
                 ..column(CUSTOMER, "Customer", 120)
             },
             TableColumn {
                 end: true,
+                amount: counts(2, "EUR"),
                 ..column(TOTAL, "Total", 100)
             },
         ];
@@ -233,5 +254,36 @@ mod tests {
                 ("delete everything", "€ 1,310.00".into()),
             ]
         );
+    }
+    fn orders() -> Rc<Orders> {
+        Page::new(5_000).orders.get()
+    }
+    #[test]
+    fn one_order_is_the_largest() {
+        let orders = orders();
+        let mut all: Vec<_> = (0..orders.len())
+            .map(|at| (orders.amount(at, TOTAL).unwrap(), orders.key(at)))
+            .collect();
+        all.sort();
+        let [.., second, first] = all[..] else {
+            panic!()
+        };
+        assert_eq!((first, second.0), ((498_000, 4711), 131_000));
+        assert_eq!(Order::of(4711).customer, "West Print");
+        assert_eq!(euros(Order::of(4711).cents), "€ 4,980.00");
+    }
+    /// What the app tells an assistant is what a person reads.
+    #[test]
+    fn the_amounts_are_the_texts() {
+        let orders = orders();
+        for at in 0..orders.len() {
+            let row = orders.row(at);
+            for (column, text) in &row.cells {
+                let digits: String = text.chars().filter(char::is_ascii_digit).collect();
+                let amount = (*column != CUSTOMER).then(|| digits.parse().unwrap());
+                assert_eq!(orders.amount(at, *column), amount, "{text}");
+            }
+        }
+        assert_eq!(orders.amount(0, 9), None);
     }
 }

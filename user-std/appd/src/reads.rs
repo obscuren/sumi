@@ -1,9 +1,12 @@
-//! One window on its way from the app that owns it to the program that reads it. Here is what may
-//! be asked, by whom, and what goes on to whom. `driver/desktop/clients.rs` sends and receives.
+//! One window, or what was found in one of its tables, on its way from the app that owns it to the
+//! program that reads it. Here is what may be asked, by whom, and what goes on to whom. `driver/desktop/clients.rs` sends and receives.
 //!
 //! The reader and the app do not trust each other, and `appd` trusts neither. **What goes on to the
-//! reader is written anew** from the checked description, and never the bytes of the app: a part can
-//! have records of a later version, which the check skips unread.
+//! reader is written anew** from the checked description or answer, and never the bytes of the app: a
+//! part can have records of a later version, which the check skips unread.
+//!
+//! **A search is a read** with a question in it, under the same rules. Only its messages, its time and
+//! its check are its own.
 //!
 //! **One window is read at a time,** and nothing here waits. A read has a time for each of its two
 //! halves, and [`Reads::expire`] ends it.
@@ -12,6 +15,7 @@ use std::collections::VecDeque;
 use sumi_abi::Error;
 use sumi_exchange::{
     Peer,
+    find::{self, Query},
     semantics::{Assembler, Surface},
     wire::{Message, ReadError, WindowRow},
 };
@@ -19,11 +23,14 @@ use sumi_proto::{ACCESS_DENIED, Status, UNAVAILABLE, from_error, window::listing
 
 /// The app has so long from the first question to its last part.
 pub const ANSWER_NS: u64 = 1_000_000_000;
+/// To search a table the app has so long, up to the first part of its answer. By then all is found, so
+/// it has `ANSWER_NS` for the other parts together.
+pub const FIND_NS: u64 = 3_000_000_000;
 /// Then the reader has so long to fetch all parts.
 pub const FETCH_NS: u64 = 2_000_000_000;
 /// How long `windowd` may take to give the list, or to say whether the reader is in front.
 pub const FRONT_NS: u64 = 500_000_000;
-/// In any `SPAN_NS` apps are asked for so many descriptions at most. One of 5,000 elements takes an
+/// In any `SPAN_NS` apps are asked for so many descriptions and searches at most. One of 5,000 elements takes an
 /// app about 6 ms, so a reader in a loop costs it about 3 % of its time. A person does not get there: a
 /// list has 8 windows, so all of them can be read six times.
 const READS: usize = 48;
@@ -78,10 +85,13 @@ fn front(reader: Peer, out: &impl Outside) -> Option<u64> {
 /// Whether the message is for [`Reads::message`].
 pub fn concerns(m: &Message) -> bool {
     use Message::*;
-    matches!(m, Windows(_) | Read(..) | Described(..) | ReadFailed(..))
+    matches!(
+        m,
+        Windows(_) | Read(..) | Seek(..) | Described(..) | Found(..) | ReadFailed(..)
+    )
 }
 /// The app of a window and what it is called there, by the window's number.
-fn find(apps: &[App], window: u64) -> Option<(&App, Surface)> {
+fn owner(apps: &[App], window: u64) -> Option<(&App, Surface)> {
     apps.iter().find_map(|app| {
         let (generation, window) = *app.windows.iter().find(|(_, its)| *its == window)?;
         let surface = Surface {
@@ -141,7 +151,7 @@ fn list(
 
 /// The window that is asked about.
 struct Window {
-    /// The app, if it has said that it answers.
+    /// The app, if it has said that it answers such a question.
     owner: Option<Peer>,
     surface: Surface,
 }
@@ -160,6 +170,8 @@ pub struct Reads {
     starts: VecDeque<u64>,
     /// The apps that have said that they answer.
     describe: Vec<Peer>,
+    /// The apps that have said that they search their tables.
+    find: Vec<Peer>,
     /// The questions without an answer, by app and number. See `OWED`.
     owe: Vec<(Peer, u64)>,
 }
@@ -169,21 +181,54 @@ struct Read {
     serial: u64,
     owner: Peer,
     window: u64,
+    /// It is a search.
+    search: bool,
     step: Step,
     until: u64,
 }
 enum Step {
     /// The app was asked for this part, under this number.
-    Asked {
-        asked: u64,
-        part: u16,
-        set: Box<Assembler>,
-    },
+    Asked { asked: u64, part: u16, set: Set },
     /// The parts that the reader has not fetched yet. The first of them is this one.
     Checked {
         part: u16,
         parts: std::vec::IntoIter<Vec<u8>>,
     },
+}
+/// The parts of the app so far.
+enum Set {
+    Description(Box<Assembler>),
+    /// What was asked goes along with each question to the app, and the answer has to fit it.
+    Answer(Query, find::Assembler),
+}
+impl Set {
+    /// The question to the app for this part.
+    fn question(&self, asked: u64, window: u64, part: u16) -> Message {
+        match self {
+            Self::Description(_) => Message::Describe(asked, window, part),
+            Self::Answer(q, _) => Message::Find(asked, window, part, q.clone()),
+        }
+    }
+    /// Takes the next part. With the last one all is checked, and written anew.
+    fn push(&mut self, bytes: &[u8]) -> sumi_exchange::Result<Option<Vec<Vec<u8>>>> {
+        match self {
+            Self::Description(set) => {
+                let whole = set.push(bytes)?;
+                whole.map(|snapshot| snapshot.parts()).transpose()
+            }
+            Self::Answer(q, set) => {
+                let Some(answer) = set.push(bytes)? else {
+                    return Ok(None);
+                };
+                // That what the app says is true only it knows.
+                match &answer {
+                    Ok(found) => found.answers(q)?,
+                    Err(refused) => refused.answers(q)?,
+                }
+                find::parts(&answer).map(Some)
+            }
+        }
+    }
 }
 impl Read {
     fn refused(self, why: ReadError) -> Told {
@@ -196,6 +241,12 @@ impl Reads {
     pub fn describes(&mut self, app: Peer) {
         if !self.describe.contains(&app) {
             self.describe.push(app)
+        }
+    }
+    /// The same for a search in the tables of its windows.
+    pub fn finds(&mut self, app: Peer) {
+        if !self.find.contains(&app) {
+            self.find.push(app)
         }
     }
     /// Takes what a reader asks, and what the app says that it reads. `app` and `protected` are those of
@@ -213,46 +264,56 @@ impl Reads {
         // then.
         match m {
             Message::Described(serial, bytes) => {
-                return self.answered(from, *serial, bytes, out.now(), front);
+                return self.answered(from, (*serial, bytes, false), out.now(), front);
+            }
+            Message::Found(serial, bytes) => {
+                return self.answered(from, (*serial, bytes, true), out.now(), front);
             }
             Message::ReadFailed(serial, why) => return self.failed(from, *serial, *why),
             _ => {}
         }
-        let (Message::Windows(serial) | Message::Read(serial, ..)) = *m else {
+        use Message::{Read, Seek, Windows};
+        let (Windows(serial) | Read(serial, ..) | Seek(serial, ..)) = *m else {
             return None;
         };
         // The right comes before all that is done for a reader.
         if let Err(why) = allowed(app, protected) {
             return Some((from, Message::ReadFailed(serial, why)));
         }
-        let describes = |app: &App| self.describe.contains(&app.peer);
-        Some(match *m {
-            Message::Read(serial, window, 0) => {
-                let apps = out.apps();
-                let window = find(&apps, window).map(|(app, surface)| Window {
-                    owner: describes(app).then_some(app.peer),
-                    surface,
-                });
-                self.begin(from, serial, window, out.now(), front)
-            }
-            Message::Read(serial, window, part) => {
-                self.part(from, (serial, window, part), out.now(), front)
-            }
+        let (window, part, query) = match m {
+            Read(_, window, part) => (*window, *part, None),
+            Seek(_, window, part, query) => (*window, *part, Some(query)),
             _ => {
                 let rows = out.windows();
                 let rows = if out.calm() { rows } else { Err(UNAVAILABLE) };
                 let apps = out.apps();
                 let known = |window| {
-                    let (app, surface) = find(&apps, window)?;
+                    let (app, surface) = owner(&apps, window)?;
                     Some(Known {
                         app: app.name.clone().unwrap_or_default(),
-                        describes: describes(app),
+                        describes: self.describe.contains(&app.peer),
                         generation: surface.generation,
                     })
                 };
-                (from, list(serial, rows, known))
+                return Some((from, list(serial, rows, known)));
             }
-        })
+        };
+        if part > 0 {
+            // The question of a search counts only with the first part.
+            let its = (serial, window, part);
+            return Some(self.part(from, its, query.is_some(), out.now(), front));
+        }
+        let answers = if query.is_some() {
+            &self.find
+        } else {
+            &self.describe
+        };
+        let apps = out.apps();
+        let window = owner(&apps, window).map(|(app, surface)| Window {
+            owner: answers.contains(&app.peer).then_some(app.peer),
+            surface,
+        });
+        Some(self.begin(from, serial, window, query, out.now(), front))
     }
     /// `send` says whether the program took it. If an app takes no more messages, the reader hears that
     /// it does not answer. Nobody is ended for it here.
@@ -261,7 +322,7 @@ impl Reads {
             return;
         };
         let question = match m {
-            Message::Describe(serial, ..) => Some((to, serial)),
+            Message::Describe(serial, ..) | Message::Find(serial, ..) => Some((to, serial)),
             _ => None,
         };
         if send(to, m) {
@@ -273,13 +334,14 @@ impl Reads {
             send(reader, m);
         }
     }
-    /// The reader asks for a new description. This ends what it was reading before. Returns the
-    /// question to the app, or a refusal.
+    /// The reader asks for a new description, or with `query` what is in a table. This ends what it was
+    /// reading before, whichever of the two it was. Returns the question to the app, or a refusal.
     fn begin(
         &mut self,
         reader: Peer,
         serial: u64,
         window: Option<Window>,
+        query: Option<&Query>,
         now: u64,
         front: impl FnOnce(Peer) -> Option<u64>,
     ) -> Told {
@@ -305,28 +367,36 @@ impl Reads {
         };
         self.starts.push_back(now);
         self.asked += 1;
+        let (set, time) = match query {
+            None => (
+                Set::Description(Box::new(Assembler::new(surface))),
+                ANSWER_NS,
+            ),
+            Some(q) => (Set::Answer(q.clone(), find::Assembler::new()), FIND_NS),
+        };
+        let question = set.question(self.asked, surface.window, 0);
         self.read = Some(Read {
             reader,
             serial,
             owner,
             window: surface.window,
+            search: query.is_some(),
             step: Step::Asked {
                 asked: self.asked,
                 part: 0,
-                set: Box::new(Assembler::new(surface)),
+                set,
             },
-            until: now.saturating_add(ANSWER_NS),
+            until: now.saturating_add(time),
         });
         self.owe.push((owner, self.asked));
-        (owner, Message::Describe(self.asked, surface.window, 0))
+        (owner, question)
     }
-    /// A part from an app. Returns the next question to it, or what goes to the reader. Nothing comes
-    /// of a part that nobody waits for.
+    /// A part from an app, `search` if of what it found. Returns the next question to it, or what goes to
+    /// the reader. Nothing comes of a part that nobody waits for.
     fn answered(
         &mut self,
         from: Peer,
-        serial: u64,
-        bytes: &[u8],
+        (serial, bytes, search): (u64, &[u8], bool),
         now: u64,
         front: impl FnOnce(Peer) -> Option<u64>,
     ) -> Option<Told> {
@@ -335,31 +405,34 @@ impl Reads {
         if now >= read.until {
             return Some(read.refused(ReadError::NoAnswer));
         }
+        // An answer to another kind of question.
+        if read.search != search {
+            return Some(read.refused(ReadError::Bad));
+        }
         let Step::Asked { part, set, .. } = &mut read.step else {
             return None;
         };
-        let snapshot = match set.push(bytes) {
-            Ok(Some(snapshot)) => snapshot,
+        let parts = match set.push(bytes) {
+            Ok(Some(parts)) => parts,
             Ok(None) => {
                 *part += 1;
-                let next = Message::Describe(serial, read.window, *part);
+                let next = set.question(serial, read.window, *part);
+                if search && *part == 1 {
+                    read.until = now.saturating_add(ANSWER_NS)
+                }
                 self.read = Some(read);
                 self.owe.push((from, serial));
                 return Some((from, next));
             }
             Err(_) => return Some(read.refused(ReadError::Bad)),
         };
-        let Ok(parts) = snapshot.parts() else {
-            return Some(read.refused(ReadError::Bad));
-        };
-        drop(snapshot);
         read.step = Step::Checked {
             part: 0,
             parts: parts.into_iter(),
         };
         Some(self.hand_out(read, front))
     }
-    /// The app says why it does not describe the window.
+    /// The app says why it does not describe the window, or does not search it.
     fn failed(&mut self, from: Peer, serial: u64, why: ReadError) -> Option<Told> {
         use ReadError::*;
         self.settle(from, serial);
@@ -370,8 +443,8 @@ impl Reads {
             Denied | NoAnswer | Bad | Busy => NoAnswer,
         }))
     }
-    /// An app takes its questions in order. So with this answer nothing is left of the older ones, and if
-    /// there was no answer to one, none comes any more.
+    /// An app takes its questions in order. So with this answer nothing is left of the older ones in its
+    /// channel. An answer to one of them can still come if that was a search, and goes to nobody.
     fn settle(&mut self, from: Peer, serial: u64) {
         self.owe.retain(|(app, its)| *app != from || *its > serial);
     }
@@ -387,6 +460,7 @@ impl Reads {
         &mut self,
         reader: Peer,
         (serial, window, part): (u64, u64, u16),
+        search: bool,
         now: u64,
         front: impl FnOnce(Peer) -> Option<u64>,
     ) -> Told {
@@ -397,7 +471,8 @@ impl Reads {
             None => return refused(ReadError::NoAnswer),
         };
         let next = matches!(read.step, Step::Checked { part: next, .. } if next == part);
-        if !next || (read.serial, read.window) != (serial, window) || now >= read.until {
+        let its = (read.serial, read.window, read.search);
+        if !next || its != (serial, window, search) || now >= read.until {
             return refused(ReadError::NoAnswer);
         }
         self.hand_out(read, front)
@@ -417,7 +492,12 @@ impl Reads {
             return read.refused(ReadError::NoAnswer);
         };
         *part += 1;
-        let told = (read.reader, Message::ReadPart(read.serial, bytes));
+        let m = if read.search {
+            Message::SeekPart(read.serial, bytes)
+        } else {
+            Message::ReadPart(read.serial, bytes)
+        };
+        let told = (read.reader, m);
         if parts.len() > 0 {
             self.read = Some(read)
         }
@@ -434,6 +514,7 @@ impl Reads {
     /// This program is gone, or its channel is. Only the reader can still be told why.
     pub fn left(&mut self, who: Peer, why: ReadError) -> Option<Told> {
         self.describe.retain(|app| *app != who);
+        self.find.retain(|app| *app != who);
         self.owe.retain(|(app, _)| *app != who);
         self.ended(who, why)
     }

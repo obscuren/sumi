@@ -87,7 +87,7 @@ pub(crate) struct Face {
     pub turns: Vec<Said>,
     pub notice: Rc<str>,
     pub labels: Vec<Label>,
-    /// For a model with tools these are the names that it can ask for.
+    /// For a model with tools these are the windows that it can look into.
     pub going: Text,
     /// Its rules, if the model has tools.
     pub rules: Option<Rc<str>>,
@@ -184,10 +184,14 @@ struct Inner {
     second: [Cell<Second>; 2],
     /// Since when the person waits for the model, or for the step that runs.
     since: Cell<Option<Instant>>,
+    /// Since when a step waits though Kokoro is in front. The desktop is asked again a second after its "no".
+    refused: Cell<Option<Instant>>,
     /// How long the model has looked things up for this question, and when that was counted last.
     used: Cell<Option<(Duration, Instant)>>,
     /// The steps whose text is open, by their keys.
     opened: State<BTreeSet<u64>>,
+    /// Those of them that were opened since the last question. The next answer has to come into view again.
+    holds: RefCell<BTreeSet<u64>>,
     /// Goes up when a question begins while a step is open. With another key the area with the conversation is a
     /// new one, which begins at its end.
     area: Cell<u64>,
@@ -253,8 +257,10 @@ impl Window {
             keys: RefCell::default(),
             second: [const { Cell::new(Second::Over) }; 2],
             since: Cell::new(None),
+            refused: Cell::new(None),
             used: Cell::new(None),
             opened: State::default(),
+            holds: RefCell::default(),
             area: Cell::new(0),
             field: State::new(String::new()),
             face: State::new(Rc::new(face)),
@@ -397,6 +403,7 @@ impl Window {
             }
         }
         let left = self.time_left(now);
+        let retry = self.try_again(now);
         if !waits(self.0.doing.get()) {
             return self.look_once_more(now).or(left);
         }
@@ -404,12 +411,26 @@ impl Window {
         self.0.since.set(Some(since));
         let waited = now.saturating_duration_since(since);
         self.0.seconds.set(waited.as_secs());
-        if self.0.kokoro.borrow().waits_in_front() && waited >= SECOND {
-            // It begins to wait anew, so the next try is a second later too.
-            self.0.since.set(None);
-            self.call(Kokoro::front);
+        let tick = SECOND - Duration::from_nanos(waited.subsec_nanos().into());
+        Some(retry.map_or(tick, |retry| retry.min(tick)))
+    }
+
+    /// Has a step that waits in front ask the desktop again after a second. Says how much is left.
+    fn try_again(&self, now: Instant) -> Option<Duration> {
+        if !self.0.kokoro.borrow().waits_in_front() {
+            self.0.refused.set(None);
+            return None;
         }
-        Some(SECOND - Duration::from_nanos(waited.subsec_nanos().into()))
+        let since = self.0.refused.get().unwrap_or(now);
+        self.0.refused.set(Some(since));
+        let left = SECOND.saturating_sub(now.saturating_duration_since(since));
+        if !left.is_zero() {
+            return Some(left);
+        }
+        // If it says no again, the next try is a second later too.
+        self.0.refused.set(None);
+        self.call(Kokoro::front);
+        None
     }
 
     /// Counts how long a question with tools runs, and tells Kokoro once when that is too long. Says how much
@@ -770,6 +791,7 @@ impl Window {
 
     pub(crate) fn new_conversation(&self) {
         self.0.opened.set(BTreeSet::new());
+        self.0.holds.borrow_mut().clear();
         self.act(Kokoro::new_conversation);
         self.0.unseen.set(false);
     }
@@ -808,14 +830,23 @@ impl Window {
     pub(crate) fn open_step(&self, key: u64) {
         self.act(|_| Vec::new());
         self.0.opened.update(|opened| {
-            if !opened.remove(&key) {
+            let mut holds = self.0.holds.borrow_mut();
+            if opened.remove(&key) {
+                holds.remove(&key);
+            } else {
                 opened.insert(key);
+                holds.insert(key);
             }
         });
     }
 
     pub(crate) fn is_step_open(&self, key: u64) -> bool {
         self.0.opened.get().contains(&key)
+    }
+
+    /// Whether the text of this step was opened since the last question.
+    pub(crate) fn holds(&self, key: u64) -> bool {
+        self.0.holds.borrow().contains(&key)
     }
 
     pub(crate) fn area(&self) -> u64 {
@@ -1091,6 +1122,7 @@ impl Window {
         }
         if face.turns.len() > old.turns.len() && !self.0.opened.get().is_empty() {
             self.0.area.set(self.0.area.get() + 1);
+            self.0.holds.borrow_mut().clear();
         }
         if face.runs && !old.runs {
             self.reads();

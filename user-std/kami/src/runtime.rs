@@ -14,6 +14,8 @@ mod describing;
 mod drag;
 #[cfg(any(test, target_os = "sumi"))]
 mod draw;
+#[cfg(any(test, target_os = "sumi"))]
+mod finding;
 pub(crate) mod line;
 #[cfg(any(test, target_os = "sumi"))]
 mod lost;
@@ -1064,6 +1066,7 @@ mod guest {
     use super::{
         clipboard::{COPY, CUT, Clipboard, Desktop, Left, OPEN, Turn},
         describing::{Asked, Describing, Shown, Target},
+        finding::Finding,
         views::Views,
         *,
     };
@@ -1175,6 +1178,7 @@ mod guest {
         clipboard: Clipboard<sumi::clipboard::Clipboard>,
         session: u64,
         pub(super) describing: Describing,
+        pub(super) finding: Finding,
         pub(super) reader: Reader,
         move_support: bool,
         pub(super) sheet: Sheet,
@@ -1237,8 +1241,11 @@ mod guest {
             let port = self.port();
             let mut closed = Vec::new();
             for (&key, root) in &mut self.roots {
-                if !matches!(root.surface.pump(prepared, &mut self.describing), Ok(true))
-                    || (!root.armed && root.surface.arm(port, key).is_err())
+                if !matches!(
+                    root.surface
+                        .pump(prepared, &mut self.describing, &mut self.finding),
+                    Ok(true)
+                ) || (!root.armed && root.surface.arm(port, key).is_err())
                 {
                     closed.push(key);
                 } else {
@@ -1287,6 +1294,26 @@ mod guest {
                 let _ = desktop.send_reading(&answer);
             }
         }
+        /// The next slice of a search in one of the windows. Call this only if no window has input.
+        fn search(&mut self, main: Target<'_>, ending: bool) {
+            // It has events that were not looked at. They come first, and one can say that it is hidden.
+            if self.roots.values().any(|r| r.surface.has_more()) {
+                return;
+            }
+            let session = self.session;
+            let more = self.roots.values_mut().map(|r| r.surface.target(session));
+            let windows = std::iter::once(main).chain(more);
+            self.finding.turn(windows, ending, clock_get)
+        }
+        /// What a search has to say. Without room for it the desktop hears nothing, as in
+        /// [`describe`](Self::describe).
+        fn say_found(&mut self) {
+            while let Some(answer) = self.finding.say() {
+                if let Some(desktop) = &self.clipboard.desktop {
+                    let _ = desktop.send_reading(&answer);
+                }
+            }
+        }
         /// What this app wants to know of other windows.
         pub(super) fn read(&self) {
             let desktop = self.clipboard.desktop.as_ref();
@@ -1306,6 +1333,7 @@ mod guest {
                 .chain([
                     self.clipboard.deadline(),
                     self.describing.deadline(),
+                    self.finding.deadline(),
                     self.reader.deadline(ending),
                 ])
                 .fold(WAIT_FOREVER, u64::min)
@@ -1460,6 +1488,8 @@ mod guest {
         ) -> Result<Option<Next>> {
             self.connection.flush_votes(app)?;
             self.describing.expire(clock_get());
+            self.finding.expire(clock_get());
+            self.say_found();
             // One at a time, so that each finds the window as the one before it left it.
             if let Some(turn) = self.clipboard.next(scene, clock_get()) {
                 return Ok(Some(Next::Turn(turn)));
@@ -1472,9 +1502,18 @@ mod guest {
                 w.arm(self.port(), WINDOW)?;
                 self.window_armed = true;
             }
+            // The app has not read the file yet that this window is to show.
+            let shown = if self.waiting_document {
+                Shown::default()
+            } else {
+                shown
+            };
             let until = w.wake_at().min(self.deadline(app.prepared()));
             let until = until.min(scene.wake_at()).min(tick);
             let Some(key) = self.events.wait(until)? else {
+                // Nobody has done anything, so there is time for a search.
+                let main = Target::new(scene, self.session, w.identity(), shown);
+                self.search(main, app.prepared());
                 return Ok(None);
             };
             match key {
@@ -1507,22 +1546,29 @@ mod guest {
                 CLIPBOARD => {
                     let ending = app.prepared();
                     let message = self.clipboard.receive(scene, ending, clock_get());
-                    if let Some(Message::Describe(serial, window, part)) = message {
-                        let asked = Asked {
-                            serial,
-                            window,
-                            part,
-                        };
-                        // The app has not read the file yet that this window is to show.
-                        let shown = if self.waiting_document {
-                            Shown::default()
-                        } else {
-                            shown
-                        };
-                        let main = Target::new(scene, self.session, w.identity(), shown);
-                        self.describe(asked, main, ending)
-                    } else if let Some(message) = message {
-                        self.reader.receive(message)
+                    let main = Target::new(scene, self.session, w.identity(), shown);
+                    match message {
+                        Some(Message::Describe(serial, window, part)) => {
+                            let asked = Asked {
+                                serial,
+                                window,
+                                part,
+                            };
+                            self.describe(asked, main, ending)
+                        }
+                        Some(Message::Find(serial, window, part, query)) => {
+                            let asked = Asked {
+                                serial,
+                                window,
+                                part,
+                            };
+                            let session = self.session;
+                            let more = self.roots.values_mut().map(|r| r.surface.target(session));
+                            let windows = std::iter::once(main).chain(more);
+                            self.finding.ask(asked, query, windows, ending, clock_get())
+                        }
+                        Some(message) => self.reader.receive(message),
+                        None => {}
                     }
                     if !self.arm_clipboard() {
                         self.clipboard.lost(scene, clock_get())
@@ -1651,6 +1697,7 @@ mod guest {
                         ),
                         session,
                         describing: Describing::default(),
+                        finding: Finding::default(),
                         reader: Reader::default(),
                         sheet: Sheet::default(),
                         line: Line::default(),
@@ -1658,6 +1705,7 @@ mod guest {
                     if let Some(desktop) = &broker.clipboard.desktop {
                         // Without it nobody asks, and all else works.
                         let _ = desktop.enable_describing();
+                        let _ = desktop.enable_finding();
                     }
                     if !broker.arm_clipboard() {
                         broker.clipboard.desktop = None
@@ -1716,7 +1764,7 @@ fn run(
     ),
 ) -> Result<()> {
     use sumi::lifecycle::{Dispatcher, Event};
-    use sumi_proto::window::{Configure, VISIBLE, desktop::chooser::TERMINAL};
+    use sumi_proto::window::{Configure, OFF_DESK, VISIBLE, desktop::chooser::TERMINAL};
     use sumi_window::{Event as Wire, Window};
     let (mut broker, mut win, launch) = guest::start(title, size, document, services.0)?;
     if let Some(b) = broker.as_mut() {
@@ -1748,7 +1796,7 @@ fn run(
     let mut config: Option<Configure> = None;
     let mut redraw = false;
     let mut active = false;
-    let mut visible = false;
+    let mut visibility = OFF_DESK;
     let mut text = false;
     loop {
         while let Some(event) = next_event(&mut app, &mut observer, &mut closing) {
@@ -1848,7 +1896,7 @@ fn run(
             }
         }
         let event = if let Some(broker) = &mut broker {
-            let shown = describing::Shown::new(config.as_ref(), visible, false);
+            let shown = describing::Shown::new(config.as_ref(), visibility, false);
             match broker.wait(w, &mut app, &mut scene, shown, tick) {
                 Ok(None) => continue,
                 Ok(Some(guest::Next::Turn(turn))) => {
@@ -1928,12 +1976,15 @@ fn run(
             }
             Ok(Wire::Activity(a)) => {
                 app.activity(&a);
-                visible = a.main_visibility == VISIBLE;
-                if !visible {
-                    scene.cancel();
-                    if let Some(broker) = &mut broker {
-                        broker.describing.hidden(w.identity().1)
-                    }
+                visibility = a.main_visibility;
+                if visibility != VISIBLE {
+                    scene.cancel()
+                }
+                if visibility == OFF_DESK
+                    && let Some(broker) = &mut broker
+                {
+                    broker.describing.hidden(w.identity().1);
+                    broker.finding.hidden(w.identity().1)
                 }
             }
             Ok(event @ (Wire::Input(_) | Wire::Ordered(_))) => {

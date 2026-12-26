@@ -3,9 +3,9 @@
 use std::time::{Duration, Instant};
 
 use kami::At::{Conversation as Talk, Runner};
-use kami::keys::{ESCAPE, HOME, RETURN};
+use kami::keys::{self, ESCAPE, HOME, RETURN};
 use sumi::lifecycle::Event;
-use sumi_ai::{Call, Entry, NAME, Request, Role};
+use sumi_ai::{Call, Entry, NAME, Role};
 
 use super::window::Rig;
 use super::*;
@@ -14,9 +14,9 @@ use crate::view::{FIELD, LABELS, NEW, SHOW, STOP, TALK};
 use crate::work::Work;
 use crate::{Did, StepState, Turn, did};
 
-const NOTHING: &str = "Nothing was looked up or changed.";
+pub(super) const NOTHING: &str = "Nothing was looked up or changed.";
 
-fn call(name: &str) -> sumi_ai::Result<Piece> {
+pub(super) fn call(name: &str) -> sumi_ai::Result<Piece> {
     Ok(Piece::Call(Call {
         number: 1,
         name: name.into(),
@@ -25,12 +25,12 @@ fn call(name: &str) -> sumi_ai::Result<Piece> {
 }
 
 /// The models as the service lists them. Only it can say that one has tools.
-fn with_tools(models: Vec<Model>) -> Listing {
+pub(super) fn with_tools(models: Vec<Model>) -> Listing {
     Fake::new().with_tools().with_models(models).list().unwrap()
 }
 
 /// Five windows, and a model with tools.
-fn desk() -> Desk {
+pub(super) fn desk() -> Desk {
     let mut desk = Desk::new();
     desk.models = Ok(with_tools(vec![mac()]));
     desk.fake = Fake::new().with_tools();
@@ -51,7 +51,7 @@ fn asks_windows(answer: &str) -> Desk {
 }
 
 /// Up to the act with this name, which is not done.
-fn until(desk: &mut Desk, acts: Vec<Act>, name: &str) -> Act {
+pub(super) fn until(desk: &mut Desk, acts: Vec<Act>, name: &str) -> Act {
     let mut acts = VecDeque::from(acts);
     loop {
         let act = acts.pop_front().expect(name);
@@ -68,19 +68,19 @@ fn runs(desk: &mut Desk) -> Ticket {
     let acts = desk.kokoro.enter();
     match until(desk, acts, "Run") {
         Act::Run { ticket, what } => {
-            assert_eq!(what, Request::Windows);
+            assert!(matches!(what, Wants::Windows));
             ticket
         }
         _ => unreachable!(),
     }
 }
 
-fn last(desk: &Desk) -> &Turn {
+pub(super) fn last(desk: &Desk) -> &Turn {
     desk.kokoro.turns().last().unwrap()
 }
 
 /// The results in the last request.
-fn results(desk: &Desk) -> Vec<String> {
+pub(super) fn results(desk: &Desk) -> Vec<String> {
     let asked = desk.fake.asked();
     let entries = asked.last().unwrap().entries();
     let results = entries.filter_map(|entry| match entry {
@@ -101,14 +101,14 @@ fn with_tools_no_window_is_read_before_enter() {
             acts.reverse();
         }
         desk.run(acts);
-        assert_eq!(desk.kokoro.labels(), ["5 window names ×"]);
+        assert_eq!(desk.kokoro.labels(), ["5 windows ×"]);
         assert_eq!(desk.kokoro.parts().len(), 1);
-        assert!(desk.kokoro.others().is_empty());
+        assert_eq!(desk.kokoro.others().len(), 5);
         assert_eq!(desk.kokoro.going(), "");
         let names = desk.kokoro.nameable().unwrap();
         assert_eq!(names.lines().count(), 5);
         assert!(names.starts_with("Print Shop – Orders\n"));
-        // Nor by a box that is still there, nor by Enter.
+        // Nor by a box, nor by Enter.
         assert!(desk.kokoro.whole(2, true).is_empty());
         desk.ask("Hello?");
         assert!(desk.read.is_empty());
@@ -152,7 +152,7 @@ fn a_list_that_fails_later_reads_nothing() {
     desk.models = Err(Error::Busy);
     desk.front();
     assert!(desk.read.is_empty());
-    assert_eq!(desk.kokoro.labels(), ["5 window names ×"]);
+    assert_eq!(desk.kokoro.labels(), ["5 windows ×"]);
     assert_ne!(desk.kokoro.notice(), "");
 }
 
@@ -167,7 +167,7 @@ fn another_kind_of_model_is_shown_first() {
     desk.run(acts);
     assert_eq!(desk.asked(), 0);
     assert_eq!(desk.kokoro.notice(), format!("{PLACE} {AGAIN}"));
-    assert_eq!(desk.kokoro.labels(), ["3 window names ×"]);
+    assert_eq!(desk.kokoro.labels(), ["3 windows ×"]);
     desk.read.clear();
     desk.enter();
     assert_eq!((desk.asked(), desk.read.len()), (1, 0));
@@ -220,12 +220,14 @@ fn what_do_i_have_open() {
     assert!(step.went.starts_with("From outside CODE:\n5 windows\n"));
     assert!(
         step.went
-            .contains("\"Orders\" of \"Print Shop\", in front\n")
+            .contains("\"Orders\" of \"Print Shop\", in front, 2 selected")
     );
     assert!(step.went.contains("\"a secret plan\" of \"Edit\"\n"));
-    assert!(desk.read.is_empty());
-    assert_eq!(did(turn).unwrap(), "1 step. Nothing was changed.");
-    assert_eq!(turn.did, Some(Did::Looked(vec![])));
+    // Only the one in front was read, for what is selected in it.
+    assert_eq!(desk.read, [1]);
+    let line = "1 step: Print Shop. Nothing was changed.";
+    assert_eq!(did(turn).unwrap(), line);
+    assert_eq!(turn.did, Some(Did::Looked(vec!["Print Shop".into()])));
 }
 
 /// The names that stand in a result are for the model.
@@ -286,7 +288,7 @@ fn a_window_taken_out_is_in_no_result() {
     desk.kokoro.remove(0);
     desk.models = tools;
     desk.front();
-    assert_eq!(desk.kokoro.labels(), ["4 window names ×"]);
+    assert_eq!(desk.kokoro.labels(), ["4 windows ×"]);
     desk.ask("What do I have open?");
     let went = &results(&desk)[0];
     assert!(went.contains("4 windows") && !went.contains("Orders"));
@@ -325,7 +327,7 @@ fn enter_compares_the_names() {
     assert_eq!(desk.asked(), 0);
     let notice = format!("The windows have changed. {AGAIN}");
     assert_eq!(desk.kokoro.notice(), notice);
-    assert_eq!(desk.kokoro.labels(), ["6 window names ×"]);
+    assert_eq!(desk.kokoro.labels(), ["6 windows ×"]);
     desk.rows()[1].title = "third.txt".into();
     desk.enter();
     assert_eq!(desk.asked(), 1);
@@ -386,7 +388,7 @@ fn leaving_often_does_not_end_the_step() {
 /// So much room is kept for the results that more of the old part stays behind than without tools.
 #[test]
 fn an_old_part_makes_room_for_the_steps() {
-    let long = "a".repeat(Conversation::MAX_BYTES / 2 - 2000);
+    let long = "a".repeat(Conversation::MAX_BYTES / 2 - 3000);
     let ask = |mut desk: Desk| {
         desk = (0..3).fold(desk, |desk, _| desk.answers(vec![text("Yes."), END]));
         desk.front();
@@ -976,7 +978,7 @@ fn the_window_shows_the_steps() {
     // `kokoro-check` hears of it too, by the line alone.
     let shown = rig.window.shown();
     assert!(
-        shown.ends_with(" | 1 step. Nothing was changed."),
+        shown.ends_with(" | 1 step: Print Shop. Nothing was changed."),
         "{shown}"
     );
     assert!(!shown.contains("orders"), "{shown}");
@@ -1088,7 +1090,7 @@ fn five_minutes_count_without_the_wait() {
     assert!(rig.sees("Looking which windows are open"));
     // 200 of the 300 seconds are used, so the model may still look.
     turn(&mut rig, 99);
-    rig.look();
+    while rig.look() {}
     let last_step = "No more steps are left.";
     let left = |rig: &mut Rig| {
         let job = rig.window.job().unwrap();
@@ -1107,7 +1109,7 @@ fn five_minutes_count_without_the_wait() {
     turn(&mut rig, 0);
     turn(&mut rig, 299);
     turn(&mut rig, 1);
-    rig.look();
+    while rig.look() {}
     assert!(left(&mut rig));
 }
 
@@ -1201,7 +1203,8 @@ fn a_new_default_model_is_asked_with_one_enter() {
     rig.run();
     assert_eq!(rig.asked(), 2, "{}", rig.window.shown());
     assert_eq!(rig.follows(), Some(Talk(222)));
-    assert!(rig.window.shown().ends_with("1 step. Nothing was changed."));
+    let shown = rig.window.shown();
+    assert!(shown.ends_with("1 step: Print Shop. Nothing was changed."));
     // It is over, so one Escape closes.
     rig.key(ESCAPE);
     assert_eq!(rig.follows(), Some(kami::At::Closed));
@@ -1282,6 +1285,41 @@ fn show_moves_nothing_in_a_full_area() {
     }
 }
 
+/// In a window all questions are in one area, and the step can be that of an earlier one.
+#[test]
+fn show_at_an_earlier_question_stays_in_view() {
+    let desk = many("Nineteen.").answers(vec![text("Yes."), END]);
+    let mut rig = Rig::new(desk);
+    rig.resize(640, 420);
+    rig.opens();
+    rig.ask("What do I have open?");
+    rig.ask("Sure?");
+    shows_in_place(&mut rig, TALK, "earlier");
+    // More of a later answer does not move it either.
+    let was = rig.place(STEPS);
+    let fake = std::mem::take(&mut rig.desk.fake);
+    rig.desk.fake = fake.answers(vec![text("One.\nTwo."), END]);
+    rig.click(STEPS);
+    rig.click(FIELD);
+    let job = rig.ask_only("More?");
+    rig.hears(job.ticket(), text("One.\n"));
+    rig.click(STEPS);
+    let open = rig.place(STEPS);
+    assert!(rig.whole(STEPS) && open.y <= was.y);
+    rig.hears(job.ticket(), text(&"Two.\n".repeat(30)));
+    assert_eq!(rig.place(STEPS), open);
+    // Closed again, it holds nothing: from the end on more comes into view.
+    rig.click(STEPS);
+    let area = rig.scene.id(TALK).unwrap();
+    rig.scene.focus(area).unwrap();
+    rig.key(keys::END);
+    rig.hears(
+        job.ticket(),
+        text(&format!("{}The end.", "Two.\n".repeat(30))),
+    );
+    assert!(!rig.whole(STEPS) && rig.sees("The end."));
+}
+
 /// With a step open the next answer is in view all the same, in a window too.
 #[test]
 fn the_next_answer_comes_into_view() {
@@ -1292,9 +1330,9 @@ fn the_next_answer_comes_into_view() {
     rig.resize(640, 330);
     rig.opens();
     rig.ask("What do I have open?");
-    assert!(rig.whole(STEPS) && rig.sees("1 step. Nothing"));
+    assert!(rig.whole(STEPS) && rig.sees("Nothing was changed."));
     shows_in_place(&mut rig, TALK, "window");
-    assert!(!rig.sees("1 step. Nothing"));
+    assert!(!rig.sees("Nothing was changed."));
     rig.click(FIELD);
     rig.ask("And now?");
     assert!(rig.sees("The end."));
@@ -1401,7 +1439,7 @@ fn the_seconds_begin_anew_with_each_step() {
     rig.hears(first.ticket(), END);
     rig.window.done(first.ticket());
     // The first one is not done, so the second one is not the same again.
-    let rows = std::mem::replace(&mut rig.desk.rows, Err(ReadError::Busy));
+    let rows = std::mem::replace(&mut rig.desk.rows, Err(ReadError::Denied));
     rig.window.turn(rig.now);
     rig.now += Duration::from_secs(5);
     rig.window.turn(rig.now);
@@ -1467,7 +1505,7 @@ fn a_minimised_window_is_not_in_front() {
     let acts = desk.answer(act);
     desk.run(acts);
     let went = &last(&desk).steps[0].went;
-    let mut front = went.lines().filter(|line| line.ends_with("in front"));
+    let mut front = went.lines().filter(|line| line.contains("in front"));
     assert!(front.next().unwrap().contains("notes.txt"), "{went}");
     assert_eq!(front.next(), None);
 }

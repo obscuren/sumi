@@ -29,7 +29,7 @@ pub(crate) fn identity(row: &WindowRow) -> Identity {
 /// How much of a window that is not in front goes along.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Goes {
-    /// It was added in full. If it cannot be read, or if there is no room for it, only its name
+    /// It was added in full. For a model with tools: it can look into this one. If it cannot be read, or if there is no room for it, only its name
     /// goes, and its label says so.
     Whole,
     /// Only its name.
@@ -43,30 +43,57 @@ pub enum Goes {
 pub enum Part {
     /// A window that goes in full.
     Window(Identity),
-    /// The names of all others.
+    /// The names of all others. For a model with tools it is every window that it can look into.
     Names,
 }
 
-/// What the person changed about what goes along. It holds as long as the same window is in front.
+/// What the person took away with one ×. It is for windows that open later too.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Taken {
+    #[default]
+    Nothing,
+    /// The names, with a model without tools and a window in front: every window but that one.
+    Names,
+    /// Every window: with a model with tools, or the names when none was in front.
+    All,
+}
+
+/// What the person changed about what goes along. It holds as long as the same window is in front, and means
+/// the same for each model, as another one can answer the next question.
 #[derive(Clone, Default)]
 pub(crate) struct Choice {
     front: Option<Identity>,
-    /// Nothing of these goes, not even the names.
+    taken: Taken,
+    /// These are away one by one: not even the name goes. None of them is in one of the other two.
     out: BTreeSet<Identity>,
-    /// These go in full too.
+    /// These go in full too, whatever was `taken`.
     whole: BTreeSet<Identity>,
-    no_names: bool,
+    /// These were put back, whatever was `taken`.
+    back: BTreeSet<Identity>,
 }
 
 impl Choice {
-    pub fn remove(&mut self, part: Part) {
-        match part {
-            Part::Window(window) => {
-                self.whole.remove(&window);
-                self.out.insert(window);
-            }
-            Part::Names => self.no_names = true,
-        }
+    /// Takes this one away.
+    pub fn take(&mut self, window: Identity) {
+        self.only_name(window);
+        self.out.insert(window);
+    }
+
+    /// Takes away every window. That is the label of a model with tools.
+    pub fn take_all(&mut self) {
+        self.taken = Taken::All;
+        self.whole.clear();
+        self.back.clear();
+    }
+
+    /// Takes away the names, with a model without tools. `front` is in front now and has a label of its own, so it
+    /// stays as it is. The one that the choice is for can be minimised, and then it is one of the names.
+    pub fn take_names(&mut self, front: Option<Identity>) {
+        self.taken = match (self.taken, front) {
+            (Taken::Nothing | Taken::Names, Some(_)) => Taken::Names,
+            (Taken::All, _) | (_, None) => Taken::All,
+        };
+        self.back.retain(|window| Some(*window) == front);
     }
 
     pub fn add(&mut self, window: Identity) {
@@ -74,17 +101,36 @@ impl Choice {
         self.whole.insert(window);
     }
 
-    /// The window is one of the names again.
+    /// The window is one of the names again. If they were taken away, it is out, also if it was put back before.
     pub fn only_name(&mut self, window: Identity) {
         self.out.remove(&window);
         self.whole.remove(&window);
+        self.back.remove(&window);
+    }
+
+    /// A model with tools can look into this one again.
+    pub fn let_see(&mut self, window: Identity) {
+        self.out.remove(&window);
+        self.back.insert(window);
+    }
+
+    fn is_out(&self, window: Identity) -> bool {
+        if self.whole.contains(&window) || self.back.contains(&window) {
+            return false;
+        }
+        self.out.contains(&window)
+            || match self.taken {
+                Taken::Nothing => false,
+                Taken::Names => self.front != Some(window),
+                Taken::All => true,
+            }
     }
 
     /// How much goes of a window that is not in front.
     fn of(&self, window: Identity) -> Goes {
         if self.whole.contains(&window) {
             Goes::Whole
-        } else if self.no_names || self.out.contains(&window) {
+        } else if self.is_out(window) {
             Goes::Nothing
         } else {
             Goes::Name
@@ -126,8 +172,18 @@ impl Windows {
             choice: choice.clone(),
             ..self.clone()
         };
-        windows.choice.turn_to(windows.front().map(identity));
+        windows.turn();
         windows
+    }
+
+    /// Another window in front, or the end of the one that was there, ends the choice. A minimised one can come
+    /// back, so it does not.
+    fn turn(&mut self) {
+        let front = self.in_front();
+        let can_come_back = self.choice.front.is_some_and(|its| self.row(its).is_some());
+        if front.is_some() || !can_come_back {
+            self.choice.turn_to(front);
+        }
     }
 
     pub fn list(&mut self, rows: StdResult<Vec<WindowRow>, ReadError>) {
@@ -137,7 +193,7 @@ impl Windows {
                 // A list has no more. Of more, not all would go along, and the labels would not say
                 // so.
                 self.rows.truncate(WINDOWS);
-                self.choice.turn_to(self.front().map(identity));
+                self.turn();
             }
             Err(why) => self.no_list = Some(why),
         }
@@ -147,7 +203,7 @@ impl Windows {
     pub fn read(&mut self, window: Identity, inside: StdResult<Snapshot, ReadError>) {
         if matches!(inside, Err(ReadError::Gone)) {
             self.rows.retain(|row| identity(row) != window);
-            self.choice.turn_to(self.front().map(identity));
+            self.turn();
             return;
         }
         // The labels and the text must be about the same, also if it makes no sense.
@@ -182,7 +238,11 @@ impl Windows {
     }
 
     pub fn is_front(&self, window: Identity) -> bool {
-        self.front().is_some_and(|row| identity(row) == window)
+        self.in_front() == Some(window)
+    }
+
+    pub fn in_front(&self) -> Option<Identity> {
+        self.front().map(identity)
     }
 
     /// All but the one in front.
@@ -193,8 +253,8 @@ impl Windows {
 
     /// The windows that go with what is in them, the one in front first.
     fn full(&self) -> impl Iterator<Item = &WindowRow> {
-        let is_out = |row: &&WindowRow| self.choice.out.contains(&identity(row));
-        let front = self.front().filter(|row| !is_out(row));
+        let front = self.front();
+        let front = front.filter(|row| !self.choice.is_out(identity(row)));
         front.into_iter().chain(self.that_go(Goes::Whole))
     }
 
@@ -203,12 +263,20 @@ impl Windows {
         self.that_go(Goes::Name)
     }
 
-    /// The windows whose names a model with tools can ask for, also the one in front. None of them is read
-    /// for that.
+    /// Every window, and whether a model with tools can look into it.
+    pub fn choices(&self) -> impl Iterator<Item = (&WindowRow, Goes)> {
+        let can = |row| self.nameable().any(|its| identity(its) == identity(row));
+        self.rows.iter().map(move |row| match can(row) {
+            true => (row, Goes::Whole),
+            false => (row, Goes::Nothing),
+        })
+    }
+
+    /// The windows that a model with tools can look into, also the one in front. None of them is read for
+    /// that before it does.
     pub fn nameable(&self) -> impl Iterator<Item = &WindowRow> {
-        let is_out = |row: &&WindowRow| self.choice.out.contains(&identity(row));
-        let rows = self.rows.iter().filter(move |row| !is_out(row));
-        rows.filter(|_| !self.choice.no_names)
+        let rows = self.rows.iter();
+        rows.filter(|row| !self.choice.is_out(identity(row)))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -284,7 +352,7 @@ pub(crate) struct Shown {
     /// The model to be asked, or why there is none.
     pub model: StdResult<Model, String>,
     pub context: Context,
-    /// For a model with tools: the names that it can ask for, one on each line, and its rules. Nothing goes
+    /// For a model with tools: the windows that it can look into, one on each line, and its rules. Nothing goes
     /// along with the question then.
     pub tools: Option<ForTools>,
     pub labels: Vec<String>,
@@ -461,7 +529,7 @@ impl Shown {
             labels.push(format!("{}, {what} ×", both_names(row)));
             parts.push(Part::Window(identity(row)));
         }
-        if let Some(label) = names_label(names.len()) {
+        if let Some(label) = label(names.len(), "window name") {
             labels.push(label);
             parts.push(Part::Names);
         }
@@ -470,10 +538,10 @@ impl Shown {
         (self.parts, self.remarks) = (parts, remarks);
     }
 
-    /// The same for a model with tools: no window goes, and one label is for all names.
+    /// The same for a model with tools: no window goes, and one label is for all windows.
     fn tell_names(&mut self) {
         let names: Vec<_> = self.windows.nameable().map(both_names).collect();
-        let label = names_label(names.len());
+        let label = label(names.len(), "window");
         self.parts = label.iter().map(|_| Part::Names).collect();
         self.labels = label.into_iter().collect();
         let no_list = self.windows.no_list.map(no_list);
@@ -485,10 +553,10 @@ impl Shown {
     }
 }
 
-/// The label for so many names.
-fn names_label(many: usize) -> Option<String> {
+/// The label for so many of these.
+fn label(many: usize, what: &str) -> Option<String> {
     let s = if many == 1 { "" } else { "s" };
-    (many > 0).then(|| format!("{many} window name{s} ×"))
+    (many > 0).then(|| format!("{many} {what}{s} ×"))
 }
 
 /// The place of a model as a person reads it.

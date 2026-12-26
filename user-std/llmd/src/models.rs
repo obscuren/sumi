@@ -982,6 +982,28 @@ plain_http = true
         }
     }
 
+    /// The list that `cargo xtask kura-image --run` writes on a new disk, as it stands in the source. A mistake
+    /// in it would leave the disk without a model.
+    #[test]
+    fn the_model_of_a_new_run_disk_has_tools() {
+        let source = include_str!("../../../xtask/src/kura.rs");
+        let (_, text) = source.split_once("const MODELS: &str = \"\\\n").unwrap();
+        let text = text.split_once("\n\";\n").unwrap().0.replace("\\\"", "\"");
+        let list = List::parse(&text).unwrap();
+        let shown = shown(&list);
+        assert!(
+            shown.unusable.is_empty() && shown.trouble.is_none(),
+            "{shown:?}"
+        );
+        let Found::Good(mac) = list.find("") else {
+            panic!("{:?}", list.find(""))
+        };
+        assert_eq!((&*mac.name, &*mac.place), ("mac", "My Mac"));
+        assert!(mac.tools);
+        assert_eq!(mac.called.as_deref(), Some("Qwen3.8 27B"));
+        assert_eq!(mac.settings.effort, Some("medium"));
+    }
+
     #[test]
     fn tools_with_a_word_refuses_only_that_entry() {
         const TOOLS: &str = "m: tools is neither true nor false";

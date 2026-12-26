@@ -1,5 +1,5 @@
-//! How an app asks the desktop which windows are there and what is in one of them. `describing` has
-//! the other side of it: what an app answers.
+//! How an app asks the desktop which windows are there, what is in one of them, and which rows of a
+//! table in it are these. `describing` and `finding` have the other side of it: what an app answers.
 //!
 //! **One request is under way at a time**, and the others wait in line. The app's callbacks are only
 //! called from the run loop, one in each round, so that one that asks again at once can't keep the
@@ -9,13 +9,19 @@
 //! gone at once.
 use super::*;
 use std::{cell::RefCell, collections::VecDeque, result::Result as StdResult};
-use sumi_exchange::semantics::{Assembler, Snapshot};
+use sumi_exchange::{
+    find::{self, Found, Query, Refused},
+    semantics::{Assembler, Snapshot},
+};
 #[cfg(any(test, target_os = "sumi"))]
 use sumi_exchange::{semantics::Surface, wire::Message};
 
 /// For each request, from the first round of the loop after the call to the answer.
 #[cfg(any(test, target_os = "sumi"))]
 const WAIT_NS: u64 = 3_000_000_000;
+/// The same for a search. The app has 3 seconds to find it, and the desktop one more to fetch it.
+#[cfg(any(test, target_os = "sumi"))]
+const FIND_NS: u64 = 5_000_000_000;
 /// How often a request that is over its time still waits for what lies in the channel, once in each
 /// round of the loop. A channel holds 64 messages. The loop takes one a round, and those of the
 /// window go first.
@@ -46,9 +52,10 @@ pub(super) struct Desktop<'a> {
 /// Sumi only the assistant may read. There is no permission that an app could ask for.
 ///
 /// The callback gets the answer on the UI thread, after the call and never within it. That takes 3
-/// seconds at most, also if the request had to wait for others. It takes longer only while the app
-/// keeps its UI thread busy, or is ready to end and waits for the other apps. If the app's main
-/// window closes before that, the callback is dropped and not called. At most 8 requests can wait,
+/// seconds at most, also if the request had to wait for others. A search ([`find`](Self::find)) takes 5
+/// seconds at most, and what is asked after it can have to wait that much longer. Else it takes longer
+/// only while the app keeps its UI thread busy, or is ready to end and waits for the other apps. If the
+/// app's main window closes before that, the callback is dropped and not called. At most 8 requests can wait,
 /// the one under way included. The next one gets [`ReadError::Busy`].
 ///
 /// If there is no answer, a person wants to know why. For example:
@@ -62,7 +69,7 @@ pub(super) struct Desktop<'a> {
 ///   is not in front. A dialog or a menu of your own window is enough for that.
 /// - `Bad`: "That app gave a description that makes no sense."
 /// - `Busy`: "I have looked at too many windows. Try again in a moment." The desktop reads 48 in ten
-///   seconds at most.
+///   seconds at most, searches included.
 ///
 /// ```
 /// use kami::{ReadError, prelude::*};
@@ -125,12 +132,21 @@ enum Wish {
         set: Option<Box<Assembler>>,
         done: Done<Snapshot>,
     },
+    Rows {
+        window: u64,
+        /// Goes along with each part.
+        query: Query,
+        part: u16,
+        set: Option<find::Assembler>,
+        done: Done<find::Answer>,
+    },
 }
 impl Wish {
     fn refused(self, why: ReadError) -> Told {
         match self {
             Self::List(done) => Box::new(move || done(Err(why))),
             Self::Window { done, .. } => Box::new(move || done(Err(why))),
+            Self::Rows { done, .. } => Box::new(move || done(Err(why))),
         }
     }
 }
@@ -155,6 +171,66 @@ impl Reader {
     ) {
         self.ask(Wish::Window {
             identity: (window.generation, window.window),
+            part: 0,
+            set: None,
+            done: Box::new(done),
+        })
+    }
+    /// Ask which rows of a table in this window are these, of all that it has, also those out of view. The
+    /// app looks for them, and nothing moves in its window. The table and its columns go by their numbers in
+    /// the last description of the window, so [`read`](Self::read) it first.
+    ///
+    /// The callback gets one of three:
+    ///
+    /// - `Ok(Ok(found))`: the answer. [`Found::page`] has the rows that were asked for. Look at
+    ///   [`Found::complete`], which is false if the time was not enough for all rows, and tell the person of
+    ///   [`Found::unknown`] if it is not 0: those rows could match too.
+    /// - `Ok(Err(refused))`: the question has no answer, and [`Refused`] says why. After
+    ///   [`Refused::Changed`], when the rows changed during the search, ask again.
+    /// - `Err(why)`: there was nobody to ask, as in [`read`](Self::read). [`ReadError::NotDescribed`] is that
+    ///   this app cannot search its tables, or not this one.
+    ///
+    /// The texts in it are those of the app, and it alone knows whether they are true.
+    ///
+    /// ```
+    /// use kami::{Reader, WindowRow, find::{By, Query}};
+    /// /// The customer with the largest total, if it is only one.
+    /// fn largest(reader: &Reader, window: &WindowRow, table: u64, total: u64) {
+    ///     let query = Query {
+    ///         table,
+    ///         sort: Some((By::Column(total), true)),
+    ///         first: 2,
+    ///         ..Query::default()
+    ///     };
+    ///     reader.find(window, query.clone(), move |found| match found {
+    ///         Ok(Ok(found)) if found.shares_first == 1 => {
+    ///             println!("{}", found.page(&query)[0][1].text)
+    ///         }
+    ///         Ok(Ok(_)) => println!("There is no single largest one, or I could not look at all."),
+    ///         Ok(Err(_)) => println!("I can't sort by that."),
+    ///         Err(_) => println!("I can't look at that window now."),
+    ///     })
+    /// }
+    /// ```
+    pub fn find(
+        &self,
+        window: &WindowRow,
+        query: Query,
+        done: impl FnOnce(StdResult<StdResult<Found, Refused>, ReadError>) + 'static,
+    ) {
+        if query.check().is_err() {
+            let told = Box::new(move || done(Ok(Err(Refused::NoColumn(0)))));
+            let mut line = self.0.borrow_mut();
+            if !line.closed {
+                return line.ready.push_back(told);
+            }
+            // Dropping it runs code of the app, see `ask`.
+            drop(line);
+            return drop(told);
+        }
+        self.ask(Wish::Rows {
+            window: window.window,
+            query,
             part: 0,
             set: None,
             done: Box::new(done),
@@ -202,7 +278,11 @@ impl Reader {
     /// What the desktop answers. The next `turn` tells the app.
     pub(super) fn receive(&self, message: Message) {
         use Message::*;
-        let (WindowRows(serial, _) | ReadPart(serial, _) | ReadFailed(serial, _)) = &message else {
+        let (WindowRows(serial, _)
+        | ReadPart(serial, _)
+        | SeekPart(serial, _)
+        | ReadFailed(serial, _)) = &message
+        else {
             return;
         };
         let mut line = self.0.borrow_mut();
@@ -239,6 +319,36 @@ impl Reader {
                 Ok(Some(snapshot)) => Box::new(move || done(Ok(snapshot))),
                 Err(_) => Box::new(move || done(Err(ReadError::Bad))),
             },
+            (
+                Wish::Rows {
+                    window,
+                    query,
+                    part,
+                    set: Some(mut set),
+                    done,
+                },
+                SeekPart(_, bytes),
+            ) => match set.push(&bytes) {
+                Ok(None) => {
+                    request.asked = false;
+                    request.wish = Wish::Rows {
+                        window,
+                        query,
+                        part: part + 1,
+                        set: Some(set),
+                        done,
+                    };
+                    return line.requests.push_front(request);
+                }
+                Ok(Some(answer)) => {
+                    let fits = match &answer {
+                        Ok(found) => found.answers(&query),
+                        Err(refused) => refused.answers(&query),
+                    };
+                    Box::new(move || done(fits.map_err(|_| ReadError::Bad).and(Ok(answer))))
+                }
+                Err(_) => Box::new(move || done(Err(ReadError::Bad))),
+            },
             (wish, _) => wish.refused(ReadError::Bad),
         };
         line.ready.push_back(told)
@@ -272,8 +382,15 @@ impl Reader {
 impl Line {
     /// Ends what has waited too long, and asks for what is next.
     fn go_on(&mut self, now: u64, desktop: Option<Desktop<'_>>) {
+        // What comes after a search has its whole time once that is over.
+        let mut from = now;
         for request in &mut self.requests {
-            request.until.get_or_insert(now.saturating_add(WAIT_NS));
+            let search = matches!(request.wish, Wish::Rows { .. });
+            let wait = if search { FIND_NS } else { WAIT_NS };
+            let until = *request.until.get_or_insert(from.saturating_add(wait));
+            if search {
+                from = from.max(until)
+            }
         }
         while let Some(request) = self.requests.front_mut() {
             let waits = match desktop {
@@ -304,7 +421,11 @@ impl Line {
 impl Request {
     /// Nothing was sent for it.
     fn is_new(&self) -> bool {
-        !self.asked && !matches!(self.wish, Wish::Window { set: Some(_), .. })
+        let begun = matches!(
+            self.wish,
+            Wish::Window { set: Some(_), .. } | Wish::Rows { set: Some(_), .. }
+        );
+        !self.asked && !begun
     }
     fn send(&mut self, desktop: Desktop<'_>) -> bool {
         let message = match &mut self.wish {
@@ -323,6 +444,16 @@ impl Request {
                     }))
                 });
                 Message::Read(self.serial, *window, *part)
+            }
+            Wish::Rows {
+                window,
+                query,
+                part,
+                set,
+                ..
+            } => {
+                set.get_or_insert_default();
+                Message::Seek(self.serial, *window, *part, query.clone())
             }
         };
         self.asked = (desktop.send)(&message);

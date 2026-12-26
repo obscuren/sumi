@@ -343,14 +343,14 @@ fn talk(window: &Window, face: &Face, size: Size) -> View {
     let turn = picked.checked_sub(1).map(|at| at as usize);
     let turn = turn.and_then(|at| Some((picked, face.turns.get(at)?)));
     let newest = picked as usize == face.turns.len();
-    let is_open = turn.is_some_and(|(at, said)| trail::is_open(window, at - 1, said));
+    let holds = turn.is_some_and(|(at, said)| trail::holds(window, at - 1, said));
     let answer = scroll(answer(window, turn, newest), TALK + (picked << 40), window);
     Row::new((
         space(SIDE.saturating_sub(gap), 0),
         questions,
         space(BETWEEN.saturating_sub(2 * gap), 0),
         answer
-            .follow_end(!is_open)
+            .follow_end(!holds)
             .quiet()
             .least(wide.min(ANSWER), 0)
             .grow(0),

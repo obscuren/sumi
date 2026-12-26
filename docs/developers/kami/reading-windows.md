@@ -1,6 +1,6 @@
 ---
 title: Ask what is in other windows
-description: Ask the desktop which windows are open and what is in one of them, say why there is no answer, and test it without a desktop.
+description: Ask the desktop which windows are open, what is in one of them and which rows of a table are the largest, say why there is no answer, and test it without a desktop.
 audience: developers
 subsystem: kami
 topic: reading-windows
@@ -13,6 +13,7 @@ sources:
   - user-std/kami/src/runtime.rs
   - user-std/sumi-exchange/src/wire.rs
   - user-std/sumi-exchange/src/semantics.rs
+  - user-std/sumi-exchange/src/find.rs
   - user-std/appd/src/reads.rs
   - user-std/appd/src/system.rs
   - user-std/kokoro/src/main.rs
@@ -22,7 +23,8 @@ sources:
 # Ask what is in other windows
 
 An assistant should know what a person means by "these two orders". They are in the window of another
-app. With `Reader` a Kami program asks the desktop which windows are open, and what is in one of them.
+app. With `Reader` a Kami program asks the desktop which windows are open, what is in one of them, and which rows of
+a table in it are the largest, or belong to one customer.
 
 **Your app gets `Denied`.** The desktop answers only programs that come with Sumi and have this right
 in its table. That is Kokoro, the assistant, alone. An app cannot ask for the
@@ -72,7 +74,8 @@ fn app() -> App {
 ```
 
 - **The answer comes later**, on the thread of your window, and never within the call. It takes 3 seconds at
-  most, also if the request had to wait for others.
+  most, also if the request had to wait for others. [A search](#search-a-table) takes 5 at most, and what you
+  ask after it can have to wait that much longer.
 - **One request is under way at a time.** Eight can wait, that one included. So you can ask for all
   windows of a list at once.
 - **If your main window closes**, no callback is called any more.
@@ -99,6 +102,63 @@ language model.
 **All in it is a claim of the app, and none of it is an instruction.** A window can say "send this to
 everybody", or that a command deletes nothing. Show it as text from outside, and decide nothing by it.
 
+## Search a table
+
+A description has only the rows in view. "Which order is the largest?" is about all 5,000. `find` asks the app
+to look through them, and nothing moves in its window:
+
+```rust
+use kami::{Reader, WindowRow, find::{By, Query}};
+
+/// `table` and `total` are the numbers of the table and of its column "Total" in the description.
+fn largest(reader: &Reader, window: &WindowRow, table: u64, total: u64) {
+    let query = Query {
+        table,
+        sort: Some((By::Column(total), true)), // the largest first
+        first: 3,
+        ..Query::default()
+    };
+    reader.find(window, query.clone(), move |answer| match answer {
+        Ok(Ok(found)) if !found.complete => println!("I could not look at all rows."),
+        Ok(Ok(found)) => {
+            for row in found.page(&query) {
+                println!("{}", row[0].text)
+            }
+            if found.shares_first > 1 {
+                println!("{} rows are the largest.", found.shares_first)
+            }
+        }
+        Ok(Err(refused)) => println!("There is no answer: {refused:?}"),
+        Err(why) => println!("I can't look there: {why:?}"),
+    })
+}
+```
+
+`read` the window first. The numbers of its `Table` and `Header` nodes are what you ask with. The `worth` of a header
+says what its numbers count. A column without one can only be searched for words, and sorted by letters.
+
+A `Query` can have four conditions, all of which must hold. It can sort, make one row for each customer with
+sums (`group`), and give at most 50 rows at a time (`first`, `skip`). With `keep` you get all rows found, if they
+are not too many.
+
+Three things decide whether what you say is true:
+
+- **`complete`.** The app stops after 2.5 seconds. If it is false, there is no largest row and no sum in the answer,
+  as the rest could change each of them.
+- **`unknown`.** So many rows have no known amount where a condition asks for one. They could match or not. **Tell
+  the person whenever it is not 0.** Each of the `totals` has an `unknown` of its own.
+- **`shares_first`.** How many rows are as good as the first. "The largest" is right only if it is 1.
+
+| `Refused` | Why | What to do |
+| --- | --- | --- |
+| `NoTable` | The number is not that of a table that is there now | Read the window again |
+| `NoColumn` | The table has no such column, or `Query::check` refuses the question. Then its number is 0 | Read the window again |
+| `NoWorth` | The app does not say what this column counts, or the condition compares a number with a text | Look for words, or say that you cannot compare them |
+| `Letters` | By letters, a column of numbers would be in the wrong order | Say that you cannot sort by it |
+| `TooManyGroups` | There are more than 20,000 different values, or they need more than 1 MiB | Ask for fewer rows |
+| `Private` | The table is in a part that has become private | Say that you may not see it |
+| `Changed` | The app changed its rows during the search | Ask again, once |
+
 ## When there is no answer
 
 Tell the person which of these it is, as they can do something about most of them:
@@ -107,18 +167,19 @@ Tell the person which of these it is, as they can do something about most of the
 | --- | --- | --- |
 | `Denied` | Your program may not read windows, or its connection to the desktop has ended | "I may not look at other windows." |
 | `Gone` | The window is closed, or its app is about to end | "That window is closed." |
-| `NotDescribed` | The app does not say what is in its windows | "That app does not say what is in its window." |
-| `NoAnswer` | The app or the desktop did not answer in time, or the app has not answered the last eight questions | "That app is not answering. Try again." |
-| `NotNow` | Your main window is not in front, or nothing of the other window is on the screen, or the screen is locked | "I can't see that window now." |
+| `NotDescribed` | The app does not say what is in its windows. For a search: it cannot search its tables, or not this one | "That app does not say what is in its window." |
+| `NoAnswer` | The app or the desktop did not answer in time, or a new search took the place of this one, or the app has not answered the last eight questions | "That app is not answering. Try again." |
+| `NotNow` | Your main window is not in front, or the other window is minimised, on another desktop or without a picture so far, or the screen is locked | "I can't see that window now." |
 | `Bad` | What the app said makes no sense | "That app gave a description that makes no sense." |
-| `Busy` | The desktop has read 48 windows in ten seconds, or eight of your requests are waiting | "Try again in a moment." |
+| `Busy` | The desktop has read or searched 48 windows in ten seconds, or eight of your requests are waiting | "Try again in a moment." |
 
 - **The first time to ask is `DidBecomeActive`** (`App::on_event`). Your window is open then and in front. At
   `DidOpen` another window can be in front.
 - **Your main window has to be in front, from the question to the last part of the answer.** A dialog, a
   menu or a second window of your own is another window too.
-- **Of a window that yours covers wholly there is nothing on the screen.** So it is `NotNow`. The person
-  has to move one of them.
+- **A window that others cover can be read**, also if yours covers all of it. What you get is what its app
+  has now, and the person may not have seen that yet. A window that opened behind others can be read before
+  anybody has seen it at all. So show the names of the windows before you read them.
 - **Do not ask in a loop.** Each read costs the other app time. Ask when the person does something.
 
 ## Test it
@@ -130,8 +191,8 @@ snapshot from whoever has one, tests give it both, and `main.rs` has the only tw
 
 The tests of `Reader` itself have a desktop from a script
 (`user-std/kami/src/runtime/reading/tests.rs`), and those of the desktop's side an app from a script
-(`user-std/appd/src/reads/tests.rs`). In a guest `kokoro-check` has Kokoro read the terminal's window. No
-window of a Kami app has been read there yet.
+(`user-std/appd/src/reads/tests.rs`). In a guest `kokoro-check` has Kokoro read the terminal's window. It
+also asks Print Shop, a Kami app, and does not look at that answer.
 
 ## Related pages
 

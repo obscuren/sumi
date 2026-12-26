@@ -8,18 +8,22 @@ use std::fmt;
 use std::rc::Rc;
 use std::result::Result as StdResult;
 
+use kami::semantics::{Snapshot, Subject};
 use kami::{ReadError, WindowRow};
 use sumi_ai::{
-    About, Code, Conversation, Entry, Listed, Looking, Model, NAME, Names, Next, Outcome, Piece,
-    Reader, Reply, Request, Tools, What, list,
+    About, Code, Conversation, Entry, Listed, Looking, Model, NAME, Name, Names, Next, Outcome,
+    Piece, Reader, Reply, Request, Tools, What, list, look, why,
 };
 
 use crate::Turn;
-use crate::shown::{Identity, Windows, identity, no_list};
+use crate::shown::{Windows, both_names, identity, no_list};
 use crate::state::Source;
+use crate::text::name;
 
 /// The tools that Kokoro can run. It offers no other.
-pub(crate) const TOOLS: Tools = Tools::WINDOWS;
+pub(crate) fn tools() -> Tools {
+    Tools::WINDOWS | Tools::LOOK
+}
 
 /// So often the desktop may say "not now" while Kokoro is in front.
 const TRIES: u8 = 3;
@@ -31,6 +35,9 @@ const COULD_NOT_LOOK: &str = "Could not look which windows are open";
 const DID_NOT_LOOK: &str = "Did not look which windows are open";
 const STOPPED_LOOKING: &str = "Stopped looking which windows are open";
 const NO_STEP: &str = "Did not do a step";
+const NO_LOOK: &str = "Did not look into a window";
+const LOOKED_FOR: &str = "Looked for a window";
+const NO_WINDOW: &str = "There is no such window here.";
 const COME_BACK: &str = "Come back to the front to go on";
 const ALL_OUT: &str = "You took the windows away.";
 const UNKNOWN: &str = "There is no such step.";
@@ -39,6 +46,15 @@ const UNKNOWN: &str = "There is no such step.";
 const NO_WINDOWS_WANTED: &str = "Sumi: The user lets you see no window for this question.";
 const NOT_READ: &str = "Sumi: The open windows could not be read. Tell the user so.";
 const NO_TOOL: &str = "Sumi: There is no such tool here.";
+
+/// What a step asks of the desktop.
+#[derive(Clone)]
+pub enum Wants {
+    /// Which windows are open. Tell [`Kokoro::windows`](crate::Kokoro::windows).
+    Windows,
+    /// What is in this one. Tell [`Kokoro::read`](crate::Kokoro::read).
+    Inside(WindowRow),
+}
 
 /// One thing that a model looked up.
 #[derive(Clone, PartialEq, Eq)]
@@ -56,6 +72,8 @@ pub struct Step {
     /// answer to that.
     pub taken: bool,
     pub state: StepState,
+    /// The app whose window it told of what is in it.
+    app: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -119,12 +137,17 @@ pub(crate) fn taken(steps: &mut [Step]) {
 
 /// What these steps come to. One that was refused has done nothing.
 pub(crate) fn sum(steps: &[Step]) -> Did {
-    if steps.iter().any(|step| step.state == StepState::Done) {
-        // The only tool so far looks inside no window.
-        Did::Looked(Vec::new())
-    } else {
-        Did::Nothing
+    let done = steps.iter().filter(|step| step.state == StepState::Done);
+    if done.clone().count() == 0 {
+        return Did::Nothing;
     }
+    let mut apps: Vec<String> = Vec::new();
+    for app in done.filter_map(|step| step.app.as_ref()) {
+        if !apps.contains(app) {
+            apps.push(app.clone());
+        }
+    }
+    Did::Looked(apps)
 }
 
 /// The line that Sumi puts under an answer. `None` while the question runs, and for a model without tools.
@@ -161,7 +184,7 @@ pub(crate) fn rules(model: &Model, code: &Code) -> String {
         place: &place,
         called: model.called(),
     };
-    TOOLS.rules(&about, code)
+    tools().rules(&about, code)
 }
 
 /// The same for the person: `CODE` stands for the code, as in all that they see.
@@ -174,11 +197,42 @@ fn without_code(text: &str, code: &Code) -> String {
     text.replace(code.secret(), "CODE")
 }
 
-/// A window that the model may hear of, as it was at Enter.
-struct Known {
-    window: Identity,
-    app: String,
-    title: String,
+/// Its app for the person, or what else there is to call it.
+fn app_of(row: &WindowRow) -> String {
+    let app = name(&row.app);
+    match app.trim() {
+        "" => both_names(row),
+        _ => app,
+    }
+}
+
+/// `Print Shop: looked in “Orders”`, where `looks` is `looked`.
+fn look_at(row: &WindowRow, looks: &str) -> String {
+    let (app, title) = (name(&row.app), name(&row.title));
+    let has = |text: &str| !text.trim().is_empty();
+    let what = match has(&title) {
+        true => format!("“{title}”"),
+        false if has(&app) => "its window".into(),
+        false => "a window without a name".into(),
+    };
+    match has(&app) {
+        true => format!("{app}: {looks} in {what}"),
+        false => format!("{}{} in {what}", looks[..1].to_uppercase(), &looks[1..]),
+    }
+}
+
+/// The same for one that could not be read.
+fn no_look(row: &WindowRow, why: ReadError) -> String {
+    let why = match why {
+        ReadError::Gone => "the window is closed",
+        ReadError::NotDescribed => "it does not say what is in its window",
+        ReadError::NoAnswer => "it did not answer",
+        ReadError::Bad => "what it said about its window makes no sense",
+        ReadError::NotNow => "the window cannot be seen now",
+        ReadError::Busy => "too much was being read just then",
+        ReadError::Denied => return format!("{}: {NAME} may not see windows", app_of(row)),
+    };
+    format!("{}: {why}", app_of(row))
 }
 
 /// So often names are drawn that could not hold the code. A source that always gives the same must not hold
@@ -194,7 +248,7 @@ pub(crate) struct Search {
     names: Names,
     /// Those of the label at Enter, and no window that opens later. The place here is the number of the
     /// window in `names`.
-    known: Vec<Known>,
+    known: Vec<WindowRow>,
     /// Why the model hears of no window: the person took them away, or nobody knew them at Enter.
     /// What it is told, and the two texts of the step.
     none: Option<(&'static str, &'static str, String)>,
@@ -210,10 +264,43 @@ pub(crate) struct Search {
 /// The step that runs. It is the last one of the turn.
 struct Runs {
     number: u16,
-    /// The desktop said "not now", and nobody has asked it again since.
+    at: At,
+    /// The desktop said "not now" or that it has read too much, and nobody has asked it again since.
     waits: bool,
-    /// How often it said so while Kokoro was in front.
+    /// How often it said "not now" while Kokoro was in front.
     tries: u8,
+    /// It said that it has read too much. One more try is enough.
+    was_busy: bool,
+}
+
+/// What the desktop is asked for in a step.
+#[derive(Clone)]
+enum At {
+    /// The list of the windows.
+    List,
+    /// With the list there: what is selected in this one of them, the one in front.
+    Front(Vec<WindowRow>, WindowRow),
+    /// What is in this window. It is a place in [`Search::known`].
+    Inside(usize, WindowRow),
+}
+
+impl At {
+    fn wants(&self) -> Wants {
+        match self {
+            At::List => Wants::Windows,
+            At::Front(_, row) | At::Inside(_, row) => Wants::Inside(row.clone()),
+        }
+    }
+}
+
+/// How it goes on.
+pub(crate) enum Then {
+    /// The step asks the desktop for this.
+    Asks(Wants),
+    /// The step is over, or none began.
+    Goes(Next),
+    /// The desktop has to be asked again, see [`Search::waits`].
+    Waits,
 }
 
 impl Search {
@@ -225,14 +312,7 @@ impl Search {
         windows: &Windows,
         random: Source,
     ) -> Option<(Search, Next)> {
-        let known: Vec<Known> = windows
-            .nameable()
-            .map(|row| Known {
-                window: identity(row),
-                app: row.app.clone(),
-                title: row.title.clone(),
-            })
-            .collect();
+        let known: Vec<_> = windows.nameable().cloned().collect();
         let none = match windows.no_list {
             Some(why) => Some((NOT_READ, COULD_NOT_LOOK, no_list(why))),
             None if known.is_empty() && !windows.is_empty() => {
@@ -240,7 +320,7 @@ impl Search {
             }
             None => None,
         };
-        let titles = known.iter().flat_map(|its| [&*its.title, &*its.app]);
+        let titles = known.iter().flat_map(|row| [&*row.title, &*row.app]);
         let others: Vec<&str> = base.turns().map(|(_, text)| text).chain(titles).collect();
         // Three equal bytes for ever would find no name either, so without a number it ends.
         let mut is_random = true;
@@ -254,7 +334,7 @@ impl Search {
         let mut drawn = (0..DRAWS).map_while(|_| Names::begin(&others, &mut draw));
         let names = drawn.find(|names| !names.could_hold(&code));
         let names = names.filter(|_| is_random)?;
-        let (looking, next) = Looking::begin(base, TOOLS, &code);
+        let (looking, next) = Looking::begin(base, tools(), &code);
         let search = Search {
             looking,
             to,
@@ -334,15 +414,14 @@ impl Search {
         self.requests > 1
     }
 
-    /// Begins a step. `wrote` is what the model said before it. `None` if the desktop has to be asked, and
-    /// else what is next.
+    /// Begins a step. `wrote` is what the model said before it.
     pub fn begins(
         &mut self,
         number: u16,
         what: &Request,
         wrote: &str,
         steps: &mut Vec<Step>,
-    ) -> Option<Next> {
+    ) -> Then {
         self.numbers.push(number);
         steps.push(Step {
             says: LOOKS.into(),
@@ -351,52 +430,150 @@ impl Search {
             went: "".into(),
             taken: false,
             state: StepState::Runs,
+            app: None,
         });
         self.runs = Some(Runs {
             number,
+            at: At::List,
             waits: false,
             tries: 0,
+            was_busy: false,
         });
-        if !matches!(what, Request::Windows) {
-            return Some(self.refused(NO_TOOL, NO_STEP, UNKNOWN.into(), steps));
+        // It is no mistake of the model.
+        let silent = |told: &str| Outcome::Silent(told.into());
+        match (what, self.none.clone()) {
+            (Request::Windows, None) => Then::Asks(Wants::Windows),
+            (Request::Look { window }, None) => self.looks(window, steps),
+            (Request::Windows, Some((told, says, why))) => {
+                self.refused(silent(told), says, why, steps)
+            }
+            (Request::Look { .. }, Some((told, _, why))) => {
+                self.refused(silent(told), NO_LOOK, why, steps)
+            }
+            _ => self.refused(silent(NO_TOOL), NO_STEP, UNKNOWN.into(), steps),
         }
-        let (told, says, why) = self.none.clone()?;
-        Some(self.refused(told, says, why, steps))
     }
 
-    /// What the desktop says to a step. `None` if that has to wait, see [`Search::waits`].
+    /// Only a window of the label has a name, so nothing else can be looked at.
+    fn looks(&mut self, window: &Name, steps: &mut [Step]) -> Then {
+        let its = window.as_str();
+        let target = self.names.target(its);
+        let place = target.as_ref().filter(|its| its.is_window());
+        let known = place.and_then(|its| Some((its.window, self.known.get(its.window)?.clone())));
+        let Some((place, row)) = known else {
+            let told = match target {
+                Some(_) => format!("Sumi: {its} is a table, not a window."),
+                None => format!("Sumi: \"{its}\" is no name that was given. Call windows first."),
+            };
+            return self.refused(Outcome::Bad(told), LOOKED_FOR, NO_WINDOW.into(), steps);
+        };
+        if !row.describes {
+            return self.cannot_look(&row, ReadError::NotDescribed, steps);
+        }
+        if let Some(step) = steps.last_mut() {
+            step.says = look_at(&row, "looking");
+        }
+        self.asks_for(At::Inside(place, row))
+    }
+
+    fn asks_for(&mut self, at: At) -> Then {
+        let wants = at.wants();
+        if let Some(runs) = &mut self.runs {
+            (runs.at, runs.tries, runs.was_busy) = (at, 0, false);
+        }
+        Then::Asks(wants)
+    }
+
+    /// Which windows there are. The one in front is read next, to say what is selected in it.
     pub fn windows(
         &mut self,
         rows: StdResult<Vec<WindowRow>, ReadError>,
         in_front: bool,
         steps: &mut [Step],
-    ) -> Option<Next> {
+    ) -> Then {
+        if !matches!(&self.runs, Some(runs) if matches!(runs.at, At::List)) {
+            return Then::Waits;
+        }
         let rows = match rows {
             Ok(rows) => rows,
-            Err(ReadError::NotNow) if self.has_to_wait(in_front) => {
+            Err(why) if self.has_to_wait(why, in_front) => {
                 self.shows_wait(in_front, steps);
-                return None;
+                return Then::Waits;
             }
             Err(why) => {
-                return Some(self.refused(NOT_READ, COULD_NOT_LOOK, no_list(why), steps));
+                let told = Outcome::Silent(NOT_READ.into());
+                return self.refused(told, COULD_NOT_LOOK, no_list(why), steps);
             }
         };
-        let front = rows
-            .iter()
-            .find(|row| row.here && !row.minimized)
-            .map(identity);
+        let front = front(&rows).filter(|row| row.describes && place(&self.known, row).is_some());
+        match front.cloned() {
+            Some(front) => self.asks_for(At::Front(rows, front)),
+            None => self.lists(&rows, None, steps),
+        }
+    }
+
+    /// What is in the window that the step has asked for.
+    pub fn read(
+        &mut self,
+        inside: StdResult<Snapshot, ReadError>,
+        in_front: bool,
+        steps: &mut [Step],
+    ) -> Then {
+        let at = self.runs.as_ref().map(|runs| runs.at.clone());
+        if let None | Some(At::List) = at {
+            return Then::Waits;
+        }
+        let inside = inside.and_then(|its| its.check().map(|()| its).or(Err(ReadError::Bad)));
+        if let Err(why) = inside
+            && self.has_to_wait(why, in_front)
+        {
+            self.shows_wait(in_front, steps);
+            return Then::Waits;
+        }
+        match (at, inside) {
+            (Some(At::Front(mut rows, front)), inside) => {
+                if let Err(ReadError::Gone) = inside {
+                    rows.retain(|row| identity(row) != identity(&front));
+                }
+                // The list goes without it too.
+                self.lists(&rows, inside.ok().map(|its| its.subject), steps)
+            }
+            (Some(At::Inside(place, row)), Ok(inside)) => {
+                let (names, code) = (&mut self.names, &self.code);
+                let text = look(&row.app, &row.title, place, &inside, names, code);
+                let says = look_at(&row, "looked");
+                self.is_over(steps, &says, StepState::Done, String::new());
+                has_told(steps, &row);
+                self.ran(Outcome::Good(text))
+            }
+            (Some(At::Inside(_, row)), Err(why)) => self.cannot_look(&row, why, steps),
+            _ => Then::Waits,
+        }
+    }
+
+    fn cannot_look(&mut self, row: &WindowRow, error: ReadError, steps: &mut [Step]) -> Then {
+        self.refused(why(error), &no_look(row, error), String::new(), steps)
+    }
+
+    /// The list is there, with what is selected in the window in front, if that could be read.
+    fn lists(&mut self, rows: &[WindowRow], selected: Option<Subject>, steps: &mut [Step]) -> Then {
+        let front = front(rows).map(identity);
+        let mut told = None;
         let listed = rows.iter().filter_map(|row| {
-            // One without a description has no generation, so another app can have its number by now.
-            let is_it = |its: &Known| its.window == identity(row) && its.app == row.app;
-            let window = self.known.iter().position(is_it)?;
+            let window = place(&self.known, row)?;
             let its = &self.known[window];
+            let is_front = front == Some(identity(row));
+            let selected = selected.as_ref().filter(|_| is_front);
+            if selected.is_some_and(|its| !matches!(its, Subject::Nothing)) {
+                told = Some(row);
+            }
             Some(Listed {
                 window,
                 app: &its.app,
                 // As it was when the names were drawn, so that no title can have one of them.
                 title: &its.title,
-                front: front == Some(identity(row)),
-                selected: None,
+                front: is_front,
+                selected,
             })
         });
         let listed: Vec<_> = listed.collect();
@@ -404,15 +581,25 @@ impl Search {
         let s = if listed.len() == 1 { "" } else { "s" };
         let beside = format!("{} name{s}", listed.len());
         self.is_over(steps, LOOKED, StepState::Done, beside);
-        Some(self.ran(Outcome::Good(text)))
+        if let Some(row) = told {
+            has_told(steps, row);
+        }
+        self.ran(Outcome::Good(text))
     }
 
-    fn has_to_wait(&mut self, in_front: bool) -> bool {
+    /// Whether another try can help.
+    fn has_to_wait(&mut self, why: ReadError, in_front: bool) -> bool {
         let Some(runs) = &mut self.runs else {
             return false;
         };
-        runs.tries += u8::from(in_front);
-        runs.waits = runs.tries < TRIES;
+        runs.waits = match why {
+            ReadError::NotNow => {
+                runs.tries += u8::from(in_front);
+                runs.tries < TRIES
+            }
+            ReadError::Busy => !std::mem::replace(&mut runs.was_busy, true),
+            _ => false,
+        };
         runs.waits
     }
 
@@ -425,12 +612,13 @@ impl Search {
         self.runs.as_ref().is_some_and(|runs| runs.waits)
     }
 
-    /// The desktop is asked again.
-    pub fn tries_again(&mut self, steps: &mut [Step]) {
-        if let Some(runs) = &mut self.runs {
-            runs.waits = false;
-        }
+    /// The desktop is asked again, for this.
+    pub fn tries_again(&mut self, steps: &mut [Step]) -> Option<Wants> {
+        let runs = self.runs.as_mut()?;
+        runs.waits = false;
+        let wants = runs.at.wants();
         self.shows_wait(true, steps);
+        Some(wants)
     }
 
     /// Tells the person what a step that waits is waiting for.
@@ -445,17 +633,20 @@ impl Search {
 
     /// The person wants no more of it.
     pub fn stops(&mut self, steps: &mut [Step]) {
-        if self.runs() {
+        if let Some(runs) = &self.runs {
+            let says = match &runs.at {
+                At::List | At::Front(..) => STOPPED_LOOKING.into(),
+                At::Inside(_, row) => format!("{}: it was stopped", app_of(row)),
+            };
             let refused = StepState::Refused(String::new());
-            self.is_over(steps, STOPPED_LOOKING, refused, String::new());
+            self.is_over(steps, &says, refused, String::new());
         }
         self.runs = None;
     }
 
-    fn refused(&mut self, told: &str, says: &str, why: String, steps: &mut [Step]) -> Next {
+    fn refused(&mut self, told: Outcome, says: &str, why: String, steps: &mut [Step]) -> Then {
         self.is_over(steps, says, StepState::Refused(why), String::new());
-        // It is no mistake of the model.
-        self.ran(Outcome::Silent(told.into()))
+        self.ran(told)
     }
 
     fn is_over(&self, steps: &mut [Step], says: &str, state: StepState, beside: String) {
@@ -465,11 +656,30 @@ impl Search {
         }
     }
 
-    fn ran(&mut self, outcome: Outcome) -> Next {
+    fn ran(&mut self, outcome: Outcome) -> Then {
         match self.runs.take() {
-            Some(runs) => self.looking.ran(runs.number, outcome),
-            None => Next::Wait,
+            Some(runs) => Then::Goes(self.looking.ran(runs.number, outcome)),
+            None => Then::Waits,
         }
+    }
+}
+
+/// Which of the windows of the label this is.
+fn place(known: &[WindowRow], row: &WindowRow) -> Option<usize> {
+    // One without a description has no generation, so another app can have its number by now.
+    let is_it = |its: &WindowRow| identity(its) == identity(row) && its.app == row.app;
+    known.iter().position(is_it)
+}
+
+/// The window that the person had before Kokoro.
+fn front(rows: &[WindowRow]) -> Option<&WindowRow> {
+    rows.iter().find(|row| row.here && !row.minimized)
+}
+
+/// The last step has told the model something of what is in this window.
+fn has_told(steps: &mut [Step], row: &WindowRow) {
+    if let Some(step) = steps.last_mut() {
+        step.app = Some(app_of(row));
     }
 }
 

@@ -488,7 +488,7 @@ fn a_set_over_1_mib_or_4096_nodes_is_refused() {
 #[test]
 fn an_unknown_record_from_128_is_skipped_and_below_refused() {
     let set = |kind| raw(&[vec![head(), (kind, vec![1, 2, 3])]]);
-    for kind in [128, 200, 255] {
+    for kind in [128, 129, 131, 255] {
         assert_eq!(assemble(&set(kind)), Ok(Some(Snapshot::new(SURFACE, 1))));
     }
     for kind in [0, 5, 127] {
@@ -525,9 +525,115 @@ fn an_unknown_record_from_128_is_skipped_and_below_refused() {
     // An item without a selection of items.
     assert!(set(&[&one, &(2, vec![0; 10])]).is_err());
 }
+fn total() -> Node {
+    Node {
+        label: "Total".into(),
+        worth: Some(Worth {
+            digits: 2,
+            unit: "EUR".into(),
+        }),
+        ..Node::new(2, Some(1), Role::Header)
+    }
+}
+#[test]
+fn a_column_says_what_it_is_worth() {
+    let number = Node {
+        worth: Some(Worth::default()),
+        ..Node::new(3, Some(1), Role::Header)
+    };
+    accepted(&window([total(), number]));
+    let with = |worth: Worth| {
+        window([Node {
+            worth: Some(worth),
+            ..total()
+        }])
+    };
+    let unit = |unit: &str| {
+        with(Worth {
+            digits: 6,
+            unit: unit.into(),
+        })
+    };
+    accepted(&unit("ÄÖÜäöüßé"));
+    for bad in ["Kilometer", "€", "a b", "m2", "<eos>", "\u{202e}"] {
+        refused(&unit(bad));
+        let s = fitted(unit(bad));
+        assert_eq!((&s.nodes[1].worth, s.cut_short), (&None, true));
+    }
+    let digits = with(Worth {
+        digits: 7,
+        unit: String::new(),
+    });
+    refused(&digits);
+    assert_eq!(fitted(digits).nodes[1].worth, None);
+    // Only a column has one, and none that is hidden.
+    for role in roles().filter(|r| *r != Role::Header) {
+        refused(&window([Node { role, ..total() }]));
+        assert_eq!(
+            fitted(window([Node { role, ..total() }])).nodes[1].worth,
+            None
+        );
+    }
+    let private = window([Node {
+        states: state::PRIVATE,
+        ..total()
+    }]);
+    refused(&private);
+    assert!(!fitted(private).cut_short);
+}
+#[test]
+fn an_older_reader_passes_over_worth() {
+    let s = window([total(), Node::new(3, Some(1), Role::Row)]);
+    let part = s.parts().unwrap().remove(0);
+    let at = part.iter().position(|b| *b == 130).unwrap();
+    // Its number, its length, the node, the digits and the unit.
+    let body = [
+        &[130, 14, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 2, 3, 0][..],
+        b"EUR",
+    ]
+    .concat();
+    assert_eq!(part[at..][..body.len()], body);
+    // One that does not know 130 takes it as it takes 131.
+    let mut older = part.clone();
+    older[at] = 131;
+    let mut without = s.clone();
+    without.nodes[1].worth = None;
+    assert_eq!(assemble(&[older]), Ok(Some(without)));
+    // One that knows it takes none for another node, and none twice.
+    let mut other = part.clone();
+    other[at + 5] = 1;
+    assert_eq!(assemble(&[other]), Err(Error::Invalid));
+    let mut twice = part.clone();
+    twice.splice(at..at, body);
+    twice[42] += 1;
+    assert_eq!(assemble(&[twice]), Err(Error::Invalid));
+    assert!(assemble(&raw(&[vec![head(), (130, vec![0; 11])]])).is_err());
+}
+#[test]
+fn an_amount_is_written_in_one_way() {
+    let show = |digits, unit: &str, amount| {
+        let unit = unit.into();
+        Worth { digits, unit }.show(amount)
+    };
+    for (digits, unit, amount, text) in [
+        (2, "EUR", 131_000, "1,310.00 EUR"),
+        (2, "EUR", 5, "0.05 EUR"),
+        (2, "", -100, "-1.00"),
+        (0, "", 0, "0"),
+        (0, "kg", 999, "999 kg"),
+        (0, "", -1_000, "-1,000"),
+        (6, "", 1_234_567_000_000, "1,234,567.000000"),
+        // Nobody sends more digits, and nothing breaks.
+        (255, "", 1, "0.000001"),
+    ] {
+        assert_eq!(show(digits, unit, amount), text);
+    }
+    let least = show(0, "", i128::MIN);
+    assert_eq!(least.replace(',', ""), i128::MIN.to_string());
+}
 #[test]
 fn every_cut_of_a_part_is_refused() {
-    let mut s = window([full(2, Role::Table)]);
+    let mut s = window([full(2, Role::Table), Node { id: 3, ..total() }]);
     s.open = Some(thing("Orders 2026"));
     s.commands.push(command("rename"));
     s.subject = Subject::Items {
@@ -1276,6 +1382,10 @@ impl Dice {
             key: self.chance(4).then(|| self.roll(9)),
             thing: self.thing(),
             cells: (0..rare(self, 20)).map(|_| self.text(1_024)).collect(),
+            worth: self.chance(4).then(|| Worth {
+                digits: self.roll(8) as u8,
+                unit: ["", "EUR", "€", "Kilometer", "kg"][self.roll(5) as usize].into(),
+            }),
             enabled: !self.chance(5),
             focused: self.chance(9),
             actions: self.roll(8) as u8,

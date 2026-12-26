@@ -4,7 +4,7 @@ See [ARM platform invariants](arm64.md#platform-invariants) for the correspondin
 
 The rules that must always hold for Sumi to be correct and safe, in one place. Each entry is meant to be read on its own: it says the rule in plain words, why it matters, where the code enforces it and what checks it. You should not need to open another file to understand an entry; open the code only to verify it.
 
-**As of 26 December 2026** · Assistant round 2, a model that asks for what it needs (AI1, AI4, AI6 and AI7 in section 19, D7u): host tests, and the last step of `kokoro-check` on x86 and aarch64, which passed that day: `llmfake` asked which windows are open, got the names and answered. Only the disk of that check has a model that is set up for it. How the clock's rate is found (X12): host tests, and two kernel tests on x86, which passed that day. Assistant round 2, Kokoro's window (AI6 in section 19): host tests, and `kokoro-check` on x86 and aarch64, which passed that day: Kokoro opened from the launcher, read what is in the terminal's window, looked again when it came back to the front, and closed. Then a question to `llmfake` was asked in its panel. Assistant round 1, language models (AI1 to AI5 in section 19, with changes to D7j, NET14 and K-R6): its host tests pass, and its steps in the `fude-net`, `graphical` and login boots passed on x86 and aarch64 on 24 December 2026 (`e751a628`), and those of `ask -c` on 25 December 2026. The change after them, with which `llmd` refuses a changed place and tells why a model cannot be used, passed its own steps in the `fude-net` boot on both, that day too (`f0c657ee`). In a trial that day `ask` got answers from a real model on the Mac, on both. No real server on the internet was asked. Phase 12 part B, TLS: whom programs trust (NET12, NET13), who has the certificates (NET14, N2, F1), ring (T11) and TCP on `lo` (NET6). Its host tests pass, and its steps in the login and `fude-net` boots passed on x86 and aarch64 on 23 December 2026; no real website was contacted. The change to TCP on `lo` and `write_vectored` on a `TcpStream` were in those runs too. Phase 12 part A, the kernel's wall clock (X11, with changes to B3, B14, N10, A8, D7j, K-C1, K-R3, K-R4 and NET7): its host tests, its kernel tests and its steps in the boots passed on both architectures that day too (X11 says what has no check). Before that: phase 11 networking, milestones 1 to 5 (the owner's check against the internet is still open). Milestone 5: Rust's `std::net` over `netd` (T2, NET4), sockets that several threads share (NET6), the kernel's `stream_peek` (C6, L7, M7), and `nc` and `fetch` moved onto `std::net`. Its guest checks (`stdnet` in the login boot) and the kernel tests passed on x86 and aarch64 (`4ad9f760`), and again with KuraFS Stage 7 merged in (`aaa8a993`). Milestone 4 was merged into main that day: the tools `net`, `ifconfig`, `ping`, `host`, `nc` and `fetch`, rulings R2, R3, R5, R7 and R8 (NET5, NET8, NET10, D7j), Fude's `only net` (N2), the network card of the aarch64 machine (V5) and `netd` finding next hops itself (NET11). Its guest checks passed on x86 and on aarch64 with the card, before its fix wave and before NET11, and again on both with the milestone's final code (`9c132226`, 22 December 2026); each entry's status says what it covers. Milestones 1 to 3 (the `virtio-net` driver, `netd` and `dnsd`, §18, with the kernel's one-way streams, `stream_info` and `handle_info`, C6, C7, H9; NET9 for `dnsd`), with milestone 2's fix wave (Task 11) and milestone 3's (Task 10), and rulings R1, R4, R6 and R9. The guest checks of milestones 2 and 3 (`netcheck` and `dnscheck` in the login boot) passed; milestone 3's ran before its fix wave, whose program changes ran in no guest boot of milestone 3, by the owner's choice, and first ran in milestone 4's (NET9 says which paths have not). Networking has a documentation subsystem (`docs/subsystems/networking/`). Main's stabilisation S1–S3 and its KuraFS recovery documentation were merged in before milestone 3 closed. Before that: Kura Stage 6 merged into main (6F–6M; what it left is the Stage 6 plan's "Moved to Stage 7"; no guest suite ran on the merged tree, by the owner's choice), on top of Kura Stage 5 and shutdown. The local `run` profile starts graphical login. `run --console` and the normal boot checks use the console profile. Both use a single early boot module and a sealed `sys` volume. The desktop has a separate [release review](desktop-release.md).
+**As of 26 December 2026** · Assistant round 2, a model that looks into windows (AI6 in section 19, D7h, D7u), windows that others cover, and searches in the tables of an app, which Kokoro does not use yet (D7h, D7u): host tests, and for the look step 7 of `kokoro-check` on x86 and aarch64, which passed that day: `llmfake` had Kokoro look into the terminal, which Print Shop covered. Searches have not run in Sumi. A new run disk has a model that is set up for tools. Before that, a model that asks which windows are open (AI1, AI4, AI6 and AI7 in section 19, D7u): host tests, and step 6 of `kokoro-check` on x86 and aarch64, which passed that day: `llmfake` asked for the windows, got the names and answered. How the clock's rate is found (X12): host tests, and two kernel tests on x86, which passed that day. Assistant round 2, Kokoro's window (AI6 in section 19): host tests, and `kokoro-check` on x86 and aarch64, which passed that day: Kokoro opened from the launcher, read what is in the terminal's window, looked again when it came back to the front, and closed. Then a question to `llmfake` was asked in its panel. Assistant round 1, language models (AI1 to AI5 in section 19, with changes to D7j, NET14 and K-R6): its host tests pass, and its steps in the `fude-net`, `graphical` and login boots passed on x86 and aarch64 on 24 December 2026 (`e751a628`), and those of `ask -c` on 25 December 2026. The change after them, with which `llmd` refuses a changed place and tells why a model cannot be used, passed its own steps in the `fude-net` boot on both, that day too (`f0c657ee`). In a trial that day `ask` got answers from a real model on the Mac, on both. No real server on the internet was asked. Phase 12 part B, TLS: whom programs trust (NET12, NET13), who has the certificates (NET14, N2, F1), ring (T11) and TCP on `lo` (NET6). Its host tests pass, and its steps in the login and `fude-net` boots passed on x86 and aarch64 on 23 December 2026; no real website was contacted. The change to TCP on `lo` and `write_vectored` on a `TcpStream` were in those runs too. Phase 12 part A, the kernel's wall clock (X11, with changes to B3, B14, N10, A8, D7j, K-C1, K-R3, K-R4 and NET7): its host tests, its kernel tests and its steps in the boots passed on both architectures that day too (X11 says what has no check). Before that: phase 11 networking, milestones 1 to 5 (the owner's check against the internet is still open). Milestone 5: Rust's `std::net` over `netd` (T2, NET4), sockets that several threads share (NET6), the kernel's `stream_peek` (C6, L7, M7), and `nc` and `fetch` moved onto `std::net`. Its guest checks (`stdnet` in the login boot) and the kernel tests passed on x86 and aarch64 (`4ad9f760`), and again with KuraFS Stage 7 merged in (`aaa8a993`). Milestone 4 was merged into main that day: the tools `net`, `ifconfig`, `ping`, `host`, `nc` and `fetch`, rulings R2, R3, R5, R7 and R8 (NET5, NET8, NET10, D7j), Fude's `only net` (N2), the network card of the aarch64 machine (V5) and `netd` finding next hops itself (NET11). Its guest checks passed on x86 and on aarch64 with the card, before its fix wave and before NET11, and again on both with the milestone's final code (`9c132226`, 22 December 2026); each entry's status says what it covers. Milestones 1 to 3 (the `virtio-net` driver, `netd` and `dnsd`, §18, with the kernel's one-way streams, `stream_info` and `handle_info`, C6, C7, H9; NET9 for `dnsd`), with milestone 2's fix wave (Task 11) and milestone 3's (Task 10), and rulings R1, R4, R6 and R9. The guest checks of milestones 2 and 3 (`netcheck` and `dnscheck` in the login boot) passed; milestone 3's ran before its fix wave, whose program changes ran in no guest boot of milestone 3, by the owner's choice, and first ran in milestone 4's (NET9 says which paths have not). Networking has a documentation subsystem (`docs/subsystems/networking/`). Main's stabilisation S1–S3 and its KuraFS recovery documentation were merged in before milestone 3 closed. Before that: Kura Stage 6 merged into main (6F–6M; what it left is the Stage 6 plan's "Moved to Stage 7"; no guest suite ran on the merged tree, by the owner's choice), on top of Kura Stage 5 and shutdown. The local `run` profile starts graphical login. `run --console` and the normal boot checks use the console profile. Both use a single early boot module and a sealed `sys` volume. The desktop has a separate [release review](desktop-release.md).
 
 **Running the checks.** Host tests (the `crates/sumi-*` and xtask) run with `cargo test`, never `cargo test --workspace`. `cargo xtask test` runs them and then every ktest and boot in QEMU: since `2376f42` its boots run in parallel, at most 3 at once (`--jobs <n>`; `--jobs 1` runs them one after another), each reporting its time. The three host failures recorded on `cecb03fc` were `sumi-config`'s `consoles_fit_the_memory` and `desktop_is_optional_and_only_windowd_keeps_registration` (the K2 panel quota and scripted desktop floor), and xtask's `no_uid_gates` (N10; KuraFS stored record ownership). The housekeeping changes passed these checks and both standard per-architecture suites ([23 December evidence](engineering/networking/guest-network-checks.md#housekeeping-23-december-2026)). `cargo xtask test --all-arch` runs both targets and the additional architecture checks. `cargo xtask test --boots` runs the boots without the host tests. One ktest runs alone with `cargo xtask ktest <name>`, and `--repeat <n>` runs it n times in one boot, which is how the race tests named below were repeated.
 
@@ -2055,16 +2055,26 @@ no host test runs the lines of Kami's run loop that call `Views`. In a guest,
 `cargo xtask editor-check` opens "New View" in Edit with Return, and
 `applications-check` opens a second window with a click.
 
-A Kami window describes itself only when asked, and an app answers only for
-a window of which something is on the screen. If it is minimised, on another
-desktop or wholly behind others, or while the screen is locked or shows a
-question of the system, the answer is "not now". An app that is ready to end
-answers that the window is gone. If another window covers only a part of it,
-what is under that is told too. A description goes out one part at a time,
-as each is asked for. All parts are of the same moment. The app keeps one
-description at most, for at most two seconds from the first part, and forgets
-it at once when the window is hidden. A request leaves alone the input that
-waits (D7s) and what is dragged.
+A Kami window describes itself only when asked. An app answers for each of its
+windows on the desktop that is shown, also for one wholly behind others. It answers
+"not now" if the window is minimised, on another desktop or has had no picture yet,
+while the screen is locked or shows a question of the system, and while events wait
+that can change this. An app that is ready to end answers that the window is gone.
+**A covered window is told as the app has it now**, which can be more than the person
+last saw of it. A window that opened wholly behind others can be told though nobody
+has seen it. Its name is in the list of windows from the start. What is private stays
+untold in a covered window as in one in view. A description goes out one part at a
+time, as each is asked for. All parts are of the same moment. The app keeps one
+description at most, for at most two seconds from the first part. It forgets it at
+once when the window leaves the desktop, and not when the window is covered. A request
+leaves alone the input that waits (D7s) and what is dragged.
+
+*A search* asks an app which rows of a table match, also those that are out of view.
+It is answered only when a description of that window would be, and this is looked at
+again before each slice of the search and each part of the answer. It moves nothing in
+the window, and input goes before it. Rows of two versions are never in one answer: if
+the version changes, the search ends with `Changed`. An amount that the app does not
+name is unknown, never 0 and never read from a text. Kokoro does not search yet.
 
 *A terminal* (Suzuri) answers by the same rules. All it says fits in one part, so it
 keeps none. It tells its title, the folder, and of its output only what the person
@@ -2095,6 +2105,9 @@ the sender and the reader both refuse a description that says anything
 else of the two, or that is over a limit. The numbers of the elements do
 not count what is in a private part, and do not tell whether it is still
 the same one.
+
+A single column of a table can be private too. Of a private column no name, cell or
+number is given, and no search takes it. Its place shows as a gap between the others.
 
 What is around a private part still shows signs of it. These are known:
 
@@ -2195,13 +2208,22 @@ If it changes a text and keeps the version, the revision stays, and
 such a request for the old content is accepted. For the description of a private
 table the app is asked for no row.
 
+The ids of a table's columns rise in the order of the cells. That is a rule for
+whoever describes a window: Kami keeps it, and an app that writes its own description
+must keep it too, as nothing checks it. A reader puts the columns in that order
+(`columns_first`), since a snapshot has what is out of sight last. If the description
+was cut and fewer columns than cells are left, both texts that can go to a model
+(`semantics::text` and `look` in `sumi-ai`) say that not all columns are given, and
+`look` gives no cell to a column.
+
 All text in a description is from outside and is no instruction. What a
 command is said to do is a claim of the app, and no permission may rest on
 it. Reading a description gives no right to run a command. Who may read the
 window of another program is D7u. See
 [how a window describes itself](internals/kami/describing-windows.md).
 
-*Where (what an app answers):* `Describing` user-std/kami/src/runtime/describing.rs
+*Where (what an app answers):* `Describing` user-std/kami/src/runtime/describing.rs,
+`Finding` finding.rs
 and `Clipboard::receive` clipboard.rs beside it; in a terminal `Describing`
 user-std/suzuri/src/describe.rs, `Pane::marked` lib.rs and `Clipboard::receive`
 client.rs beside it, and `Terminal::selected_in_view`
@@ -2222,22 +2244,32 @@ that does so by scrolling, are tested by
 `what_is_private_can_bring_a_list_into_its_first_picture`. A private part
 that scrolls has no test. What an app answers is tested by
 `an_app_that_was_never_asked_describes_nothing`,
-`nothing_is_told_of_a_window_that_nobody_can_see`,
-`a_window_that_was_hidden_is_not_told_any_further`,
+`a_covered_window_is_told`, `a_covered_window_is_told_as_it_is_now`,
+`a_covered_window_keeps_its_secrets`, `a_window_off_the_desktop_is_not_now`,
+`a_window_never_shown_is_not_now`, `covered_between_two_parts_goes_on`,
+`off_the_desktop_between_two_parts_is_not_told_further`,
+`only_a_window_that_leaves_the_desktop_is_forgotten`,
 `a_closing_app_answers_gone`,
 `later_parts_are_of_the_same_description`,
 `the_parts_are_forgotten_after_two_seconds`,
 `a_request_for_a_description_does_not_touch_what_waits` and
 `a_request_for_a_description_does_not_touch_a_drag` (`kami`), on the host
-only: no test runs the lines of the run loop that pass a request on, and no
-guest has asked an app yet. What a terminal tells is tested in `suzuri`, on the
+only: no host test runs the lines of the run loop that pass a request on.
+In step 7 of `kokoro-check` (x86 and aarch64, 26 December 2026) Kokoro asked Print Shop, a Kami app,
+for what is selected. The check does not look at that answer. A search is tested by `find_moves_nothing_on_the_screen`,
+`input_goes_first_in_a_long_search`, `a_changed_table_does_not_mix`,
+`a_search_off_the_desktop_ends`, `two_and_a_half_seconds_are_told` and
+`a_private_column_is_no_column` (`kami`), and a private column in a description by
+`a_private_column_is_told_nowhere` (`sumi-ui`), all on the host only. What a terminal tells is tested in `suzuri`, on the
 host too, by `a_copy_is_always_what_is_shown_as_selected` for any output, use of the
 mouse and number of rows, `output_is_told_only_if_selected`,
 `only_what_is_still_selected_and_in_view_is_told`,
 `of_a_long_selection_nothing_is_told_after_other_output`,
 `letters_that_are_not_drawn_are_not_told`,
 `two_long_selections_have_two_revisions`,
-`a_window_that_nobody_can_see_is_not_told`,
+`a_covered_terminal_is_told`,
+`a_covered_terminal_tells_no_selection_that_output_has_changed`,
+`a_window_off_the_desktop_is_not_told`,
 `odd_letters_stay_inside_the_quotes`, `a_description_passes_the_check` and the others
 in `tests/selection/told.rs`. Of its run loop a test reads only the text
 (`the_loop_tells_what_the_desktop_last_said`). Long texts are tested by
@@ -2758,19 +2790,21 @@ the text of files that are built only for Sumi); `a_listing_decodes_back`,
 **tested**: no host test runs `Dispatch::list` or `Lease::windows`. In `kokoro-check`
 Kokoro got the list, when it opened and each time it came back to the front (D7u).
 
-**D7u. Only a sealed app with `reads_windows` gets the list of the windows, or a description of one, and only while its window is in front.**
-`appd` answers `Windows` and `Read` of a running copy that it started from the boot image and whose line
+**D7u. Only a sealed app with `reads_windows` gets the list of the windows, a description of one, or an answer to a search in one, and only while its window is in front.**
+`appd` answers `Windows`, `Read` and `Seek` of a running copy that it started from the boot image and whose line
 in `appd::system::APPS` has `reads_windows` (D7j). That is Kokoro alone. Every other program gets
 `Denied`, whatever is on the screen, and lives on. `appd` asks `ChildJob::system` for that before it
 does anything else for the request, and never a name, an id or a path.
 
 - **In front, each time.** `windowd` says whether the main window of the reader is the active one: when
-  it gives the list (D7m), before an app is asked, and before each part of a description goes out. Another
+  it gives the list (D7m), before an app is asked, and before each part of a description or of an answer goes out. Another
   window in front gives `NotNow`, and so do a dialog and a menu of the reader's own. Four refusals
   come before that question: `Gone` and `NotDescribed`, which no window in front would change, `Busy`, and
   `NoAnswer` for an app that owes eight answers. So a reader behind another window can learn from them
   that a window is closed, does not describe itself or does not answer. No app is asked then, and none of
   these requests counts towards the limit below.
+- **A window that others cover, also Kokoro's own panel, can be read.** "Not now" from an app means that the
+  window is off the desktop, or has no picture yet (D7h).
 - **Nothing goes out after a lock, or once the end of the session is prepared.** `appd` forgets what it
   holds as soon as it handles the message of `logind` for a lock, or its request for a logout or a
   shutdown. Until the screen is unlocked or the end is called off, each request gets `NotNow`. The two
@@ -2786,19 +2820,29 @@ does anything else for the request, and never a name, an id or a path.
 - **What an app does harms only the answer.** If its parts make no sense the answer is `Bad`, if it is silent
   for a second `NoAnswer`, and the app goes on. Of its own reasons only `Gone`, `NotDescribed` and
   `NotNow` go on to the reader. A text of the app can still say anything (D7h).
+- **A search in a table is a read.** `Seek` asks an app which rows of a table match, also those that are out of
+  view. All of the above and below holds for it as for `Read`, through the same code. Only an app that has
+  said `Finds` is asked, and any other gives `NotDescribed`. It has three seconds up to the first part of its
+  answer and then one for all others. `appd` checks that the answer makes sense in itself and fits the
+  question: not more rows than were asked for, all rows only for who asked for all, and no refusal of a
+  column that is not in the question. Else it is `Bad`. A refusal of the question itself is an answer and
+  goes on. What the app had no time to look at, and what is unknown, is said in the answer. That an answer is
+  true `appd` cannot know.
 - **An app that owes eight answers is not asked again.** Its windows give `NoAnswer` at once, until it
-  answers one of the questions or has gone. A hung app takes nothing from its channel, which holds 64
+  answers one of the questions or has gone. Looks and searches count together. A hung app takes nothing from its channel, which holds 64
   messages. If questions filled it, the first copy or paste after the app wakes would end the app, with
   all that is not saved: `appd` could not send its reply. One debt is no reason to leave an app out, as an
   app drops an answer when there is no room or no memory for it. It takes its questions in order, so its
-  next answer settles all older ones. If all eight are lost, the app cannot be read until it is started
+  next answer shows that no older one waits in its channel. If all eight are lost, the app cannot be read until it is started
   again.
-- **One description at a time,** for one reader and in memory only. It is kept for at most two seconds after
+- **One description or search at a time,** for one reader and in memory only. It is kept for at most two seconds after
   it is whole. Each part goes once and is forgotten then, and the rest after the last part, a refusal, a
-  lock, or the end of either program. A new request of the reader ends its old one. A question to an app
+  lock, or the end of either program. A new request of the reader ends its old one, so a search ends a read of
+  the same reader, and the other way round. A question to an app
   has a number that `appd` gives once, so a late answer fits no later question.
-- **Not more than 48 in ten seconds.** After that a request to read is `Busy` before any app is asked. So
-  a reader that asks without end takes about 3 % of an app's time. A list is not counted: no app is asked
+- **Not more than 48 in ten seconds.** After that a request to read or to search is `Busy` before any app is
+  asked. So a reader that asks for descriptions without end takes about 3 % of an app's time. A search can cost
+  an app more. A list is not counted: no app is asked
   for it.
 
 Nobody waits for an app: its answer is an event like others. For `windowd` `appd` waits 500 ms at most,
@@ -2832,10 +2876,13 @@ channel: `a_hung_app_gets_eight_questions_and_no_more`,
 `a_new_request_of_the_same_reader_replaces_the_old_one`, `a_second_read_is_busy`,
 `a_late_answer_goes_to_nobody`, `an_answer_that_comes_twice_changes_nothing`,
 `only_the_next_part_of_this_read_is_given`. The limit:
-`a_reader_in_a_loop_begins_48_reads_in_ten_seconds`, `a_person_does_not_reach_the_limit`. The calls to the
+`a_reader_in_a_loop_begins_48_reads_in_ten_seconds`, `a_person_does_not_reach_the_limit`. A search:
+`a_search_needs_the_same_right`, `a_search_counts_as_a_look`, `a_search_goes_on_part_by_part`,
+`a_search_ends_a_read_and_the_other_way_round`, `a_search_has_three_seconds`, `an_app_that_ends_is_gone`,
+`a_lock_forgets_what_was_found`, `an_answer_that_makes_no_sense_is_bad`, `more_rows_than_allowed_is_bad`. The calls to the
 system: `the_driver_asks_what_the_reads_want_to_know`.
 **tested** on the host. `clients.rs`, `desktop.rs`, `ending.rs` and `guest.rs` build only for Sumi, and
-six of these tests read their text. The graphical image has one program with this right, Kokoro. In its first
+six of these tests read their text. A search has run on the host only. The graphical image has one program with this right, Kokoro. In its first
 boots (`kokoro-check`, 25 December 2026) it opened, asked for the list and got `NotNow`:
 it had the keys before it had a picture, Kami said at once that the app is active, and only a window with a
 picture is in front here. Now an app hears that it is active only once its window is open, whether the keys
@@ -2850,8 +2897,11 @@ was before that: once for the list and once for a window in each time in front, 
 `the_list_and_the_window_each_have_one_more_look`,
 `no_second_look_takes_away_what_came_of_a_question`,
 `no_second_look_at_a_window_takes_away_what_came_of_a_question`). A step of a model with tools
-asks for the list too (AI6). Behind another window it waits for the next time in front, and in front it asks
-three times at most, a second apart (`a_desktop_that_is_never_ready_is_given_up`). On 25 December 2026 `kokoro-check` passed on x86
+asks for the list, for the window that was in front, or for the one that the model named (AI6). So which window is
+read can be the choice of a model that has read texts of other windows. `appd` cannot tell the two apart: for it
+Kokoro asks. The person's choice before Enter is what limits it. Behind another window a step waits for the next
+time in front. In front it asks three times at most after `NotNow` and twice after `Busy`, a second apart
+(`a_desktop_that_is_never_ready_is_given_up`, `forty_nine_looks_wait`). On 25 December 2026 `kokoro-check` passed on x86
 and aarch64: Kokoro read the terminal's window there, each time at the first look. So no guest has shown a second look.
 
 **D7w. A program that starts has 8 seconds to be ready, and they count only while the desktop is on the screen.**
@@ -6261,8 +6311,9 @@ second answer for a user came later that day. The steps `n54.out` to `n63.out` o
 them on both, with the code of `f0c657ee`. AI6 is from round 2: Kokoro's window, `user-std/kokoro`,
 which in a guest has read the terminal's window, and has asked `llmfake` one question (`kokoro-check`).
 *Tools* came to it on 26 December 2026: functions that a program offers, which a model can ask for in the middle
-of an answer with a *call*. Of these, one call of `windows` and its result ran
-in `kokoro-check` on x86 and aarch64 that day. The rest ran on the host only (AI6).
+of an answer with a *call*. Of these, two questions ran
+in `kokoro-check` on x86 and aarch64 that day: one with a call of `windows`, and one that also looks
+into a window. The rest ran on the host only (AI6).
 
 **AI1. `llmd` connects only to servers in `/etc/models.toml`.** A client names a model,
 and never an address. `llmd` looks at the file at each question and reads it again if its
@@ -6472,7 +6523,8 @@ boot repeats this. An `llmd` that crashes or hangs is **untested** in a guest.
 
 **AI6. Kokoro sends a question only when the person presses Enter or Ask, and only to the model that it named.
 With their words goes only what the window let them see before that press. A model with tools can then also get
-the names of the windows that the label counted, and nothing else of them.** Kokoro is the
+the names of the windows that the label counted, what is selected in the one in front, and what is in those that it
+asks for, and nothing of any other window.** Kokoro is the
 assistant with a window (`user-std/kokoro`). It is in the graphical
 boot image, where `appd` starts it with `/svc/llm` (AI3, D7j) and answers when it asks for the windows
 (D7u). **In a guest it has looked into the terminal's window, and asked nothing before the person did**
@@ -6512,7 +6564,7 @@ the earlier part of the conversation goes to another model. When the notice chan
 anew. **The labels need the same half second, also without a notice.** It begins when a label is new or
 says something else, and when they come whole into view. It also begins when something goes along behind
 the same labels that did not go before. After a look "2 selected" can be two others, and "2 window names"
-can be other titles. And as the windows share 64 KiB, a label that goes away can make room for more of
+or, for a model with tools, "5 windows" can be other windows. And as the windows share 64 KiB, a label that goes away can make room for more of
 another window. For this Kokoro compares what goes of each window, whatever the cause. If windows only go
 away, no time begins, as all that is left went along before too. If the labels scroll, the line that says
 how many there are stands for them.
@@ -6586,9 +6638,9 @@ an order weaker and is no guarantee, as it is a matter of the model whether it h
 still change how an answer is written, and in the trial of 25 December 2026 one of 38 did so. **So
 nothing that acts may depend on it.** An order can also make a model think until its limit, and then
 there is no answer. Today nothing else comes of it but a wrong answer, as `ask` only answers, and so does Kokoro
-for a model without tools. A model with tools can also be brought to ask for the names of the windows when the
-question does not need them. They go to the same model, and the person sees that as a step. No tool changes
-anything.
+for a model without tools. A text in one window can also bring a model with tools to look into another
+window when the question does not need it. What is there goes to the same model, and the person sees that as a step.
+No tool changes anything.
 Five forms before this one changed the text of others, and all five failed or spoilt code. [What was
 tried](engineering/assistant/model-checks.md#observations).
 *The limit:* signs that do not begin with `<`, such as `[INST]`, and those of a server that nobody has
@@ -6606,26 +6658,39 @@ model with tools starts a step, which only looks and changes nothing.
 
 **A model with `tools = true` gets no window with the question.** It gets the rules for its tools
 (`Tools::rules`) and their descriptions, the earlier turns and the words of the field. Then it gets only the
-results of its own calls. Kokoro offers one tool, `windows`, for which windows are open. All that is said above of a
+results of its own calls. Kokoro offers two tools: `windows`, for which windows are open, and `look`, for
+what is in one of them. All that is said above of a
 press, of the labels and of the look after Enter holds here too.
 
-- **Before Enter no window is read for it.** The label counts names only, and a press on it shows them. On a
+- **Before Enter no window is read for it.** The label counts the windows that the model can look into, and
+  the list of them, each with a box, is one press away. On a
   look Kokoro waits for the list of models before it reads a window, unless the model that it knew last had no
   tools. Then it reads at once. If the list cannot be had, it goes by the model that it knew last: one with tools
   gets no window read, and one without does. If it knew none, it reads as for a model without tools. *The limit:* if an
   administrator turns tools on while Kokoro is open, the next look can still read the windows that would have gone
   along, until the list of models is there. What it read is dropped, and is never shown or sent.
-- **What can go later** is the names that the label counted at Enter, and which of these windows is in front. A
-  window that the person took away or that opened since is in no result. Kokoro reads the list only if the model
-  asks for it, and only while Kokoro is in front. Else the step waits. If the desktop gives no list though Kokoro is in
-  front, the step asks three times at most and then tells the model that it could not look.
+- **What can go later** is of the windows that the label counted at Enter: their names, which of them is in front,
+  what is selected in that one, and what is in each one that the model asks for, as it is at that moment. This goes for
+  windows that others cover, and for terminals. Of a window that is minimised or on another desktop only the name can
+  go. A window that the person took away or that opened since has no name for the model, so it is in no list and
+  cannot be looked into. What a × took away stays away whichever model answers, until another window is in front, the one
+  that was in front is closed, or the person puts it back or begins a new conversation
+  (`all_windows_taken_out_stay_out_for_another_model`, `all_windows_stay_out_when_the_model_changes_later`,
+  `names_taken_out_stay_out_for_a_model_with_tools`, `one_window_comes_back_alone`). *The limit:* a window in front that is put
+  back alone goes with its contents if a model without tools then answers.
+  A window whose number now belongs to another app is not that window. Kokoro reads only if the
+  model asks for it, one window at a time, and only while Kokoro is in front. Else the step waits. If the desktop
+  says "not now" though Kokoro is in front, the step asks three times at most, and once more if it says that it
+  has read too much. Then the model hears why there is nothing. *The limit:* what `appd` lets Kokoro read (D7u) is
+  wider than the label. That a window that was taken out is not read is held by Kokoro alone.
 - **`Act::Ask` is the only act that sends,** also for each later request of a question.
 - **The person sees each step, and the very text for the model,** with `CODE` for the code. "This went to the model" means
   that `llmd` has taken the request with that text. It does not say that the text arrived: if the server cannot be
   reached after that, the sentence stands all the same. Until then the window says that the service has not said
   that it took it, as after a lost connection nobody knows.
 - **What was done is said by Sumi.** The line below the answer, such as "1 step. Nothing was changed.", comes from
-  the steps that ran, and never from the words of the model. What the model writes beside a call is no answer,
+  the steps that ran, and never from the words of the model. It names the apps of which the model was told more than
+  the names of their windows. What the model writes beside a call is no answer,
   also if the question ends there, and does not go along with a later question. Nor do results.
 - **A call is read strictly, and nothing is guessed** (`Request::read`). An unknown tool or argument, a key that stands
   twice, or a value of the wrong kind is refused, and the model is told why. A name in a call counts only if
@@ -6708,24 +6773,31 @@ For tools, (kokoro). What is read, and when: `with_tools_no_window_is_read_befor
 `an_app_opens_before_the_models_are_known`, `without_tools_all_is_as_before`. What goes: `enter_compares_the_names`,
 `a_window_taken_out_is_in_no_result`, `a_window_opened_after_enter_is_in_no_result`,
 `a_look_waits_until_kokoro_is_in_front`, `a_look_waits_while_the_panel_is_closed`,
-`a_desktop_that_is_never_ready_is_given_up`, `results_do_not_go_with_the_next_question`, `no_name_has_the_code`. What
-is said of it: `the_line_of_what_was_done_does_not_come_from_the_answer`,
+`a_desktop_that_is_never_ready_is_given_up`, `results_do_not_go_with_the_next_question`, `no_name_has_the_code`. Which
+windows it can look into: `the_label_counts_the_windows`, `a_window_without_its_box_cannot_be_looked_at`,
+`a_table_is_no_window`, `with_no_window_left_a_look_is_refused_too`, `a_covered_window_is_looked_at`,
+`a_terminal_tells_its_folder`, `these_files_with_nothing_selected`, `forty_nine_looks_wait`,
+`a_look_into_a_window_waits_for_the_front`, `a_box_during_the_answer_is_for_the_next_question`. What
+is said of it: `a_look_shows_the_very_text_that_went`, `debug_shows_no_window`, `the_line_of_what_was_done_does_not_come_from_the_answer`,
 `an_answer_that_ends_after_a_call_is_none`, `a_text_went_only_if_the_service_took_it`,
 `show_says_whether_the_text_went`, `a_step_that_did_not_run_does_not_say_that_it_did`. The end:
-`stop_ends_each_request`, `closing_ends_all_of_it`, `five_minutes_count_without_the_wait`. (sumi-ai) Calls and results:
+`stop_ends_each_request`, `stop_ends_a_look_into_a_window`, `closing_ends_all_of_it`, `five_minutes_count_without_the_wait`. (sumi-ai) Calls and results:
 `nothing_is_repaired`, `a_key_twice_is_refused`, `a_title_cannot_end_its_part`,
 `a_result_cannot_hold_a_servers_sign`, `every_call_has_a_result`, `random_pieces_always_end`,
 `the_eighth_request_is_the_last`, `a_call_after_the_last_step_is_told_once`, `a_call_as_text_is_never_in_text`. The code:
 `a_tag_that_could_become_the_code_is_known`, `the_code_never_gets_out_in_a_text`,
 `a_code_with_signs_between_does_not_go_back`, `a_call_with_the_code_is_not_run`, `a_result_cannot_hold_the_code`.
-(llmfake) `a_looking_question_goes_round` goes through `llmd`'s worker and back.
+(llmfake) `a_looking_question_goes_round` goes through `llmd`'s worker and back. (llmd)
+`the_model_of_a_new_run_disk_has_tools` reads the list of models of a new run disk.
 *Status* — **tested** on the host, with windows and models from a script. `cargo xtask kokoro-check` has run
 on emulated x86 and ARM (25 December 2026): there Kokoro opened from the desktop, showed what the terminal
 said of itself, looked again each time that it came to the front, and asked no model by itself. Then a question
 in its panel went to `llmfake`, and its answer was there at the next opening. That check does not look at what went
 along. In a guest a question to a real model is **untested**. The part with tools is **tested** on the host,
-and in the last step of `kokoro-check` on emulated x86 and ARM (26 December 2026), which looks at what went along: one
-call of `windows`, and its answer. **Stop**, a look that waits and the limits are **tested** on the host only.
+and in step 6 of `kokoro-check` on emulated x86 and ARM (26 December 2026), which looks at what went along: one
+call of `windows`, and its answer. It passed again that day together with step 7, with `windows` reading
+the window in front. That a model looks into a
+window is **tested** in step 7 on both, that day: into a terminal that another window covers. **Stop**, a look that waits and the limits are **tested** on the host only.
 
 **AI7. What `ask` keeps is private, and does not go elsewhere without a word.** For `ask -c` it keeps
 the last conversation of each terminal in `/tmp/ask-ID`, in memory, until the next `ask` there or the

@@ -3,7 +3,7 @@
 Design, 26 December 2026, on `53b9b313`. The owner approved its decisions. It extends the [assistant design](2026-12-23-assistant-design.md) (§4) and replaces what
 that says about sending windows with the question, for models that can call tools.
 **[checked]** was read in the code of that commit. **[tried]** was seen in the trial with the real model. **[proposal]** is not built and not tried.
-**[as built]** is a sentence added after the first merge (K1), where the code decided something else or something more. The rest of the text is the design as approved,
+**[as built]** is a sentence added with K1 and K2, where the code decided something else or something more. The rest of the text is the design as approved,
 and most of it is not built yet: §12 has the merges. The [plan](../plans/2026-12-26-kokoro-tools-first.md) has the tasks of K1 to K4.
 
 **In short.** The question goes out with a short list of tools and without the contents of any window. The model calls a tool, a program of Sumi runs it, the result
@@ -110,7 +110,7 @@ answer, as in the picture of §12, and the steps above it. A step that was refus
 | What ran | The line |
 |---|---|
 | nothing | "Nothing was looked up or changed." |
-| only reading | "3 steps: Print Shop. Nothing was changed." |
+| only reading | "3 steps: Print Shop. Nothing was changed." **[as built]** It names each app of which the model was told more than names. |
 | `save`, still open | "Nothing is saved yet." |
 | `save`, after the press | "Saved in documents." |
 | `save`, after **Don't** or a failure | "Nothing was saved." |
@@ -123,12 +123,17 @@ and would sometimes be wrong about a true sentence.
 
 - **Kokoro may read any window that is open on this desktop** without asking each time. Before Enter the field shows `5 windows ×` and the model's computer. A click
   lists the windows; each can be taken out, × takes out all. A window that opens after Enter is not in this question.
-  **[as built]** With K1 a model can get only names, so the label is `5 window names ×`, and × takes them all out at once.
+  **[as built]** In the panel a click on the label's words opens the list. In the window form it takes all out, as with the other labels there, and **Show** opens the list.
+  The choice is made anew when another window is in front. One taken out during an answer stays in for that question, and the list then says "For your next question".
+  The label also counts minimised windows and those on other desktops. Only their names can go.
 - **Covered windows too**, because their names are in the label. Today a wholly covered window answers `NotNow` [checked]. An app hears whether its window is covered or
   off the desktop [checked], so Kami tells a covered window and refuses a minimised one, one on another desktop, and all of them behind the lock. No new message is
-  needed.
+  needed. **[as built]** What is told is the window as the app has it now. The person may not have seen that yet, or never, if the window opened behind others.
 - **"What is shown is what goes" becomes: what the label names is all that may go, and each step shows what went.** The contents were not seen before Enter. That is the
   price. In return a question about the weather sends no window at all; today it sends the one in front.
+- **[as built]** `windows` also reads the window that was in front, to say what is selected there. If that window says "not now" three times, the list goes without it. `look` reads the window
+  again, and each of the two counts towards the 48. After `Busy` a step tries once more.
+- **[as built]** For a name that is not in the label the model hears that it was not given, or that it is a table. It does not get the names that would fit.
 - `look` gives the texts, the selected rows, and for each table its columns, the number of rows and the rows in view. It is text from outside: in quotes, between
   `From outside K7QD:` and its end, with signs of the server taken apart, as today.
 - Only Kokoro may read, only while it is in front, 48 looks in 10 s, one at a time. Password fields and private parts are never told. All of that stays (D7u, D7h).

@@ -48,7 +48,7 @@ and the commands. `contents` has the elements. Printing the `Text` gives both.
 
 ## Example
 
-A test (`the_text_of_a_window`) holds this output. The three lines of
+A test (`the_text_of_a_window`) holds this output. The lines of
 its table have the form that [Kami's `Table`](../../developers/kami/table.md#what-a-reader-is-told)
 gives.
 
@@ -63,7 +63,9 @@ commands:
   "rename" "Rename": changes, cannot be undone, needs text "name", not possible now. "Gives the order another name."
 contents:
   table "Orders", 5000 rows, row 3 shown
-    column "Date", sorted down
+    column "Order", sorted down
+    column "Customer"
+    column "Total"
     row 3 of 5000, "order" "1042", type "text/x-order", selected, cells "1042" | "North Paper" | "€ 120.00"
   field "Name", required, empty
   password field "Password", content never told
@@ -227,6 +229,9 @@ The order of the lines is not the order on the screen. Within each element, what
 screen comes first and what is out of sight last. Nothing says what is beside or above
 something else. The places are in the snapshot, and not in this text. So are the keys that the
 app gave to rows, drawn parts and selected items.
+The columns of a table are the exception: they always come first in it, in the order of the cells. If the
+description was cut and has some of the columns, but fewer than a row has cells, a line under the table says
+`(not all columns are given, so nobody knows which cell is in which)`.
 
 ### Out of sight
 

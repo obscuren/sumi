@@ -2,13 +2,14 @@
 //! and the output that is selected. A terminal often shows private things, so of all else it says
 //! only that it is not told.
 //!
-//! When it answers is as in Kami (`runtime/describing.rs`): never unasked, and only while a person
-//! can see the window. All it says fits in one part, so nothing is kept for a later question.
+//! When it answers is as in Kami (`runtime/describing.rs`): never unasked, and only while the window is on
+//! the desktop, also if others cover it. All it says fits in one part, so nothing is kept for a later question.
 use std::hash::{BuildHasher, DefaultHasher, Hash, Hasher, RandomState};
 use sumi_exchange::{
     semantics::{Bounds, Node, Role, Snapshot, Subject, Surface, Thing},
     wire::{Message, ReadError},
 };
+use sumi_proto::window::OFF_DESK;
 use sumi_term::screen::InView;
 
 const WINDOW: u64 = 1;
@@ -33,10 +34,17 @@ pub struct Shown {
     pub surface: Surface,
     /// Width and height. There is none before the first `Configure`.
     pub size: Option<(u32, u32)>,
-    /// Some of it is on screen. Not if it is behind other windows or the screen is locked.
-    pub visible: bool,
+    /// It is on the desktop that is shown, also if other windows cover it. Not if it is minimised or on
+    /// another desktop, and not while the screen is locked or shows a question of the system.
+    pub on_desk: bool,
     /// The terminal is ready to end, and nobody looks at it any more.
     pub ending: bool,
+}
+impl Shown {
+    /// `Activity::main_visibility`. Before the first picture there is none.
+    pub fn heard(&mut self, visibility: u8) {
+        self.on_desk = visibility != OFF_DESK
+    }
 }
 
 #[derive(Default)]
@@ -80,7 +88,7 @@ impl Describing {
         if asked.window != window.surface.window || window.ending {
             return Err(ReadError::Gone);
         }
-        let size = window.size.filter(|_| window.visible);
+        let size = window.size.filter(|_| window.on_desk);
         let size = size.ok_or(ReadError::NotNow)?;
         if asked.part != 0 {
             return Err(ReadError::NoAnswer);

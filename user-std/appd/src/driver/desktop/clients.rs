@@ -346,10 +346,14 @@ impl Clients {
             c.move_support = true;
             return None;
         }
-        // The same for a description of its windows. It is said once, at the start, so this comes before
+        // The same for a description of its windows and a search in them. It is said once, at the start, so this comes before
         // the branch below: an app that starts while the screen is locked can be read later too.
         if m == Clip::Describes {
             self.reads.describes(peer);
+            return None;
+        }
+        if m == Clip::Finds {
+            self.reads.finds(peer);
             return None;
         }
         let terminal = c.terminal;

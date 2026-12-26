@@ -394,3 +394,58 @@ fn any_window_with_any_mistake_is_described_and_keeps_its_secrets() {
     // It did meet what it is about.
     assert!(subjects > 150 && hidden > 600, "{subjects} {hidden}");
 }
+#[test]
+fn a_wrong_amount_is_logged() {
+    use crate::table::{Amount, Picked, RowData, Rows, Version};
+    struct Orders(Version);
+    impl Rows for Orders {
+        fn len(&self) -> usize {
+            0
+        }
+        fn version(&self) -> Version {
+            self.0
+        }
+        fn key(&self, _: usize) -> u64 {
+            1
+        }
+        fn row(&self, _: usize) -> RowData {
+            RowData::default()
+        }
+    }
+    let rows = Rc::new(Orders(Version::new()));
+    let mut scene = Scene::new(move |_| {
+        let column = |key, name: &str, digits, unit: &str, private| TableColumn {
+            amount: Some(Amount::Number {
+                digits,
+                unit: unit.into(),
+            }),
+            private,
+            ..TableColumn::new(key, name)
+        };
+        let columns = vec![
+            column(1, "Order", 0, "", false),
+            column(2, "Total", 2, "€", false),
+            column(3, "Cost", 2, "€", true),
+        ];
+        let picked = State::new(Picked::default());
+        Table::new(columns, rows.clone(), picked.binding()).label("Orders")
+    });
+    scene.update(300, 200, 1).unwrap();
+    let window = Surface {
+        session: 1,
+        generation: 1,
+        window: 1,
+    };
+    for _ in 0..2 {
+        let said = scene.describe(window).unwrap();
+        assert!(
+            said.nodes
+                .iter()
+                .any(|n| n.label == "Total" && n.worth.is_none())
+        );
+    }
+    let [mistake] = &scene.logged[..] else {
+        panic!("{:?}", scene.logged)
+    };
+    assert!(mistake.contains("column \"Total\" in"), "{mistake}");
+}

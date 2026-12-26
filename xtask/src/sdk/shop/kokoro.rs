@@ -6,8 +6,8 @@
 //! shell reads it there. A sealed app has no other way to say something: it cannot export an action, and
 //! it has no log and no file.
 use super::{
-    Act, Added, As, Colour, Corner, DARK, Do, LIMIT, Look, SMALL, See, acceptance, boot, click,
-    close, drag, key, keys, log, pause, shots, steps, tidy, words,
+    Act, Added, As, Colour, Corner, DARK, Do, LIMIT, Look, PAPER, SMALL, See, acceptance, boot,
+    click, close, drag, key, keys, log, pause, shots, steps, tidy, words,
 };
 use crate::{
     guest::Guest,
@@ -77,16 +77,25 @@ const CALLS: &str = "cat /sys/share/test/calls.toml | sudo tee /etc/models.toml 
                      && /sys/share/test/signal 370 270\n";
 /// What the person asks that model. `llmfake` knows the words.
 const CALL: &str = "call windows";
-/// Typed after the answer. Kokoro said that it gives names only, and that one step was done. The question went
-/// without them, and the second request has the names of both windows, but nothing of what the terminal
-/// shows: `signal` stands there several times.
+/// Typed after the answer. Kokoro said into how many windows the model can look, and that one step was done.
+/// The question went without them, and the second request has the names of both windows, but nothing of what
+/// the terminal shows: `signal` stands there several times.
 const LOOKED: &str = "\
     until grep '1 step. Nothing was changed.' /tmp/asked/shown; do sleep 1; done; \
-    grep 'calls on this computer.*2 window names' /tmp/asked/shown && \
+    grep 'calls on this computer.*2 windows' /tmp/asked/shown && \
     test ! -e /tmp/asked/5 && \
     ! grep Suzuri /tmp/asked/3 && ! grep 'Print Shop' /tmp/asked/3 && \
     grep 'Print Shop' /tmp/asked/4 && grep 'Suzuri.*/sys' /tmp/asked/4 && \
     ! grep signal /tmp/asked/4 && /sys/share/test/signal 380 280\n";
+/// What the person asks after that, with Print Shop over the whole screen.
+const LOOK: &str = "call look Suzuri";
+/// Typed after that answer, into the terminal that nobody saw at the question. The model heard which windows there
+/// are, then looked into this one, and got its folder. What stands in it is told only where it is selected.
+const SAW: &str = "\
+    until grep '2 steps: Suzuri. Nothing was changed.' /tmp/asked/shown; do sleep 1; done; \
+    test ! -e /tmp/asked/8 && ! grep 'open: ' /tmp/asked/6 && \
+    grep 'open: \"folder\" \"/sys\"' /tmp/asked/7 && \
+    ! grep signal /tmp/asked/7 && /sys/share/test/signal 390 290\n";
 
 /// [`MODELS`] with the other default.
 fn calls_chosen() -> String {
@@ -306,6 +315,7 @@ fn walk() -> Vec<Act> {
     acts.extend(terminal_at_once());
     acts.extend(question());
     acts.extend(looks_up());
+    acts.extend(looks_into());
     acts
 }
 
@@ -376,7 +386,8 @@ fn question() -> Vec<Act> {
 }
 
 /// The person asks a model with tools, in the panel, with Print Shop and the terminal open. The model asks
-/// which windows there are, and Kokoro sends their names and asks again.
+/// which windows there are, and Kokoro sends their names and asks again. After that the model
+/// [looks into one](looks_into).
 fn looks_up() -> Vec<Act> {
     let place = &SMALL;
     let at = |point| place.point(point);
@@ -427,8 +438,8 @@ fn looks_up() -> Vec<Act> {
         ),
         key("sendkey ret"),
         log(TALK),
-        llmfake("answered a call, 1 tools, 0 results"),
-        llmfake("answered a result, 1 tools, 1 results"),
+        llmfake("answered a call, 2 tools, 0 results"),
+        llmfake("answered a result, 2 tools, 1 results"),
         pause(REST),
         See("looked-up", vec![Colour(at((10, 200)), SHEET)]),
         // The answer is over, so this closes.
@@ -440,6 +451,57 @@ fn looks_up() -> Vec<Act> {
         pause(REST),
         Do(Step::Type(LOOKED)),
         log("size=380x280 serial=1"),
+        log("retired launch"),
+    ]
+}
+
+/// Print Shop covers all of the terminal, and the model looks into the terminal. The windows that are open get
+/// another size while the panel is there, so their numbers in the log are not known.
+fn looks_into() -> Vec<Act> {
+    let place = &SMALL;
+    let at = |point| place.point(point);
+    let llmfake = |text| {
+        Do(Step::Await {
+            tag: "llmfake",
+            text,
+        })
+    };
+    vec![
+        pause(REST),
+        key("sendkey meta_l-tab"),
+        // Where the terminal was.
+        See("shop-front", vec![Colour((300, 130), PAPER)]),
+        pause(REST),
+        key("sendkey meta_l-up"),
+        log("size=1272x738 serial="),
+        // The same place in the larger window.
+        See("before-look", vec![Colour(at((304, 158)), PAPER)]),
+        pause(REST),
+        key("sendkey meta_l-spc"),
+        // The model is the one of the question before, so there is no line above the field.
+        log(RUNNER),
+        pause(2 * REST),
+        Do(Step::Type(LOOK)),
+        pause(REST),
+        See("look-asked", vec![Colour(at((10, 32)), SHEET)]),
+        key("sendkey ret"),
+        log(TALK),
+        // No answer before had so many results.
+        llmfake("answered a call, 2 tools, 1 results"),
+        llmfake("answered a result, 2 tools, 2 results"),
+        pause(REST),
+        See("looked-into", vec![Colour(at((10, 200)), SHEET)]),
+        key("sendkey esc"),
+        See(
+            "look-closed",
+            vec![As("before-look", at((10, 60)), (60, 100))],
+        ),
+        pause(REST),
+        key("sendkey meta_l-tab"),
+        See("terminal-fifth", vec![place.terminal()]),
+        pause(REST),
+        Do(Step::Type(SAW)),
+        log("size=390x290 serial=1"),
         log("retired launch"),
     ]
 }
@@ -592,7 +654,7 @@ mod tests {
             ),
             (
                 include_str!("../../../../user-std/kokoro/src/shown.rs"),
-                " window name",
+                "label(names.len(), \"window\")",
             ),
             (
                 include_str!("../../../../user-std/kokoro/src/steps.rs"),
@@ -605,6 +667,15 @@ mod tests {
             (
                 include_str!("../../../../apps/Shop/src/lib.rs"),
                 "const NAME: &str = \"Print Shop\";",
+            ),
+            // What a look into the terminal says.
+            (
+                include_str!("../../../../user-std/suzuri/src/describe.rs"),
+                "kind: \"folder\".into(),",
+            ),
+            (
+                include_str!("../../../../user-std/sumi-exchange/src/semantics/text.rs"),
+                "head.ours(\"open: \")",
             ),
         ] {
             assert!(source.contains(line), "{line}");
@@ -658,9 +729,17 @@ mod tests {
             gone(),
             frame("1280x87"),
             frame("1280x222"),
-            "75.100  llmfake  llmfake: answered a call, 1 tools, 0 results".to_string(),
-            "75.300  llmfake  llmfake: answered a result, 1 tools, 1 results".to_string(),
+            "75.100  llmfake  llmfake: answered a call, 2 tools, 0 results".to_string(),
+            "75.300  llmfake  llmfake: answered a result, 2 tools, 1 results".to_string(),
             frame("380x280"),
+            gone(),
+            // The third size of a window that is open. The panel gave it two.
+            frame("1272x738").replace("serial=1", "serial=5"),
+            frame("1280x65").replace("serial=1", "serial=25"),
+            frame("1280x222").replace("serial=1", "serial=26"),
+            "85.100  llmfake  llmfake: answered a call, 2 tools, 1 results".to_string(),
+            "85.300  llmfake  llmfake: answered a result, 2 tools, 2 results".to_string(),
+            frame("390x290"),
             gone(),
         ];
         let all: Vec<_> = lines.iter().map(String::as_str).collect();
@@ -781,6 +860,8 @@ mod tests {
             CALLS,
             CALL,
             LOOKED,
+            LOOK,
+            SAW,
         ] = typed[..]
         else {
             panic!("{typed:?}")
@@ -798,9 +879,9 @@ mod tests {
         assert!(OPENED[1].contains("asked/shown") && AGAIN[1].contains("/tmp/asked/shown"));
         assert!(before.contains("test ! -e /tmp/asked/1 && /sys/share/test/signal"));
         assert!(ASKED.starts_with("test ! -e /tmp/asked/1 && ask hello && test -e /tmp/asked/1 "));
-        // One Return is for the menu of Kokoro, and two ask.
+        // One Return is for the menu of Kokoro, and three ask.
         let returns = |act: &Act| matches!(act, Do(Step::Monitor("sendkey ret")));
-        assert_eq!(walk().iter().filter(|act| returns(act)).count(), 3);
+        assert_eq!(walk().iter().filter(|act| returns(act)).count(), 4);
     }
 
     /// The first request has no window in it, and the second one has their names and nothing else. What must
@@ -809,7 +890,7 @@ mod tests {
     fn what_the_model_looked_up_holds_names_only() {
         for part in [
             "until grep '1 step. Nothing was changed.' /tmp/asked/shown; do sleep 1; done; ",
-            "grep 'calls on this computer.*2 window names' /tmp/asked/shown && ",
+            "grep 'calls on this computer.*2 windows' /tmp/asked/shown && ",
             "test ! -e /tmp/asked/5 && ",
             "! grep Suzuri /tmp/asked/3 && ! grep 'Print Shop' /tmp/asked/3 && ",
             "grep 'Print Shop' /tmp/asked/4 && grep 'Suzuri.*/sys' /tmp/asked/4 && ",

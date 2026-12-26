@@ -60,7 +60,7 @@ pub fn about_windows(m: &sumi_exchange::wire::Message) -> bool {
     use sumi_exchange::wire::Message::*;
     matches!(
         m,
-        Describe(..) | WindowRows(..) | ReadPart(..) | ReadFailed(..)
+        Describe(..) | Find(..) | WindowRows(..) | ReadPart(..) | SeekPart(..) | ReadFailed(..)
     )
 }
 
@@ -103,7 +103,9 @@ mod state {
     pub(super) fn sends_reading(m: &Message) -> Result<()> {
         use Message::*;
         match m {
-            Described(..) | ReadFailed(..) | Windows(..) | Read(..) => Ok(()),
+            Described(..) | Found(..) | ReadFailed(..) | Windows(..) | Read(..) | Seek(..) => {
+                Ok(())
+            }
             _ => Err(Error::Invalid),
         }
     }
@@ -384,6 +386,10 @@ mod guest {
         /// receive with [`message`](Self::message) from then on.
         pub fn enable_describing(&self) -> Result<()> {
             channel::send(self.handle(), &Message::Describes)
+        }
+        /// The same for a search in the tables of its windows, see [`find`](sumi_exchange::find).
+        pub fn enable_finding(&self) -> Result<()> {
+            channel::send(self.handle(), &Message::Finds)
         }
         /// Send what belongs to the reading of windows, and nothing else.
         pub fn send_reading(&self, m: &Message) -> Result<()> {
@@ -683,6 +689,12 @@ mod tests {
             Err(Error::Stale)
         );
     }
+    fn query() -> sumi_exchange::find::Query {
+        sumi_exchange::find::Query {
+            table: 3,
+            ..Default::default()
+        }
+    }
     #[test]
     fn the_reading_of_windows_does_not_touch_the_clipboard() {
         use sumi_exchange::wire::{ReadError, WindowRow};
@@ -697,13 +709,23 @@ mod tests {
             Describe(9, 7, 0),
             WindowRows(9, vec![row]),
             ReadPart(9, vec![1]),
+            Find(9, 7, 0, query()),
+            SeekPart(9, vec![1]),
             ReadFailed(9, ReadError::Gone),
         ] {
             assert!(about_windows(&m));
             assert_eq!(s.receive(m, Some(1), |_| panic!()), Ok((Event::Idle, None)));
         }
         // What only the broker gets is still an error here.
-        for m in [Describes, Described(9, vec![1]), Windows(9), Read(9, 7, 0)] {
+        for m in [
+            Describes,
+            Described(9, vec![1]),
+            Windows(9),
+            Read(9, 7, 0),
+            Finds,
+            Found(9, vec![1]),
+            Seek(9, 7, 0, query()),
+        ] {
             assert!(!about_windows(&m));
             assert_eq!(s.receive(m, Some(1), |_| panic!()), Err(Error::Invalid));
         }
@@ -727,6 +749,8 @@ mod tests {
             ReadFailed(9, ReadError::Gone),
             Windows(9),
             Read(9, 7, 0),
+            Found(9, vec![1]),
+            Seek(9, 7, 0, query()),
         ] {
             assert_eq!(state::sends_reading(&m), Ok(()), "{m:?}");
         }
@@ -745,8 +769,11 @@ mod tests {
             Published(9),
             MoveSupport,
             Describes,
+            Finds,
             // What only the broker sends.
             Describe(9, 7, 0),
+            Find(9, 7, 0, query()),
+            SeekPart(9, vec![1]),
             WindowRows(9, vec![]),
             ReadPart(9, vec![1]),
         ] {

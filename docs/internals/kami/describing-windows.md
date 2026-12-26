@@ -17,6 +17,8 @@ sources:
   - user-std/kami/src/runtime/clipboard/tests.rs
   - user-std/kami/src/runtime/describing.rs
   - user-std/kami/src/runtime/describing/tests.rs
+  - user-std/kami/src/runtime/finding.rs
+  - user-std/kami/src/runtime/finding/tests.rs
   - user-std/kami/src/runtime/draw.rs
   - user-std/kami/src/runtime/reading.rs
   - user-std/kami/src/runtime/strip.rs
@@ -24,6 +26,7 @@ sources:
   - user-std/kami/tests/views.rs
   - user-std/sumi-ui/src/scrollbar.rs
   - user-std/sumi-ui/src/semantics.rs
+  - user-std/sumi-ui/src/semantics/search.rs
   - user-std/sumi-ui/src/semantics/tests/field.rs
   - user-std/sumi-ui/src/semantics/tests/flow.rs
   - user-std/sumi-ui/src/semantics/tests/table.rs
@@ -38,6 +41,8 @@ sources:
   - user-std/sumi-exchange/src/semantics/parts.rs
   - user-std/sumi-exchange/src/semantics/text.rs
   - user-std/sumi-exchange/src/semantics/tests.rs
+  - user-std/sumi-exchange/src/find.rs
+  - user-std/sumi-exchange/src/find/engine.rs
   - user-std/sumi-exchange/src/wire.rs
   - user-std/sumi/src/clipboard.rs
   - user-std/appd/src/exchange.rs
@@ -80,8 +85,8 @@ tables holds for Kami's `Table`, which is `Kind::Table` in `sumi-ui`.
 reader, asks the app, checks what comes and passes it on. For the list of the windows it asks `windowd`
 ([D7m](../../invariants.md)). A Kami app has the side that asks too, `Reader`. **Only Kokoro gets an answer.**
 Any other app gets `Denied`. [How a program reads another window](../desktop/reading-a-window.md) follows a
-question through all of this. In a guest Kokoro has read the terminal's window (`kokoro-check`), and no Kami app
-has been asked for a description yet.
+question through all of this. In a guest Kokoro has read the terminal's window (`kokoro-check`). There it also asked
+Print Shop, a Kami app, and the check does not look at that answer.
 `appd` has an older path between two programs (`Route` in `exchange.rs`), and only its boot tests use it.
 
 **Suzuri answers too.** The terminal window does not use Kami, so it has a small `Describing` of its own
@@ -446,28 +451,45 @@ kept.
 | Answer | Reason |
 | --- | --- |
 | `Gone` | The app has no such window, or it is closed, or the app is ready to end |
-| `NotNow` | Nothing of the window is on the screen, or it has no size yet, or the main window still waits for the document that the app was opened with |
+| `NotNow` | The window is not on the desktop that is shown, or it has no size or no picture yet, or the main window still waits for the document that the app was opened with |
 | `NotDescribed` | The window cannot be laid out or described |
 | `NoAnswer` | This part is not kept: two seconds are over, the serial or the window is another one, or there is no such part |
 
 After each of these nothing is kept.
 
-**Only a window that a person can see, at least in part.** `windowd` tells each window whether any
-of it is on the screen (`Activity`). It says no if the window is minimised, on another desktop or
-wholly behind others, and for all windows while the screen is locked or a question of the system has
-it. The app looks at this again for each part, and forgets the description as soon as it hears that
-the window is hidden (`Describing::hidden`), also if the window comes back at once. A window beside
-the main one can have events that the app has not read yet. One of them can say "hidden", so it does
-not count as visible until they are read. This has a price: if the window of the reader wholly
-covers another one, that one cannot be read.
+**Only a window on the desktop that is shown.** `windowd` tells each window how it stands (`Activity`), from its
+first picture on:
 
-The answer of `windowd` is a yes or no for the whole window (`Layers::visible`). If another window
-covers a part, what is under it is told too. "In view" in this chapter means not scrolled away or cut
-off.
+| `main_visibility` | When | Is it told? |
+| --- | --- | --- |
+| `VISIBLE` | Some of it is on the screen | Yes |
+| `OBSCURED` | It is on this desktop, wholly behind others | Yes |
+| `OFF_DESK` | It is minimised or on another desktop. All windows, while the screen is locked or a question of the system has it | No |
 
-An app can only go by what it has heard. A message that the window is hidden can still be on its way
-when it answers. So whoever passes a part on has to look once more. That is for `appd`, and is not
-built yet.
+The app looks at this again for each part, and forgets the description as soon as it hears `OFF_DESK`
+(`Describing::hidden`), also if the window comes back at once. A window beside the main one can have events that
+the app has not read yet. One of them can say `OFF_DESK`, so it does not count as on the desktop until they are
+read.
+
+A covered window is told because the reader often covers it itself, and the person can bring it to the front at
+any time. For input it counts as hidden all the same: `scene.cancel()` ends a press and closes a menu at
+`OBSCURED` too. "In view" in this chapter means not scrolled away or cut off, whatever lies over the window.
+
+**A covered window is told as it is now, not as in its last picture.** `windowd` refuses its pictures, but its
+app goes on: it hears of a new size, and each turn of its loop brings the layout up to date (`draw`), as does
+each request (`Scene::update`). So texts, rows and places fit together and are those of the moment. The person may
+not have seen them yet. Two things go by pictures all the same. A list that came while the window was
+covered has been in no picture, so it does not become the subject by itself. And Suzuri tells a selection only
+if the same text still stands there, which it compares with the output of the moment.
+
+**A window that opened wholly behind others is told too**, as in a restored session. `windowd` has taken its first
+picture, so it stands on the desktop as `OBSCURED`, though nobody has seen it. Its name is in the list of windows, and
+whoever asks shows that name first.
+
+An app can only go by what it has heard. A message that the window has left the desktop can still be on its way
+when it answers. So before each part goes out, `appd` asks once more whether the reader is in front and nothing is
+locked, see [Reading a window](../desktop/reading-a-window.md). It does not ask whether the window itself was
+minimised in that moment.
 
 **A request changes nothing for the person.** The window is brought up to date first, as before each
 input, and what that makes is still painted. A request does not wait for input that waits, such as
@@ -476,6 +498,39 @@ the paste. It is sorted out before anything of the clipboard is looked at (`Clip
 it does not end a drag.
 
 If there is no room in the channel for an answer, it is dropped, and the app goes on.
+
+### How a table is searched
+
+A description of a table has the rows in view. For all others `appd` can ask with `Find`, if the app has said
+`Finds` at its start. The app answers with `Found`, part by part like a description, and only when it would
+describe the window at that moment. `Finding` in `user-std/kami/src/runtime/finding.rs` does this.
+
+**The problem is time.** To describe a window is one piece of work. To look at 20,000 rows can take longer than a
+person waits for a letter that they typed. So a search is done in slices:
+
+1. The loop takes input, events and messages first. Only when it would wait, it gives the search a slice.
+2. The slice looks whether the window is still on the desktop and the table still the same.
+3. It looks at one row after the other, and reads the clock after each. After 4 ms it stops. So it is late by one row at
+   most, however long the app takes for one.
+4. After 2.5 seconds in all the search ends with what it has. The answer then says that it is not complete, and has no
+   largest row and no sum.
+
+**The rows are those from when the search began.** The app gives a table its rows in an `Rc` and never changes them
+there. `Searched` holds that `Rc`, so it cannot meet a row twice after the person sorted. But if the
+[version](#the-revision) is another one, the rows say something else now, and an answer would be about rows that are
+gone. Then the search ends with `Changed`, and the reader can ask again.
+
+**There is one search at a time.** A new one ends the old one, which gets `NoAnswer`. Each question has exactly one
+answer, as `appd` counts those that an app owes. When the window leaves the desktop, the search ends with `NotNow`, and
+a part that was made and has not gone out yet is not sent (`Finding::hidden`).
+
+**A private column** is left out where the description is made and where the search begins, by the same function
+(`Table::told`). The columns after it take the next numbers, so no number is missing. What cannot be left
+out is its place: the others have true `bounds`, and there is a gap between them. False ones would send a click to the wrong
+place.
+
+The search itself is `Engine` in `user-std/sumi-exchange/src/find/engine.rs`. It knows nothing of windows. Text is never read as a
+number: only the app can say what a cell is worth (`Rows::amount`), and what it does not say is counted as unknown.
 
 ### Texts
 
@@ -553,8 +608,12 @@ in the description would change as they do on the screen, and the revision would
 | For the description of a private table the app is asked for no row | `Collector::children`, `Tree::tells` | `a_table_takes_part_in_this_like_a_list` |
 | A list that nobody saw is not the subject, unless it had the focus | `Tree::was_shown`, `selected_in`, `draw` | `a_list_that_was_never_seen_is_not_this`, `a_list_in_a_picture_that_nobody_saw_is_not_this`, `what_becomes_of_a_picture_decides_whether_its_lists_were_seen`, `scrolling_sizes_and_private_parts_do_not_change_this`, `a_page_that_comes_back_was_not_seen_yet`, `a_list_that_moves_into_another_container_was_not_seen_yet` |
 | Nothing is described unasked | `Describing::answer` is the only way out | `an_app_that_was_never_asked_describes_nothing`, `nothing_is_described_unasked` |
-| Of a window that nobody can see nothing is told, nor the rest of what was asked before | `Describing::part`, `Describing::hidden`, `Shown::new` | `nothing_is_told_of_a_window_that_nobody_can_see`, `a_window_that_was_hidden_is_not_told_any_further`, `a_window_with_unread_events_does_not_count_as_visible` |
+| Of a window that is off the desktop nothing is told, nor the rest of what was asked before. A covered one is told | `Describing::part`, `Describing::hidden`, `Shown::new` | `a_window_off_the_desktop_is_not_now`, `off_the_desktop_between_two_parts_is_not_told_further`, `a_window_with_unread_events_does_not_count_as_on_the_desktop`, `a_covered_window_is_told`, `covered_between_two_parts_goes_on`, `a_window_never_shown_is_not_now` |
 | All parts are of one description, of which there is one at most, for two seconds | `Kept`, `Describing::expire` | `later_parts_are_of_the_same_description`, `the_parts_are_forgotten_after_two_seconds`, `a_thousand_requests_leave_one_description` |
+| A search moves nothing, and input goes first | `Finding::turn`, `Broker::wait` | `find_moves_nothing_on_the_screen`, `input_goes_first_in_a_long_search`, `a_slice_is_over_after_the_row_that_took_too_long`, `a_search_goes_on_only_when_nothing_waits` |
+| No answer has rows of two versions | `Tree::still` | `a_changed_table_does_not_mix`, `rows_that_change_in_place_are_changed` |
+| Off the desktop a search ends, and nothing of it goes out | `Finding::hidden` | `a_search_off_the_desktop_ends` |
+| Of a private column no name and no cell is told, and no search takes it | `Table::told` | `a_private_column_is_told_nowhere`, `a_private_column_is_no_column`, `a_search_finds_no_table_that_is_not_told` |
 | A request leaves alone what waits and what is dragged | `Clipboard::receive` | `a_request_for_a_description_does_not_touch_what_waits`, `a_request_for_a_description_does_not_touch_a_drag` |
 | A paragraph gives only its lines in view, and of a line that is cut off at a side only the letters. All of its text counts for the revision | `Tree::paragraph_in_view`, `Collector` | `the_text_out_of_sight_is_counted_not_given`, `of_a_line_that_is_cut_at_the_side_only_the_letters_in_view_are_told`, `a_change_of_a_paragraph_out_of_view_makes_another_revision` |
 | A `Text` of more than 256 bytes gives only its letters in view | `Tree::label_in_view` | `of_a_long_label_only_the_letters_in_view_are_told`, `a_short_label_is_told_whole_as_soon_as_a_part_of_it_is_in_view` |
@@ -566,9 +625,10 @@ in the description would change as they do on the screen, and the revision would
 | The strip about a lost copy or paste is told, and nothing of the text it was about | `Scene::strip_told`, `Tree::describe` | `a_description_has_it_with_all_of_its_text` |
 | A text cannot look like a line of ours | `Out`, `quoted` | `a_hostile_name_stays_one_quoted_string` |
 
-**What no test runs** is compiled for Sumi only: that a Kami app says `Describes` at its start, that its
+**What no host test runs** is compiled for Sumi only: that a Kami app says `Describes` at its start, that its
 loop passes a request on and sends the answer, that it wakes up after the two seconds, and that it
-passes on what `windowd` says of its windows. No guest has asked a Kami app yet. Of the loop of Suzuri a
+passes on what `windowd` says of its windows. In a guest Kokoro has asked one Kami app,
+Print Shop (step 7 of `kokoro-check`), and the check does not look at its answer. Of the loop of Suzuri a
 test on the host reads only the text, but in a guest it has answered Kokoro (`kokoro-check`).
 
 **A terminal** has its own difficulty: any program can write at any time, so another text can stand
@@ -586,6 +646,7 @@ It does not guarantee that:
   makes a `Scroll` around it longer, and its focus can scroll that area. [What a private part
   still tells](#what-a-private-part-still-tells) has all signs that are known.
 - **nobody sees that a private part comes or goes.** That raises the revision.
+- **nobody sees that a table has a private column.** There is a gap between the others.
 - **a model is not misled** by what a quoted text says.
 - **a command does what its sentence says.** No permission may rest on that.
 
@@ -654,7 +715,8 @@ in `user-std/kami/src/runtime/describing.rs`, and which lines and letters are in
 `user-std/sumi-ui/src/flow.rs`.
 
 **Evidence.** The host tests of `sumi-exchange`, `sumi-ui` and `kami` named above. In a guest
-`kokoro-check` has the terminal describe itself to Kokoro. There is none yet for a window of Kami.
+`kokoro-check` has the terminal describe itself to Kokoro. It also asks Print Shop, a window of Kami, and
+does not look at that answer.
 
 **Further reading.**
 

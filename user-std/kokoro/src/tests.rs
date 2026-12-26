@@ -12,12 +12,14 @@ use sumi_ai::{
 };
 
 use crate::state::Source;
-use crate::{Act, Doing, Goes, Kokoro, Ticket};
+use crate::{Act, Doing, Goes, Kokoro, Part, Ticket, Wants};
 
 mod any_order;
 mod apps;
 mod late;
+mod left_out;
 mod looking;
+mod looks;
 mod news;
 mod panel;
 mod sending;
@@ -223,19 +225,12 @@ impl Desk {
     fn answer(&mut self, act: Act) -> Vec<Act> {
         self.acts.push(format!("{act:?}"));
         match act {
-            Act::ListWindows(ticket) | Act::Run { ticket, .. } => {
-                self.kokoro.windows(ticket, self.rows.clone())
-            }
-            Act::Read(ticket, row) => {
-                self.read.push(row.window);
-                let mut its = self
-                    .inside
-                    .iter()
-                    .filter(|(window, _)| *window == row.window);
-                // It can have closed since it was listed.
-                let inside = its.next().map_or(Err(ReadError::Gone), |its| its.1.clone());
-                self.kokoro.read(ticket, inside.map(|i| i.snapshot(&row)))
-            }
+            Act::Run { ticket, what } => match what {
+                Wants::Windows => self.kokoro.windows(ticket, self.rows.clone()),
+                Wants::Inside(row) => self.answer_read(ticket, &row),
+            },
+            Act::ListWindows(ticket) => self.kokoro.windows(ticket, self.rows.clone()),
+            Act::Read(ticket, row) => self.answer_read(ticket, &row),
             Act::ListModels(ticket) => self.kokoro.models(ticket, self.models.clone()),
             Act::Ask {
                 ticket,
@@ -256,6 +251,17 @@ impl Desk {
                 acts
             }
         }
+    }
+
+    fn answer_read(&mut self, ticket: Ticket, row: &WindowRow) -> Vec<Act> {
+        self.read.push(row.window);
+        let mut its = self
+            .inside
+            .iter()
+            .filter(|(window, _)| *window == row.window);
+        // It can have closed since it was listed.
+        let inside = its.next().map_or(Err(ReadError::Gone), |its| its.1.clone());
+        self.kokoro.read(ticket, inside.map(|i| i.snapshot(row)))
     }
 
     fn run(&mut self, acts: Vec<Act>) {

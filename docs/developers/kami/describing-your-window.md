@@ -14,12 +14,15 @@ sources:
   - user-std/kami/src/runtime.rs
   - user-std/kami/src/runtime/describing.rs
   - user-std/kami/src/runtime/describing/tests.rs
+  - user-std/kami/src/runtime/finding.rs
+  - user-std/kami/src/runtime/finding/tests.rs
   - user-std/kami/src/runtime/draw.rs
   - user-std/kami/src/view.rs
   - user-std/kami/tests/views.rs
   - user-std/sumi-ui/src/command.rs
   - user-std/sumi-ui/src/pictures.rs
   - user-std/sumi-ui/src/semantics.rs
+  - user-std/sumi-ui/src/semantics/search.rs
   - user-std/sumi-ui/src/semantics/tests/field.rs
   - user-std/sumi-ui/src/semantics/tests/flow.rs
   - user-std/sumi-ui/src/edit.rs
@@ -37,8 +40,8 @@ elements, what is selected and what the app can do. Kami writes most of it witho
 help. This page shows what you add, and how to keep things out of it.
 
 **Only Kokoro, the assistant, may read the window of another program**. It came into the
-desktop's image on 25 December 2026. In a guest it has [asked](#when-your-app-is-asked) only the
-terminal for a description so far; a Kami app was asked in tests on the host. What you add changes nothing in how the
+desktop's image on 25 December 2026. In a guest it has [asked](#when-your-app-is-asked) the
+terminal for a description, and one Kami app, whose answer the check does not look at. The answers of Kami apps are tested on the host. What you add changes nothing in how the
 window looks or works. To ask yourself, see [Ask what is in other windows](reading-windows.md). An
 ordinary app gets a refusal.
 
@@ -81,8 +84,8 @@ three numbers in `Surface` say which window is meant. In a test any numbers but 
 - Whether a checkbox or radio button is set, which tab is open, how far
   a progress is, and the colour of a `Text::status` as a word.
 - The rows of a list or a [table](table.md#what-a-reader-is-told) that are in view, their place,
-  how many there are, and which are selected. Of a table also the names of the columns, and by
-  which one it is sorted.
+  how many there are, and which are selected. Of a table also the names of the columns, by
+  which one it is sorted, and [what its numbers count](table.md#let-an-assistant-search-all-rows).
 - How far an area is scrolled, and what has the focus.
 - What is scrolled out of sight too. Only the content of a `Text` or a `Paragraph`, the text of a
   field and the values in a drawing are then replaced by their length, and the rows of a list or a
@@ -148,20 +151,37 @@ the limits, also if the edge of the window cuts it off.
   view](#keep-a-part-to-the-app).
 - **What is in a part you marked [private](#keep-a-part-to-the-app)**, not even its label. But
   some signs of it remain.
-- Rows of a list or a table that are out of view. Only the number of all rows is told, and those
-  that are [selected](#say-what-this-is).
+- **What is in a column of a table that is [`private`](table.md#a-column-that-only-the-person-sees)**, and its
+  name. A gap between the other columns shows that something is there.
+
+### Rows that are out of view
+
+A description has only the rows in view, the number of all, and those that are [selected](#say-what-this-is).
+But **what a person can scroll to, an assistant can find.** It can ask your app which rows of a table are the largest,
+or belong to one customer, and gets those rows [without anything moving in the
+window](table.md#let-an-assistant-search-all-rows). So a row is not kept back by being out of view. If nobody
+but the person may have it, make its column or the table private.
+
+The rows of a list are not searched. Only a table can be. Sumi answers such questions already, but Kokoro does not ask
+them yet.
 
 ### When your app is asked
 
 You need no code for this. An app that runs with `App::run` tells the desktop at its start that it
 can describe its windows, and answers each request. It never sends a description unasked.
 
-**Only a window that a person can see is described**, or at least a part of it. The answer is "not
-now" if the window is minimised, on another desktop or wholly behind other windows, or if the screen
-is locked or shows a question of the system. So nothing is told of a window that is wholly out of
-sight. **If another window covers only a part of yours, what is under it is told too:** "in view" on
-this page means not scrolled away or cut off. It is "not now", too, while your app still waits for
-the document that it was opened with. An app that is ready to end answers that the window is gone.
+**A window on the desktop that is shown is described, also if other windows cover it**, a part of it or all.
+"In view" on this page means not scrolled away or cut off, whatever lies over the window. The answer is "not
+now" if the window is minimised or on another desktop, if it has had no picture yet, or if the screen is locked
+or shows a question of the system. It is "not now", too, while your app still waits for the document that it was
+opened with. An app that is ready to end answers that the window is gone.
+
+**What is told of a covered window is what your app has now.** The desktop takes no pictures of it, so the last
+one can be older: a message that came while the window was covered is told before the person has seen it. If
+your app stops its work while it is covered, what it had then is told.
+
+**This also goes for a window that opened wholly behind others**, for example when a session is restored. It can be
+described before anybody has seen it. The list of windows has its name from the start.
 
 What this means for your code:
 
@@ -170,10 +190,13 @@ What this means for your code:
   read.
 - **A request can come at any moment**, also while a paste waits for its text. The description then has
   the window as it was before the paste.
+- **A search is asked in the same way,** and only when a description could be. If the window leaves the
+  desktop meanwhile, the search ends and nothing of it is told. It goes on only while there is no input.
 - **A large window is sent in several parts.** All of them are of the same moment, also if your window
   changes meanwhile.
 
-Host tests hold this. Kokoro is the only program that may ask, and in a guest it has asked only the terminal so far.
+Host tests hold this. Kokoro is the only program that may ask, and in a guest it has asked the terminal and one
+Kami app, whose answer the check does not look at.
 `Scene::describe`, which [your tests](#test-what-your-window-says) call, does not look at whether a
 window can be seen.
 
@@ -523,6 +546,7 @@ app's error output:
 | `kami: the thing of what is open is left out: "Order folder" is no kind` | The same for `open_thing` |
 | `kami: the thing of what is selected is left out: "X" is no kind` | The same for `subject` |
 | `kami: what is selected is left out: the key 3 is not that of one element that may be told` | Give one element of the window this key. The line is the same if the element is private or a password, or if two have the key |
+| `kami: the amount of column "Total" in "Orders" is left out: it has more than 6 digits, or its unit is no word of up to 8 letters` | Write the unit in letters, such as "EUR", or leave it empty |
 | `kami: the window is not described: it was asked for with a wrong surface` | A number in `Surface` is 0 |
 | `kami: the window is not described: the numbers for elements are used up` | After about four billion elements. Open the window again |
 

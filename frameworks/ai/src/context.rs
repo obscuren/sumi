@@ -7,9 +7,9 @@
 //! also have a [`Code`] that is in no text of an app.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
-use sumi_exchange::semantics::{self, Snapshot, quoted, state};
+use sumi_exchange::semantics::{self, Role, Snapshot, quoted, state};
 use sumi_proto::llm::seen;
 use sumi_proto::window::desktop::WINDOWS;
 
@@ -503,13 +503,19 @@ fn without_long_lines(contents: &str, room: usize) -> String {
         .collect()
 }
 
-/// The contents of a window without what is out of sight. What had no name in the whole has none here
+/// The contents of a window without what is out of sight, but with all columns of a table in view, as the cells
+/// need their names. What had no name in the whole has none here
 /// either: of two rows with one key the other can be the one that goes.
 fn on_screen(what: &Snapshot, given: &Given) -> String {
     let mut seen = what.clone();
     seen.cut_short = true;
-    seen.nodes
-        .retain(|n| n.bounds.is_some() || n.states & state::PRIVATE != 0);
+    let tables = what.nodes.iter();
+    let tables = tables.filter(|n| n.role == Role::Table && n.bounds.is_some());
+    let tables: BTreeSet<_> = tables.map(|n| n.id).collect();
+    seen.nodes.retain(|n| {
+        let is_column = n.role == Role::Header && n.parent.is_some_and(|id| tables.contains(&id));
+        n.bounds.is_some() || n.states & state::PRIVATE != 0 || is_column
+    });
     // A private part never says that it is out of sight. `fit` takes away those that are now in
     // nothing. With them `text` would refuse it all.
     seen.fit();
@@ -1271,6 +1277,56 @@ In one word."#
             )
         );
         assert!(context.cut_short());
+    }
+
+    /// Without its name a cell seems to be of the next column.
+    #[test]
+    fn a_column_out_of_sight_stays_with_its_cells() {
+        let column = |at: u64, title| node(100 + at, 2, Role::Header, title);
+        let row = Node {
+            cells: ["r0c1", "r0c2", "r0c3"].map(String::from).into(),
+            ..node(200, 2, Role::Row, "")
+        };
+        let rest = (300..400).map(|id| {
+            out_of_sight(Node {
+                value: Some("v".repeat(1000)),
+                ..node(id, 1, Role::Text, "")
+            })
+        });
+        // Nobody sees this one, so it goes as a whole.
+        let other = [
+            node(3, 1, Role::Table, "Paid"),
+            node(103, 3, Role::Header, "C4"),
+        ];
+        let first = [
+            node(2, 1, Role::Table, "Orders"),
+            out_of_sight(column(0, "C1")),
+            column(1, "C2"),
+            column(2, "C3"),
+            row,
+        ];
+        let all = first.into_iter().chain(other.map(out_of_sight)).chain(rest);
+        let s = window(all);
+        let context = Context::of(&[whole("t", &s)]);
+        let (_, contents) = context.text().split_once("contents:\n").unwrap();
+        let wanted = r#"  table "Orders"
+    column "C1", out of sight
+    column "C2"
+    column "C3"
+    row, cells "r0c1" | "r0c2" | "r0c3"
+(cut short)
+End of this part CODE.
+"#;
+        assert_eq!(contents, wanted);
+
+        // One that was cut before it came here cannot be given.
+        let mut s = s;
+        s.nodes.retain(|n| n.label != "C1");
+        s.cut_short = true;
+        let s = fitted(s);
+        let context = Context::of(&[whole("t", &s)]);
+        let says = "    (not all columns are given, so nobody knows which cell is in which)\n    column \"C2\"\n";
+        assert!(context.text().contains(says), "{}", context.text());
     }
 
     #[test]

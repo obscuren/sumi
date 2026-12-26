@@ -8,7 +8,7 @@ use super::{
     texts::clean,
     *,
 };
-use crate::semantics::Thing;
+use crate::semantics::{Thing, Worth};
 use std::{
     cell::OnceCell,
     collections::HashMap,
@@ -24,7 +24,7 @@ pub const COLUMNS: usize = 16;
 /// How many rows of a table can be reached. Of more, only the number is told.
 pub const ROWS: usize = 1 << 20;
 /// How many bytes of a cell and of a column's name are used.
-const CELL: usize = 1024;
+pub(super) const CELL: usize = 1024;
 const NAME: usize = 64;
 /// The width of the mark at the name of the sorted column. It is half as high.
 const MARK: u32 = 7;
@@ -90,8 +90,8 @@ impl Version {
 /// changed, give a clone of the same `Rc`. A new one is right too, but then the table looks for its
 /// rows anew.
 ///
-/// - `row` is called for the rows on screen, and when the window is described for up to 64 selected
-///   ones that are out of sight. It should be quick, so what takes long to find out, such as the
+/// - `row` is called for the rows on screen, when the window is described for up to 64 selected
+///   ones that are out of sight, and when an assistant searches the table for all of them. It should be quick, so what takes long to find out, such as the
 ///   size of a folder, comes later as a change.
 /// - `key` is called for the rows on screen too, and once for every row when the table first has to
 ///   find one: if something is selected or clicked, or the rows on screen moved. It is also called
@@ -186,6 +186,33 @@ pub trait Rows {
     fn key(&self, at: usize) -> Id;
     /// What the row at this place shows.
     fn row(&self, at: usize) -> RowData;
+    /// What the cell of this column is worth, for a column with an [`amount`](Column::amount). It is a whole
+    /// number of the smallest unit: with two digits € 1,310.00 is 131000. None if it is not known, and that is
+    /// never taken for 0.
+    ///
+    /// It is called only when an assistant searches the table, then for every row, as is [`row`](Self::row). So
+    /// both should be quick: a search stops after two and a half seconds.
+    fn amount(&self, at: usize, column: Id) -> Option<i64> {
+        let _ = (at, column);
+        None
+    }
+}
+/// What the amounts of a column count, see [`Rows::amount`].
+///
+/// ```
+/// # use sumi_ui::table::{Amount, Column};
+/// let total = Column {
+///     amount: Some(Amount::Number { digits: 2, unit: "EUR".into() }),
+///     ..Column::new(3, "Total")
+/// };
+/// ```
+// Later there can be others, such as a date.
+#[non_exhaustive]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Amount {
+    /// How many digits stand after the point, 0 to 6, and what is counted: at most 8 letters, such as "EUR"
+    /// or "kg", or nothing. A sign such as "€" is no letter. With other ones it is as if there were no amount.
+    Number { digits: u8, unit: String },
 }
 /// A column that is shown. The columns of a table can come and go and change places, and each keeps
 /// what belongs to it, as that goes by its key.
@@ -204,6 +231,15 @@ pub struct Column {
     pub end: bool,
     /// Whether a click on its name is for sorting. The table itself never sorts.
     pub sorts: bool,
+    /// What its amounts count, if [`Rows::amount`] gives them. An assistant can then compare, sort and add up
+    /// the rows by it, also those out of view. Without it, it only has the texts, and is told that they are no
+    /// numbers.
+    pub amount: Option<Amount>,
+    /// It stands on the screen as any other, but nobody outside of the app is told of it: not its name, not its
+    /// cells. No search can ask for it. Three signs of it remain. The places of the other columns are told as
+    /// they are, so a gap shows that something is there, and how wide it is. The order of rows that are sorted by it
+    /// shows. And another [`Version`] says that something changed.
+    pub private: bool,
 }
 impl Column {
     /// One that takes its part of the room there is, and does not sort. Give one with a `width` that
@@ -216,7 +252,19 @@ impl Column {
             grow: 1,
             end: false,
             sorts: false,
+            amount: None,
+            private: false,
         }
+    }
+    /// What its cells are worth, as a reader is told it. None if the app does not say it, or says something
+    /// that cannot be.
+    pub fn worth(&self) -> Option<Worth> {
+        let Amount::Number { digits, unit } = self.amount.as_ref()?;
+        let worth = Worth {
+            digits: *digits,
+            unit: unit.clone(),
+        };
+        worth.check().is_ok().then_some(worth)
     }
 }
 /// The column by which the app sorted its rows. The table marks it in the header.
@@ -264,7 +312,7 @@ pub(super) struct Shown {
     pub key: Id,
     /// One for each column.
     pub cells: Vec<String>,
-    /// How many bytes of the cells were left out.
+    /// How many bytes of the cells were left out, without those of private columns.
     pub more: u64,
     pub thing: Option<Thing>,
 }
@@ -308,6 +356,18 @@ fn row_into_view(scroll: u32, at: usize, line: u32, view: u32, beside: bool) -> 
     into_view(scroll, start, line + 2 * room, view)
 }
 impl Table {
+    /// The columns that others may know of.
+    pub fn told(&self) -> impl Iterator<Item = &Column> {
+        self.columns.iter().filter(|c| !c.private)
+    }
+    /// The cells of a row for [`told`](Self::told).
+    pub fn told_cells(&self, cells: Vec<String>) -> Vec<String> {
+        let cells = self.columns.iter().zip(cells);
+        cells
+            .filter(|(c, _)| !c.private)
+            .map(|(_, cell)| cell)
+            .collect()
+    }
     /// How many rows can be reached.
     pub fn len(&self) -> usize {
         self.count.min(ROWS)
@@ -351,7 +411,9 @@ impl Table {
             let own = cells.iter_mut().find(|(key, _)| *key == column.key);
             let text = own.map(|(_, text)| std::mem::take(text));
             let (text, cut) = clean(text.unwrap_or_default(), CELL);
-            more += cut;
+            if !column.private {
+                more += cut
+            }
             text.into_owned()
         });
         Shown {

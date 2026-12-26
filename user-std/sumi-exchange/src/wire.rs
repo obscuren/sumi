@@ -2,10 +2,12 @@
 //! directions. Never accept a caller identity from a request body.
 use super::{
     Error, Peer, Result,
+    find::Query,
     semantics::{PART, Request, Snapshot, Surface, Synthetic},
 };
+use std::fmt;
 use sumi_proto::window::admission::{Binding, Evidence, Purpose};
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub enum Message {
     Start(u64),
     /// Only for a snapshot that fits one part. Larger ones fail with `TooLarge`.
@@ -72,6 +74,48 @@ pub enum Message {
     ReadPart(u64, Vec<u8>),
     /// There is no list, or no description. From an app or from the broker.
     ReadFailed(u64, ReadError),
+    /// This endpoint answers `Find`. Without it the broker never sends one.
+    Finds,
+    /// Which rows of a table are these? Serial, the window's id in `windowd`, and which part of the answer is
+    /// wanted, as in `Describe`. The question goes along each time, and only that of part 0 counts.
+    Find(u64, u64, u16, Query),
+    /// The part that was asked for, of [`find::parts`](super::find::parts). A refusal of the question is an
+    /// answer too. If there is none, it is a `ReadFailed`.
+    Found(u64, Vec<u8>),
+    /// As `Find`, from a reader to the broker, with [`WindowRow::window`].
+    Seek(u64, u64, u16, Query),
+    SeekPart(u64, Vec<u8>),
+}
+/// It says how much there is, and never a text, a title or the bytes of an answer. What has no line of its own
+/// here goes by its number.
+impl fmt::Debug for Message {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use Message::*;
+        let (name, serial, len) = match self {
+            Data(n, text) => ("Data", n, text.len()),
+            Insert(n, text) => ("Insert", n, text.len()),
+            DropText(n, text) => ("DropText", n, text.len()),
+            DropMove(n, text) => ("DropMove", n, text.len()),
+            RichData(n, bytes) => ("RichData", n, bytes.len()),
+            InsertRich(n, bytes) => ("InsertRich", n, bytes.len()),
+            Described(n, bytes) => ("Described", n, bytes.len()),
+            ReadPart(n, bytes) => ("ReadPart", n, bytes.len()),
+            Found(n, bytes) => ("Found", n, bytes.len()),
+            SeekPart(n, bytes) => ("SeekPart", n, bytes.len()),
+            WindowRows(n, rows) => return write!(f, "WindowRows({n}, {} rows)", rows.len()),
+            Windows(n) => return write!(f, "Windows({n})"),
+            Describe(n, window, part) => return write!(f, "Describe({n}, {window}, {part})"),
+            Read(n, window, part) => return write!(f, "Read({n}, {window}, {part})"),
+            Find(n, window, part, q) => return write!(f, "Find({n}, {window}, {part}, {q:?})"),
+            Seek(n, window, part, q) => return write!(f, "Seek({n}, {window}, {part}, {q:?})"),
+            ReadFailed(n, why) => return write!(f, "ReadFailed({n}, {why:?})"),
+            _ => {
+                let tag = self.encode().ok().and_then(|b| b.get(4).copied());
+                return write!(f, "Message {}", tag.unwrap_or(0));
+            }
+        };
+        write!(f, "{name}({serial}, {len} bytes)")
+    }
 }
 /// One window in the list that a reader gets. The title and the name are texts of the app.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -99,8 +143,8 @@ pub enum ReadError {
     NotDescribed,
     /// The app did not answer in time, or has this description no more.
     NoAnswer,
-    /// The screen is locked, a question of the system is open, the reader is not in front, or
-    /// nothing of the window can be seen.
+    /// The screen is locked, a question of the system is open, the reader is not in front, or the
+    /// window is not on the desktop: minimised, on another one, or without a picture so far.
     NotNow,
     /// What the app said is no valid description.
     Bad,
@@ -124,13 +168,13 @@ const ROW_TEXT: usize = 128;
 /// The longest text, rich bytes or part of a snapshot in one message.
 const MAX: usize = PART;
 const MAX_WIRE: usize = MAX + 32;
-fn get<const N: usize>(b: &mut &[u8]) -> Result<[u8; N]> {
+pub(super) fn get<const N: usize>(b: &mut &[u8]) -> Result<[u8; N]> {
     b.split_off(..N)
         .ok_or(Error::Invalid)?
         .try_into()
         .map_err(|_| Error::Invalid)
 }
-fn number(b: &mut &[u8]) -> Result<u64> {
+pub(super) fn number(b: &mut &[u8]) -> Result<u64> {
     let n = u64::from_le_bytes(get(b)?);
     if n == 0 {
         return Err(Error::Invalid);
@@ -144,13 +188,13 @@ fn read_bytes<'a>(b: &mut &'a [u8]) -> Result<&'a [u8]> {
     }
     b.split_off(..len).ok_or(Error::Invalid)
 }
-fn read_text(b: &mut &[u8]) -> Result<String> {
+pub(super) fn read_text(b: &mut &[u8]) -> Result<String> {
     let bytes = read_bytes(b)?;
     Ok(std::str::from_utf8(bytes)
         .map_err(|_| Error::Invalid)?
         .into())
 }
-fn write_bytes(b: &mut Vec<u8>, s: &[u8]) -> Result<()> {
+pub(super) fn write_bytes(b: &mut Vec<u8>, s: &[u8]) -> Result<()> {
     if s.len() > MAX {
         return Err(Error::TooLarge);
     }
@@ -284,6 +328,11 @@ impl Message {
             Read(..) => 50,
             ReadPart(..) => 51,
             ReadFailed(..) => 52,
+            Finds => 70,
+            Find(..) => 71,
+            Found(..) => 72,
+            Seek(..) => 73,
+            SeekPart(..) => 74,
         });
         match self {
             Start(n) | Fetch(n) | FetchRich(n) | Offered(n) | Accepted(n) | Selected(n)
@@ -317,7 +366,9 @@ impl Message {
             RichData(n, bytes)
             | InsertRich(n, bytes)
             | Described(n, bytes)
-            | ReadPart(n, bytes) => {
+            | ReadPart(n, bytes)
+            | Found(n, bytes)
+            | SeekPart(n, bytes) => {
                 if *n == 0 || bytes.is_empty() {
                     return Err(Error::Invalid);
                 }
@@ -331,6 +382,15 @@ impl Message {
                 b.extend(n.to_le_bytes());
                 b.extend(window.to_le_bytes());
                 b.extend(part.to_le_bytes());
+            }
+            Find(n, window, part, q) | Seek(n, window, part, q) => {
+                if *n == 0 || *window == 0 {
+                    return Err(Error::Invalid);
+                }
+                b.extend(n.to_le_bytes());
+                b.extend(window.to_le_bytes());
+                b.extend(part.to_le_bytes());
+                q.write(&mut b)?
             }
             WindowRows(n, rows) => {
                 if *n == 0 {
@@ -441,7 +501,7 @@ impl Message {
             29 => FetchDrag(number(&mut b)?),
             30 => DropText(number(&mut b)?, read_text(&mut b)?),
             32 => FetchRich(number(&mut b)?),
-            33 | 34 | 47 | 51 => {
+            33 | 34 | 47 | 51 | 72 | 74 => {
                 let id = number(&mut b)?;
                 let bytes = read_bytes(&mut b)?;
                 if bytes.is_empty() {
@@ -451,7 +511,9 @@ impl Message {
                     33 => RichData(id, bytes.into()),
                     34 => InsertRich(id, bytes.into()),
                     47 => Described(id, bytes.into()),
-                    _ => ReadPart(id, bytes.into()),
+                    51 => ReadPart(id, bytes.into()),
+                    72 => Found(id, bytes.into()),
+                    _ => SeekPart(id, bytes.into()),
                 }
             }
             36 => DropMove(number(&mut b)?, read_text(&mut b)?),
@@ -486,6 +548,17 @@ impl Message {
                 let [why] = get(&mut b)?;
                 let why = ReadError::ALL.into_iter().find(|e| *e as u8 == why);
                 ReadFailed(id, why.ok_or(Error::Invalid)?)
+            }
+            70 => Finds,
+            71 | 73 => {
+                let (id, window) = (number(&mut b)?, number(&mut b)?);
+                let part = u16::from_le_bytes(get(&mut b)?);
+                let q = Query::read(&mut b)?;
+                if tag == 71 {
+                    Find(id, window, part, q)
+                } else {
+                    Seek(id, window, part, q)
+                }
             }
             _ => return Err(Error::Invalid),
         };
@@ -653,6 +726,112 @@ mod tests {
         let flags = b.len() - 9;
         b[flags] |= 8;
         assert_eq!(Message::decode(&b), Err(Error::Invalid));
+    }
+    #[test]
+    fn a_debug_line_tells_no_content() {
+        let row = WindowRow {
+            title: "Heron".into(),
+            app: "Heron".into(),
+            ..WindowRow::default()
+        };
+        let text = || "Heron".to_owned();
+        let bytes = || text().into_bytes();
+        for (m, says) in [
+            (Found(9, bytes()), "Found(9, 5 bytes)"),
+            (SeekPart(9, bytes()), "SeekPart(9, 5 bytes)"),
+            (Described(9, bytes()), "Described(9, 5 bytes)"),
+            (ReadPart(9, bytes()), "ReadPart(9, 5 bytes)"),
+            (RichData(9, bytes()), "RichData(9, 5 bytes)"),
+            (InsertRich(9, bytes()), "InsertRich(9, 5 bytes)"),
+            (Data(9, text()), "Data(9, 5 bytes)"),
+            (Insert(9, text()), "Insert(9, 5 bytes)"),
+            (DropText(9, text()), "DropText(9, 5 bytes)"),
+            (DropMove(9, text()), "DropMove(9, 5 bytes)"),
+            (WindowRows(9, vec![row]), "WindowRows(9, 1 rows)"),
+            (ReadFailed(9, ReadError::Gone), "ReadFailed(9, Gone)"),
+            (Read(9, 7, 2), "Read(9, 7, 2)"),
+            (Document(text()), "Message 10"),
+            (Describes, "Message 45"),
+        ] {
+            assert_eq!(format!("{m:?}"), says);
+        }
+    }
+    #[test]
+    fn the_numbers_are_pinned() {
+        use crate::find::{By, Filter, Query, Test, Value};
+        let q = Query {
+            table: 6,
+            filters: vec![Filter {
+                column: 9,
+                test: Test::AtLeast,
+                value: Value::Amount(20_000),
+            }],
+            sort: Some((By::Column(9), true)),
+            first: 10,
+            ..Query::default()
+        };
+        let longest = Query {
+            filters: (1..5)
+                .map(|column| Filter {
+                    column,
+                    test: Test::Contains,
+                    value: Value::Text("é".repeat(128)),
+                })
+                .collect(),
+            ..q.clone()
+        };
+        for (tag, msg) in [
+            (70, Finds),
+            (71, Find(1, 2, 3, q.clone())),
+            (71, Find(1, 2, u16::MAX, longest)),
+            (72, Found(1, vec![0, 255])),
+            (72, Found(1, vec![255; PART])),
+            (73, Seek(1, 2, 3, q.clone())),
+            (74, SeekPart(1, vec![0, 255])),
+        ] {
+            let mut b = msg.encode().unwrap();
+            assert_eq!(b[4], tag);
+            assert_eq!(Message::decode(&b).as_ref(), Ok(&msg));
+            for i in (0..b.len()).step_by(1 + b.len() / 2_000) {
+                assert!(Message::decode(&b[..i]).is_err());
+            }
+            b.push(0);
+            assert!(Message::decode(&b).is_err())
+        }
+        // Another program can be built with other numbers, so the whole question is written out.
+        let b = Find(1, 2, 3, q.clone()).encode().unwrap();
+        let mut bytes = b"SX01\x47".to_vec();
+        bytes.extend([1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 3, 0]);
+        bytes.extend([6, 0, 0, 0, 0, 0, 0, 0, 1]);
+        bytes.extend([9, 0, 0, 0, 0, 0, 0, 0, 3, 1, 0x20, 0x4e, 0, 0, 0, 0, 0, 0]);
+        bytes.extend([1, 1, 9, 0, 0, 0, 0, 0, 0, 0]);
+        bytes.extend([0; 16]);
+        bytes.extend([10, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(b, bytes);
+        let bad = Query {
+            table: 0,
+            ..q.clone()
+        };
+        for wrong in [
+            Find(0, 2, 0, q.clone()),
+            Find(1, 0, 0, q.clone()),
+            Seek(0, 2, 0, q.clone()),
+            Seek(1, 0, 0, q),
+            Find(1, 2, 0, bad),
+            Found(0, vec![1]),
+            Found(1, vec![]),
+            SeekPart(0, vec![1]),
+            SeekPart(1, vec![]),
+        ] {
+            assert!(wrong.encode().is_err(), "{wrong:?}");
+        }
+        // Those of rounds 3 and 4, and the one that stays free.
+        for tag in (53..=69).chain(75..=77) {
+            assert_eq!(
+                Message::decode(&[b'S', b'X', b'0', b'1', tag]),
+                Err(Error::Invalid)
+            );
+        }
     }
     #[test]
     fn a_long_text_in_a_list_is_cut_at_a_letter() {

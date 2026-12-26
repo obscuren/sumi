@@ -42,5 +42,6 @@ The first version, for asking a model:
   eight times. `list` writes the open windows for it, from `Listed`. It takes the `Code`: no app gets
   it, and `found_code` tells whether the model repeated it. `has_call` tells whether an answer has a call, also
   one written as text, so that what stands before it is not taken for the answer.
+- `look`, which writes what is in a window for the model, and `why`, for a window that cannot be read.
 - `Names::begin`, `name`, `target` and `could_hold`, for names that are given one by one, and `Target::window` and `is_window`. The
   `Debug` of `Names` now only tells how many there are.

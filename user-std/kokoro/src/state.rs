@@ -10,12 +10,12 @@ use std::result::Result as StdResult;
 use kami::semantics::Snapshot;
 use kami::{ReadError, WindowRow};
 use sumi_ai::{
-    Code, Context, Conversation, Ended, Error, Hiding, Listing, Model, Next, Piece, RULES, Request,
-    Stop, visible,
+    Code, Context, Conversation, Ended, Error, Hiding, Listing, Model, Next, Piece, RULES, Stop,
+    visible,
 };
 
 use crate::shown::{self, Choice, Goes, Identity, Part, Shown, Windows, identity};
-use crate::steps::{self, Did, Search, StepState, TOOLS};
+use crate::steps::{self, Did, Search, StepState, Then, Wants};
 use crate::text::{self, because, sentence};
 
 const PLACE_CHANGED: &str = "The model may have changed or moved.";
@@ -43,11 +43,11 @@ pub enum Act {
     Read(Ticket, WindowRow),
     /// Ask the model service which models there are.
     ListModels(Ticket),
-    /// Do this for a step of a model with tools, and give the answer to [`Kokoro::windows`]. So far a model
-    /// can only ask which windows are open.
-    Run { ticket: Ticket, what: Request },
-    /// Send this question, or for a step of it all that is known by then. It is the only act with which anything leaves Kokoro, and it only comes
-    /// after [`Kokoro::enter`].
+    /// The same two for a step of a model with tools: give the answer to [`Kokoro::windows`] or to
+    /// [`Kokoro::read`], as [`Wants`] says. It only comes after [`Kokoro::enter`].
+    Run { ticket: Ticket, what: Wants },
+    /// Send this question, or for a step of it all that is known by then. It is the only act with which
+    /// anything leaves Kokoro, and it only comes after [`Kokoro::enter`].
     Ask {
         ticket: Ticket,
         /// Ask it with [`To::Announced`](sumi_ai::To::Announced) and this very model, not one from a
@@ -122,7 +122,7 @@ pub struct Turn {
     pub did: Option<Did>,
 }
 
-/// A window that is not in front.
+/// A window with a box: one that is not in front, or for a model with tools any.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Other {
     /// For [`Kokoro::whole`].
@@ -433,8 +433,13 @@ impl Kokoro {
     /// Takes away what this one of the [`labels`](Kokoro::labels) stands for. It stays away until
     /// another window is in front, or [`new_conversation`](Kokoro::new_conversation).
     pub fn remove(&mut self, label: usize) {
-        if let Some(part) = self.shown.as_ref().and_then(|shown| shown.part(label)) {
-            self.choose(|choice| choice.remove(part));
+        let Some(shown) = &self.shown else { return };
+        let front = shown.windows.in_front();
+        match shown.part(label) {
+            Some(Part::Window(window)) => self.choose(|choice| choice.take(window)),
+            Some(Part::Names) if shown.tools.is_some() => self.choose(Choice::take_all),
+            Some(Part::Names) => self.choose(|choice| choice.take_names(front)),
+            None => {}
         }
     }
 
@@ -442,6 +447,9 @@ impl Kokoro {
     /// If the names were taken away, its name does not go either. For the window in front
     /// it brings back or takes away its label. A window has to be read to be added, so that does
     /// nothing while an answer runs.
+    ///
+    /// For a model with tools it says whether the model can look into the window, from the next question
+    /// on.
     pub fn whole(&mut self, window: u64, yes: bool) -> Vec<Act> {
         let Some(shown) = &self.shown else {
             return Vec::new();
@@ -450,11 +458,16 @@ impl Kokoro {
             return Vec::new();
         };
         if shown.tools.is_some() {
+            // Nothing has to be read for that, so it can be for the next question while this one runs.
+            self.choose(|choice| match yes {
+                true => choice.let_see(window),
+                false => choice.take(window),
+            });
             return Vec::new();
         }
         if !yes {
             if shown.windows.is_front(window) {
-                self.choose(|choice| choice.remove(Part::Window(window)));
+                self.choose(|choice| choice.take(window));
             } else {
                 self.choose(|choice| choice.only_name(window));
             }
@@ -487,7 +500,10 @@ impl Kokoro {
     ) -> Vec<Act> {
         if let Step::Asked(asked) = &self.step {
             let its = asked.ticket == ticket;
-            return if its { self.ran(rows) } else { Vec::new() };
+            return match its {
+                true => self.ran(|search, front, steps| search.windows(rows, front, steps)),
+                false => Vec::new(),
+            };
         }
         let Step::Look(look) = &mut self.step else {
             return Vec::new();
@@ -509,6 +525,12 @@ impl Kokoro {
     }
 
     pub fn read(&mut self, ticket: Ticket, inside: StdResult<Snapshot, ReadError>) -> Vec<Act> {
+        if let Step::Asked(asked) = &self.step {
+            return match asked.ticket == ticket {
+                true => self.ran(|search, front, steps| search.read(inside, front, steps)),
+                false => Vec::new(),
+            };
+        }
         let Step::Look(look) = &mut self.step else {
             return Vec::new();
         };
@@ -676,8 +698,9 @@ impl Kokoro {
                     let wrote = std::mem::take(&mut turn.answer);
                     asked.ticket = ticket;
                     match search.begins(number, &what, &wrote, &mut turn.steps) {
-                        Some(then) => next = then,
-                        None => return vec![Act::Run { ticket, what }],
+                        Then::Goes(then) => next = then,
+                        Then::Asks(what) => return vec![Act::Run { ticket, what }],
+                        Then::Waits => return Vec::new(),
                     }
                 }
                 Next::Over(how) => return self.ended(how),
@@ -687,8 +710,11 @@ impl Kokoro {
         }
     }
 
-    /// What the desktop says to the step that runs.
-    fn ran(&mut self, rows: StdResult<Vec<WindowRow>, ReadError>) -> Vec<Act> {
+    /// The desktop has answered the step that runs, and `takes` has the answer.
+    fn ran(
+        &mut self,
+        takes: impl FnOnce(&mut Search, bool, &mut [steps::Step]) -> Then,
+    ) -> Vec<Act> {
         let in_front = self.in_front;
         let Some((search, turn)) = self.search() else {
             return Vec::new();
@@ -696,22 +722,27 @@ impl Kokoro {
         if !search.runs() || search.waits() {
             return Vec::new();
         }
-        let next = search.windows(rows, in_front, &mut turn.steps);
-        next.map_or_else(Vec::new, |next| self.follow(next))
+        match takes(search, in_front, &mut turn.steps) {
+            Then::Goes(next) => self.follow(next),
+            Then::Asks(what) => self.runs_on(what),
+            Then::Waits => Vec::new(),
+        }
+    }
+
+    /// The step asks the desktop for this, and no answer to what it asked before counts any more.
+    fn runs_on(&mut self, what: Wants) -> Vec<Act> {
+        let ticket = self.ticket();
+        if let Step::Asked(asked) = &mut self.step {
+            asked.ticket = ticket;
+        }
+        vec![Act::Run { ticket, what }]
     }
 
     /// Asks the desktop again for the step that waits, if one does.
     fn runs_again(&mut self) -> Vec<Act> {
-        let ticket = self.ticket();
-        let Some((search, turn)) = self.search().filter(|(search, _)| search.waits()) else {
-            return Vec::new();
-        };
-        search.tries_again(&mut turn.steps);
-        if let Step::Asked(asked) = &mut self.step {
-            asked.ticket = ticket;
-        }
-        let what = Request::Windows;
-        vec![Act::Run { ticket, what }]
+        let waits = self.search().filter(|(search, _)| search.waits());
+        let what = waits.and_then(|(search, turn)| search.tries_again(&mut turn.steps));
+        what.map_or_else(Vec::new, |what| self.runs_on(what))
     }
 
     /// The model has used up its time. It may answer with what it has. Kokoro has no clock, so whoever has
@@ -740,7 +771,7 @@ impl Kokoro {
         self.waits() && !self.in_front
     }
 
-    /// Whether a step waits though Kokoro is in front, as the desktop can be slow. Another
+    /// Whether a step waits though Kokoro is in front, as the desktop can be slow or has read too much. Another
     /// [`front`](Kokoro::front) in a moment asks it again.
     #[must_use]
     pub(crate) fn waits_in_front(&self) -> bool {
@@ -806,13 +837,18 @@ impl Kokoro {
         self.shown.as_ref().map_or(&[], |shown| &shown.parts)
     }
 
-    /// The windows that can be added in full.
+    /// The windows that can be added in full. For a model with tools these are all, and each is
+    /// [`Goes::Whole`] if the model can look into it.
     #[must_use]
     pub fn others(&self) -> Vec<Other> {
-        // A model with tools gets no window with the question, so none can be added.
-        let shown = self.shown.iter().filter(|shown| shown.tools.is_none());
-        let others = shown.flat_map(|shown| shown.windows.others());
-        let others = others.map(|(row, goes)| Other {
+        let Some(shown) = &self.shown else {
+            return Vec::new();
+        };
+        let others: Vec<_> = match shown.tools {
+            Some(_) => shown.windows.choices().collect(),
+            None => shown.windows.others().collect(),
+        };
+        let others = others.into_iter().map(|(row, goes)| Other {
             window: row.window,
             name: shown::both_names(row),
             goes,
@@ -891,7 +927,7 @@ impl Kokoro {
         self.turns.last().map_or("", |turn| &turn.answer)
     }
 
-    /// The names of the windows that a model with tools can ask for, one on each line. `None` for another
+    /// The names of the windows that a model with tools can look into, one on each line. `None` for another
     /// model.
     #[must_use]
     pub fn nameable(&self) -> Option<&str> {
@@ -1147,7 +1183,7 @@ impl Kokoro {
             conversation.system(rules);
             if tools {
                 // Before it is shortened: the steps need room too.
-                conversation.offer(TOOLS);
+                conversation.offer(steps::tools());
             }
             for turn in turns.iter().skip(dropped) {
                 // Its windows do not go again, but to the rules it is the person's only with the line.

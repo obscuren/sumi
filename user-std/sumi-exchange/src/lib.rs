@@ -1,6 +1,7 @@
 //! Shared session protocols for client and broker. Issuer bindings and
 //! decisions live on the session side of the channel.
 pub mod ending;
+pub mod find;
 pub mod kura;
 pub mod link;
 pub mod notice;

@@ -11,7 +11,7 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use kami::{App, Background, Reader};
-use kokoro::{Act, Window, commands, view};
+use kokoro::{Act, Wants, Window, commands, view};
 use sumi_ai::Service;
 
 fn main() -> kami::Result<()> {
@@ -78,8 +78,11 @@ fn look(reader: &Reader, window: &Window, act: Act) {
     match act {
         Act::ListWindows(ticket) => reader.windows(move |rows| window.windows(ticket, rows)),
         Act::Read(ticket, row) => reader.read(&row, move |inside| window.read(ticket, inside)),
-        // The only thing so far that a model can look up.
-        Act::Run { ticket, .. } => reader.windows(move |rows| window.windows(ticket, rows)),
+        // The same for a step of a model with tools.
+        Act::Run { ticket, what } => match what {
+            Wants::Windows => look(reader, &window, Act::ListWindows(ticket)),
+            Wants::Inside(row) => look(reader, &window, Act::Read(ticket, row)),
+        },
         // Those two are a `Job`.
         Act::ListModels(_) | Act::Ask { .. } => {}
     }

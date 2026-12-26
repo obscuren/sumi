@@ -1,15 +1,18 @@
 //! What the app answers when the desktop asks what is in one of its windows. It says nothing unasked,
-//! and only of a window that a person can see at that moment.
+//! and only of a window that is on the desktop at that moment. Other windows may cover it: the person can
+//! bring it to the front, and the list of windows has its name. One that is minimised, on another desktop or
+//! behind the lock is not told.
 //!
 //! **The desktop fetches one part after the other**, so a large window never fills the channel. The
 //! parts have to be of one description, also if the window changes in between. So they are made in one
 //! go and kept until the last one was fetched, but for no more than two seconds.
 use super::*;
+use std::result::Result as StdResult;
 use sumi_exchange::{
     semantics::Surface,
     wire::{Message, ReadError},
 };
-use sumi_proto::window::Configure;
+use sumi_proto::window::{Configure, OFF_DESK};
 
 const KEEP_NS: u64 = 2_000_000_000;
 
@@ -18,16 +21,18 @@ const KEEP_NS: u64 = 2_000_000_000;
 pub(super) struct Shown {
     /// Width, height and scale. There is none before the first `Configure`.
     pub size: Option<(u32, u32, u8)>,
-    /// Some of it is on screen. Not if it is minimised, on another desktop or behind other windows, and
-    /// not while the screen is locked.
-    pub visible: bool,
+    /// It is on the desktop that is shown, also if other windows cover it. Not if it is minimised or on
+    /// another desktop, and not while the screen is locked or shows a question of the system.
+    pub on_desk: bool,
 }
 impl Shown {
-    /// `unread` is that more events of the window are waiting. One of them can say that it is hidden now.
-    pub fn new(config: Option<&Configure>, visible: bool, unread: bool) -> Self {
+    /// `visibility` is that of the last `Activity`, and `OFF_DESK` before the first one, which comes with
+    /// the first picture. `unread` is that more events of the window are waiting. One of them can say that
+    /// it has left the desktop.
+    pub fn new(config: Option<&Configure>, visibility: u8, unread: bool) -> Self {
         Self {
             size: config.map(|c| (c.width, c.height, c.scale)),
-            visible: visible && !unread,
+            on_desk: visibility != OFF_DESK && !unread,
         }
     }
 }
@@ -52,19 +57,66 @@ impl<'a> Target<'a> {
             shown,
         }
     }
+    /// The window with this number and its size, if it may be told now. That goes for each part, as what has
+    /// left the desktop is not told any further. `ending` is as in [`Describing::answer`].
+    pub fn find(
+        windows: impl IntoIterator<Item = Self>,
+        window: u64,
+        ending: bool,
+    ) -> StdResult<(Self, (u32, u32, u8)), ReadError> {
+        let mut windows = windows.into_iter();
+        let target = windows
+            .find(|target| target.surface.window == window)
+            .filter(|target| !ending && !target.scene.closed)
+            .ok_or(ReadError::Gone)?;
+        let size = target.shown.size.filter(|_| target.shown.on_desk);
+        let size = size.ok_or(ReadError::NotNow)?;
+        Ok((target, size))
+    }
+    /// The desktop can ask before the first layout, or right after a new size. What this makes is still to be
+    /// painted.
+    pub fn up_to_date(self, (w, h, scale): (u32, u32, u8)) -> StdResult<&'a mut Scene, ReadError> {
+        let made = self.scene.update(w, h, scale);
+        self.scene.redraw = made.map_err(|_| ReadError::NotDescribed)?;
+        Ok(self.scene)
+    }
 }
-/// `Message::Describe`.
+/// `Message::Describe`, and what a `Message::Find` has besides its question.
 #[derive(Clone, Copy)]
 pub(super) struct Asked {
     pub serial: u64,
     pub window: u64,
     pub part: u16,
 }
-struct Kept {
+/// The parts of an answer that the desktop has not fetched yet.
+pub(super) struct Kept {
     serial: u64,
-    window: u64,
+    pub window: u64,
     parts: Vec<Vec<u8>>,
-    until: u64,
+    pub until: u64,
+}
+impl Kept {
+    pub fn new(asked: Asked, parts: Vec<Vec<u8>>, now: u64) -> Self {
+        Self {
+            serial: asked.serial,
+            window: asked.window,
+            parts,
+            until: now.saturating_add(KEEP_NS),
+        }
+    }
+    /// The part that is asked for. After the last one nothing is kept.
+    pub fn next(kept: &mut Option<Self>, asked: Asked) -> StdResult<Vec<u8>, ReadError> {
+        let its = kept
+            .as_ref()
+            .filter(|kept| (kept.serial, kept.window) == (asked.serial, asked.window));
+        let parts = &its.ok_or(ReadError::NoAnswer)?.parts;
+        let part = usize::from(asked.part);
+        let bytes = parts.get(part).ok_or(ReadError::NoAnswer)?.clone();
+        if part + 1 == parts.len() {
+            *kept = None
+        }
+        Ok(bytes)
+    }
 }
 /// Holds one description at most.
 #[derive(Default)]
@@ -77,8 +129,8 @@ impl Describing {
     pub fn expire(&mut self, now: u64) {
         self.0.take_if(|kept| now >= kept.until);
     }
-    /// Call this if a window can no longer be seen. What was made of it before is not told any further,
-    /// also if it comes back at once.
+    /// Call this if a window has left the desktop. What was made of it before is not told any further, also
+    /// if it comes back at once.
     pub fn hidden(&mut self, window: u64) {
         self.0.take_if(|kept| kept.window == window);
     }
@@ -106,49 +158,19 @@ impl Describing {
         windows: impl IntoIterator<Item = Target<'a>>,
         ending: bool,
         now: u64,
-    ) -> std::result::Result<Vec<u8>, ReadError> {
-        let Asked {
-            serial,
-            window,
-            part,
-        } = asked;
-        let mut windows = windows.into_iter();
-        let target = windows
-            .find(|target| target.surface.window == window)
-            .filter(|target| !ending && !target.scene.closed)
-            .ok_or(ReadError::Gone)?;
-        // This goes for the later parts too: what can be seen no more is not told any further.
-        let size = target.shown.size.filter(|_| target.shown.visible);
-        let size = size.ok_or(ReadError::NotNow)?;
-        if part == 0 {
+    ) -> StdResult<Vec<u8>, ReadError> {
+        let (target, size) = Target::find(windows, asked.window, ending)?;
+        if asked.part == 0 {
             // First, so that there are never two.
             self.0 = None;
-            let parts = describe(target, size).map_err(|_| ReadError::NotDescribed)?;
-            self.0 = Some(Kept {
-                serial,
-                window,
-                parts,
-                until: now.saturating_add(KEEP_NS),
-            })
+            let surface = target.surface;
+            let snapshot = target.up_to_date(size)?.describe(surface);
+            let parts = snapshot.map_err(|_| ReadError::NotDescribed)?.parts();
+            let parts = parts.map_err(|_| ReadError::NotDescribed)?;
+            self.0 = Some(Kept::new(asked, parts, now))
         }
-        let kept = self.0.as_ref();
-        let kept = kept.filter(|kept| (kept.serial, kept.window) == (serial, window));
-        let parts = &kept.ok_or(ReadError::NoAnswer)?.parts;
-        let part = usize::from(part);
-        let bytes = parts.get(part).ok_or(ReadError::NoAnswer)?.clone();
-        if part + 1 == parts.len() {
-            self.0 = None
-        }
-        Ok(bytes)
+        Kept::next(&mut self.0, asked)
     }
-}
-fn describe(target: Target<'_>, (w, h, scale): (u32, u32, u8)) -> Result<Vec<Vec<u8>>> {
-    let scene = target.scene;
-    // The desktop can ask before the first layout, or right after a new size. What this makes is still
-    // to be painted.
-    scene.redraw = scene.update(w, h, scale)?;
-    let parts = scene.describe(target.surface)?.parts();
-    Ok(parts.map_err(|_| sumi_ui::Error::Invalid)?)
 }
 #[cfg(test)]
 mod tests;

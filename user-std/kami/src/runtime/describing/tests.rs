@@ -1,12 +1,19 @@
 //! `appd` asks here as it will: part 0, then the others one after the other.
 use super::*;
 use sumi_exchange::semantics::{Assembler, PART, Snapshot, TOTAL};
-use sumi_proto::window::NORMAL;
+use sumi_proto::window::{NORMAL, OBSCURED, VISIBLE};
 
 const S: u64 = 1_000_000_000;
 const SHOWN: Shown = Shown {
     size: Some((400, 300, 1)),
-    visible: true,
+    on_desk: true,
+};
+const CONFIG: Configure = Configure {
+    serial: 1,
+    width: 400,
+    height: 300,
+    scale: 1,
+    state: NORMAL,
 };
 fn surface(window: u64) -> Surface {
     Surface {
@@ -233,21 +240,15 @@ fn an_app_without_a_deadline_still_waits_for_ever() {
     assert_eq!(app.deadline(), u64::MAX);
 }
 #[test]
-fn nothing_is_told_of_a_window_that_nobody_can_see() {
+fn a_window_off_the_desktop_is_not_now() {
     let mut app = Describing::default();
     let first = State::new(String::new());
     let mut scene = long(&first);
     let not_now = |serial| Message::ReadFailed(serial, ReadError::NotNow);
-    let hidden = Shown {
-        visible: false,
-        ..SHOWN
-    };
-    let new = Shown {
-        size: None,
-        ..SHOWN
-    };
-    for shown in [hidden, new, Shown::default()] {
-        // Also not the rest, if it was hidden after the first part.
+    // Minimised, on another desktop or behind the lock, and before anything was said of it.
+    let hidden = Shown::new(Some(&CONFIG), OFF_DESK, false);
+    for shown in [hidden, Shown::default()] {
+        // Also not the rest, if it left after the first part.
         part(app.answer(asked(1, 4, 0), [target(&mut scene, 4)], false, S));
         for n in [1, 0] {
             let mut target = target(&mut scene, 4);
@@ -265,7 +266,7 @@ fn nothing_is_told_of_a_window_that_nobody_can_see() {
     part(app.answer(asked(2, 4, 0), windows, false, S));
 }
 #[test]
-fn a_window_that_was_hidden_is_not_told_any_further() {
+fn off_the_desktop_between_two_parts_is_not_told_further() {
     let mut app = Describing::default();
     let first = State::new(String::new());
     let mut scene = long(&first);
@@ -281,21 +282,144 @@ fn a_window_that_was_hidden_is_not_told_any_further() {
     read(&mut app, &mut scene, 2, || ());
 }
 #[test]
-fn a_window_with_unread_events_does_not_count_as_visible() {
-    // One of them can say that it is hidden now, or closed.
-    let config = Configure {
-        serial: 1,
-        width: 400,
-        height: 300,
-        scale: 2,
-        state: NORMAL,
-    };
-    for (visible, unread) in [(true, false), (true, true), (false, false), (false, true)] {
-        let shown = Shown::new(Some(&config), visible, unread);
-        assert_eq!(shown.size, Some((400, 300, 2)));
-        assert_eq!(shown.visible, visible && !unread);
+fn a_window_with_unread_events_does_not_count_as_on_the_desktop() {
+    // One of them can say that it has left the desktop, or is closed.
+    for (visibility, on_desk) in [(VISIBLE, true), (OBSCURED, true), (OFF_DESK, false)] {
+        for unread in [false, true] {
+            let shown = Shown::new(Some(&CONFIG), visibility, unread);
+            assert_eq!(shown.size, Some((400, 300, 1)));
+            assert_eq!(shown.on_desk, on_desk && !unread);
+        }
     }
-    assert_eq!(Shown::new(None, true, false).size, None);
+}
+#[test]
+fn a_covered_window_is_told() {
+    let mut app = Describing::default();
+    let mut scene = says("Orders");
+    let answer = |app: &mut Describing, scene: &mut Scene, visibility| {
+        let mut target = target(scene, 4);
+        target.shown = Shown::new(Some(&CONFIG), visibility, false);
+        let answer = part(app.answer(asked(1, 4, 0), [target], false, S));
+        Assembler::new(surface(4)).push(&answer).unwrap().unwrap()
+    };
+    let covered = answer(&mut app, &mut scene, OBSCURED);
+    assert_eq!(labels(&covered), ["Orders"]);
+    // The same as if it could be seen, letter by letter.
+    assert_eq!(covered, answer(&mut app, &mut scene, VISIBLE));
+}
+/// The desktop takes no picture of a covered window, so the last one can be old. What is told is the window
+/// as it is.
+#[test]
+fn a_covered_window_is_told_as_it_is_now() {
+    let mut app = Describing::default();
+    let text = State::new("Nine orders".to_owned());
+    let shown = text.clone();
+    let mut scene = Scene::new(move |_| Text::new(shown.get()));
+    scene.update(400, 300, 1).unwrap();
+    scene.picture_sent();
+    scene.picture_ended(true, 0);
+    text.set("Ten orders".into());
+    // It has another size too.
+    let config = Configure {
+        width: 500,
+        ..CONFIG
+    };
+    let mut target = target(&mut scene, 4);
+    target.shown = Shown::new(Some(&config), OBSCURED, false);
+    let answer = part(app.answer(asked(1, 4, 0), [target], false, S));
+    let snapshot = Assembler::new(surface(4)).push(&answer).unwrap().unwrap();
+    assert_eq!(labels(&snapshot), ["Ten orders"]);
+    assert_eq!(snapshot.nodes[0].bounds.unwrap().w, 500);
+    // The picture is still due.
+    assert!(scene.update(500, 300, 1).unwrap());
+}
+#[test]
+fn a_covered_window_keeps_its_secrets() {
+    let mut app = Describing::default();
+    let mut scene = Scene::new(|_| {
+        Column::new((
+            Text::new("Order 1042"),
+            Text::new("Our margin").private(),
+            Password::new(7, "Password").autofocus(true),
+        ))
+    });
+    scene.update(400, 300, 1).unwrap();
+    scene.commit_text("geheim");
+    let mut target = target(&mut scene, 4);
+    target.shown = Shown::new(Some(&CONFIG), OBSCURED, false);
+    let bytes = part(app.answer(asked(1, 4, 0), [target], false, S));
+    for secret in ["margin", "geheim"] {
+        let bytes = String::from_utf8_lossy(&bytes);
+        assert!(!bytes.contains(secret), "{secret}")
+    }
+    let snapshot = Assembler::new(surface(4)).push(&bytes).unwrap().unwrap();
+    assert_eq!(labels(&snapshot), ["Order 1042", "Password"]);
+    // It was there to be told.
+    let field = scene.id(7).unwrap();
+    assert_eq!(scene.take_secret(field).unwrap(), "geheim");
+}
+/// A window has its size first, and `Activity` only with its first picture.
+#[test]
+fn a_window_never_shown_is_not_now() {
+    let mut app = Describing::default();
+    let mut scene = says("Orders");
+    for shown in [
+        Shown::default(),
+        Shown::new(Some(&CONFIG), OFF_DESK, false),
+        Shown::new(None, OBSCURED, false),
+        Shown::new(None, VISIBLE, false),
+    ] {
+        let mut target = target(&mut scene, 4);
+        target.shown = shown;
+        let answer = app.answer(asked(1, 4, 0), [target], false, S);
+        assert_eq!(answer, Message::ReadFailed(1, ReadError::NotNow));
+    }
+}
+#[test]
+fn covered_between_two_parts_goes_on() {
+    let mut app = Describing::default();
+    let first = State::new(String::new());
+    let mut scene = long(&first);
+    let mut set = Assembler::new(surface(4));
+    for (n, visibility) in (0..).zip([VISIBLE, OBSCURED].into_iter().cycle()) {
+        // What the loop does when that comes.
+        if visibility != VISIBLE {
+            scene.cancel()
+        }
+        let mut target = target(&mut scene, 4);
+        target.shown = Shown::new(Some(&CONFIG), visibility, false);
+        let answer = part(app.answer(asked(1, 4, n), [target], false, S));
+        if set.push(&answer).unwrap().is_some() {
+            assert!(n > 1);
+            break;
+        }
+    }
+}
+/// No test on the host runs the loops, so this reads them.
+#[test]
+fn only_a_window_that_leaves_the_desktop_is_forgotten() {
+    let one_line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let main = one_line(include_str!("../../runtime.rs"));
+    let other = one_line(include_str!("../auxiliary.rs"));
+    for (text, line) in [
+        (&main, "let mut visibility = OFF_DESK;"),
+        (
+            &main,
+            "visibility = a.main_visibility; if visibility != VISIBLE { scene.cancel() } \
+             if visibility == OFF_DESK && let Some(broker) = &mut broker { \
+             broker.describing.hidden(w.identity().1); \
+             broker.finding.hidden(w.identity().1) }",
+        ),
+        (&other, "visibility: OFF_DESK,"),
+        (
+            &other,
+            "self.visibility = a.main_visibility; if self.visibility != VISIBLE { self.scene.cancel() } \
+             if self.visibility == OFF_DESK { describing.hidden(self.window.identity().1); \
+             finding.hidden(self.window.identity().1) }",
+        ),
+    ] {
+        assert_eq!(text.matches(line).count(), 1, "{line}")
+    }
 }
 #[test]
 fn a_window_that_is_too_large_is_cut_and_stays_within_the_limits() {

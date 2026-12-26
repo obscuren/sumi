@@ -78,7 +78,12 @@ You run Sumi in QEMU on your Mac, and a model server runs on the same Mac.
 program listens there and answers as a model server does, it gets the questions. Remove
 the entry if you have no model server.
 
-**A disk that you made before does not get it.** You can add it by hand.
+It also has the lines `tools = true`, `called = "Qwen3.8 27B"` and `effort = "medium"`. They are for that model.
+**If your server runs another one, change them,** or take them out: [tools and the
+name](#say-that-a-model-can-use-tools-and-what-it-is) are explained below, and so is
+[`effort`](#make-a-model-think-less).
+
+**A disk that you made before does not get it,** nor the three lines if it has the entry already. You can add them by hand.
 
 **Do not use this entry on a real computer, or in a virtual machine with another network
 than QEMU's own.** There, `10.0.2.2` is an ordinary address, and it can be somebody else's
@@ -270,16 +275,34 @@ called = "Qwen3.8 27B"
 what happens. A program that offers no tools gets the same answers as before, whatever this line says.
 `ask` offers none.
 
-**In Kokoro's window such a model works in another way.** It gets no window with the question, and can ask only for the
-names of the open windows. So it cannot yet answer a question about what is *in* a window, which a model without
-this line can. Leave the line out if people ask such questions. The list of models on a new disk does not have it.
-
-**With tools, a question can become several requests.** The program sends what each call gave back to the same server,
-with the next question. Look at `place` and `address` again before you set `tools = true`.
+**With tools, more can leave this computer, and a question can become several requests.** The program sends what each call
+gave back to the same server, with the next question. In Kokoro's window the model can look into every window that the
+person has open and did not take out before the question, and not only into the one in front. Look at `place` and
+`address` again before you set `tools = true`.
 
 **Set it only if the server can do it.** It must know `tools` in the "chat completions" interface, and
 the model must be made for them. `llmd` does not try it out. A server that does not know them can
 refuse the question, or ignore them.
+
+### Turn tools on for a model that you have
+
+An entry that was there before Sumi knew tools does not have the line, and nothing adds it. To add it:
+
+1. Save a copy, as [before each change](#before-you-change-anything):
+
+   ```sh
+   sudo cp /etc/models.toml /etc/models.toml.before
+   ```
+
+2. Open the file with `sudo kibi /etc/models.toml`.
+3. Look for the entry of the model that people ask. Kokoro asks the one that `default` names, such as `[model.mac]`.
+   Write `tools = true` on a line of its own below that heading, and above the next `[model.…]` if there is one.
+4. Save the file and leave the editor. Nothing has to be restarted.
+5. Run `ask -l`. The model must be there, and without a reason why it cannot be used.
+6. Open Kokoro. Above or before the field there is now one label, such as `5 windows`. [The page for
+   users](../../users/assistant/asking-a-model.md#a-model-that-looks-things-up) says what people should know then.
+
+### Check the two lines, or take them out
 
 After the change, `ask -l` must not name the entry as one that cannot be used. A wrong value makes only this
 model unusable, for example `mac: tools is neither true nor false` or `mac: called is longer than 64
@@ -407,4 +430,4 @@ read `llmd`'s lines in the boot's output. No run has used `bootlog | grep llmd`.
 
 No run has asked a server on the internet over `https`. `called` has been checked by
 host tests only. A question with `tools` ran in `kokoro-check` on x86 and ARM (26 December 2026), with `llmfake` as the
-model. No real model has got one from Kokoro.
+model. No real model has got one from Kokoro in Sumi.

@@ -550,8 +550,8 @@ does, and it decides what a model may get.
 | `Tools::LOOK` | what is in one window | `Look { window }` |
 | `Tools::FIND` | which rows of a table fit, and what they add up to | `Find(FindRequest)` |
 
-- **Let [`Looking`](#go-on-until-the-model-answers) do steps 3 to 5.** Only it keeps the code out of all texts and
-  calls. `Request::read` does not know the code, and an app must never get it.
+- **Let [`Looking`](#go-on-until-the-model-answers) do steps 3 to 5.** It runs no call that holds the
+  code. `Request::read` does not know the code, and an app must never get it.
 - **Reading is strict.** An unknown argument, a key that stands twice, a list in quotes and a number in
   quotes are all refused. Nothing is guessed.
 - **A `Name` only has the form of a name.** The model can invent one, so look it up among those that you gave
@@ -611,8 +611,12 @@ What came of a call is an `Outcome` with the text for the model:
 | `Silent` | An app did not answer in time. | The same. The model may try it once more. |
 | `Offered` | The person has to press something first. | The model may only answer |
 
-- **Put each text of others in quotes, between the lines with the code.** `list` does so for the windows. What your
-  program says itself begins with `Sumi: `, and holds no word of others.
+- **Put each text of others in quotes, between the lines with the code.** `list` does so for the windows
+  and `look` for what is in one. What your program says itself begins with `Sumi: `, and holds no word of others.
+- **`look` takes the `Snapshot` of a window** and gives the text for `Good`. Each table gets a name from your `Names`,
+  and the same one when it is looked at again. It tells at most 20 rows, those in view, and at most 64 that are
+  selected. Commands are not listed yet. If a window cannot be read, `why` makes the `Outcome` from the `ReadError`.
+  None of these counts as wrong.
 - **Give out names with `Names`.** `Names::begin` draws their letters. Draw again if `could_hold` says that
   a name with them can have the code in it, as `@kqz2` has `KQZ2`: it would not come to the model whole. `name` gives a thing its name, and
   `Names::target` tells what a name in a `Request` stands for. `None` means that the model made it up.

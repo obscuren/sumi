@@ -2193,7 +2193,7 @@ fn a_request_for_a_description_does_not_touch_what_waits() {
             surface,
             shown: Shown {
                 size: Some((300, HIGH, 1)),
-                visible: true,
+                on_desk: true,
             },
         };
         let answer = describing.answer(asked, [window], false, r.now);
@@ -2298,7 +2298,7 @@ fn a_reader_a_paste_and_a_description_leave_each_other_alone() {
         reader.receive(message.unwrap());
         let shown = Shown {
             size: Some((300, HIGH, 1)),
-            visible: true,
+            on_desk: true,
         };
         let (window, serial, part) = (4, 1, 0);
         let own_window = Target::new(&mut r.scene, 1, (1, 4), shown);

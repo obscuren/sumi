@@ -30,8 +30,8 @@ These pages cover three parts:
 
 **Who reads a description.** Kokoro, the assistant, is the only program that [may read another
 one's window](../../developers/kami/reading-windows.md), and it came into the desktop's
-image on 25 December 2026. In a guest it has asked only the terminal so far, and tests on
-the host have asked a Kami app.
+image on 25 December 2026. In a guest it has asked the terminal and one Kami app, whose answer
+the check does not look at. The answers of Kami apps are tested on the host.
 
 **Not there yet.** Popup menus are not described. A page about a first window is still to come.
 Until then, start with the [Developer

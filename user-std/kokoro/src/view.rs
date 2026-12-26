@@ -280,12 +280,12 @@ pub(crate) fn paragraph(text: impl Into<std::rc::Rc<str>>, window: &Window) -> V
     escapes(Paragraph::new(text), window)
 }
 
-/// The area with the conversation. It goes to its end as more comes, but not while a step of the last answer
-/// is open.
+/// The area with the conversation. It goes to its end as more comes, but not while the person reads the text
+/// of a step.
 fn talks(inside: View, window: &Window, face: &Face) -> View {
-    let last = (0..).zip(&face.turns).last();
-    let is_open = last.is_some_and(|(at, said)| trail::is_open(window, at, said));
-    scroll(inside, TALK + (window.area() << 40), window).follow_end(!is_open)
+    let mut turns = (0..).zip(&face.turns);
+    let holds = turns.any(|(at, said)| trail::holds(window, at, said));
+    scroll(inside, TALK + (window.area() << 40), window).follow_end(!holds)
 }
 
 /// The whole conversation, also what no longer goes along.
@@ -364,12 +364,12 @@ pub(crate) fn goes(window: &Window, face: &Face) -> Vec<View> {
 /// The same for a model with tools: what it can look up, and its rules.
 fn can_ask(window: &Window, face: &Face, rules: &std::rc::Rc<str>) -> Vec<View> {
     let mut all = if face.going.text.is_empty() {
-        vec![paragraph("The model can look at no window.", window)]
+        vec![paragraph("The model can look into no window.", window)]
     } else {
         vec![
             paragraph(
-                "No window goes along with your question. The model can ask for these names, and you see \
-                 each time what it gets:",
+                "No window goes along with your question. The model can look into these, and you see each \
+                 time what it gets:",
                 window,
             ),
             paragraph(face.going.text.clone(), window).key(GOING),
@@ -408,10 +408,11 @@ pub(crate) fn boxes(window: &Window, face: &Face, size: Size) -> Vec<View> {
     if boxes.is_empty() {
         return boxes;
     }
-    let what = if face.runs {
-        "Another window can be added when the answer is over."
-    } else {
-        "Add all of a window:"
+    let what = match (face.rules.is_some(), face.runs) {
+        (true, false) => "The model can look into these windows:",
+        (true, true) => "For your next question the model can look into these windows:",
+        (false, false) => "Add all of a window:",
+        (false, true) => "Another window can be added when the answer is over.",
     };
     let boxes = Column::new(boxes).grow(0).key(PARTS + 9);
     vec![paragraph(what, window), boxes]

@@ -21,6 +21,9 @@ sources:
   - user-std/kami/src/describe.rs
   - user-std/kami/src/runtime/describing.rs
   - user-std/kami/src/runtime/describing/tests.rs
+  - user-std/kami/src/runtime/finding.rs
+  - user-std/sumi-exchange/src/find.rs
+  - user-std/sumi-exchange/src/find/parts.rs
   - user-std/appd/src/driver/desktop/clients.rs
   - user-std/suzuri/src/describe.rs
   - user-std/sumi-term/src/screen/select.rs
@@ -125,8 +128,22 @@ selected things or from a command is not counted. For all of them `cut_short` is
 
 What is on screen comes first in the list of elements. So what is out of sight is left out
 before anything that a person can see.
+That goes for the columns of a table too. Their `id`s rise in the order of the cells, and `columns_first`
+puts them back in it. If there are more cells than columns, some of the columns were left out.
 
 Of a list or a table only the rows in view are given, with the number of all rows. That is no cut.
+
+**What the numbers of a column count.** A `Header`, and nothing else, can have a `worth`:
+
+| Part | Limit | Beyond it |
+| --- | --- | --- |
+| `digits`, how many stand after the point | 0 to 6 | The `worth` is left out |
+| `unit` | At most 8 letters, such as `EUR`, or nothing. A sign such as `€` is no letter | The `worth` is left out |
+
+A Kami app that gives one beyond these gets a [line in its error
+output](../../developers/kami/describing-your-window.md#mistakes). `cut_short` is not set for it. A column that
+[only the person sees](../../developers/kami/table.md#a-column-that-only-the-person-sees) is not in the
+description at all. Only a gap between the places of the others shows it.
 
 ## Room for what is selected and for the commands
 
@@ -174,14 +191,34 @@ with the part, or with `ReadFailed` and one of these (`ReadError`):
 | Error | Meaning |
 | --- | --- |
 | `Gone` | The app has no such window, or the window is closed, or the app is ready to end |
-| `NotNow` | Nothing of the window is on the screen: it is minimised, on another desktop or wholly behind others, or the screen is locked or shows a question of the system. Also if the window has no size yet, or still waits for the document that the app was opened with |
+| `NotNow` | The window is minimised or on another desktop, or the screen is locked or shows a question of the system. Also if the window has no size or no picture yet, or still waits for the document that the app was opened with. A window that is wholly behind others is described |
 | `NotDescribed` | The window cannot be laid out or described |
 | `NoAnswer` | The app does not have this part, or not any more |
 
 Part 0 makes a new description. The app keeps the other parts for 2 seconds from then, and forgets
-them after the last one, after an error, and when the window is hidden. It keeps one description at
+them after the last one, after an error, and when the window leaves the desktop. It keeps one description at
 most. `ReadError` has three more values, `Denied`, `Bad` and `Busy`, which no app answers with. If one
 does, `appd` makes `NoAnswer` of it.
+
+## A search in a table
+
+`appd` asks with `Find`, and the app answers with `Found` or `ReadFailed`. The reasons are those above, and
+`NotDescribed` is also that no row of this table can be told. A new search ends the one before with `NoAnswer`.
+
+| What | Limit | Beyond it |
+| --- | --- | --- |
+| Conditions in a question | 4 | The question is refused |
+| Text in a condition | 256 bytes | The question is refused |
+| Rows of a page | 50 | The question is refused |
+| Rows that are sorted, down to the end of the page | 20,000 | The question is refused |
+| Rows that are looked at | All that the table has, also more than can be reached on the screen | After 2.5 seconds the answer says that it is not complete |
+| Columns | The first 16 | They are left out |
+| Rows in an answer with `keep` | 20,000, and 1 MiB with all else | Only the page is given |
+| Groups | 20,000, and 1 MiB with all else | `TooManyGroups` |
+| Text of a cell | 1024 bytes | The end is cut |
+
+The app searches for 4 milliseconds at a time, and at most one row longer. It keeps the parts of one answer for 2
+seconds. For the first part `appd` waits 3 seconds, and 1 more for the others.
 
 ## A terminal
 

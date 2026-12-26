@@ -507,7 +507,8 @@ impl fmt::Debug for FindRequest {
 pub enum Request {
     /// Which windows are open?
     Windows,
-    /// What is in this window?
+    /// What is in this window? [`look`](crate::look) writes it, and [`why`](crate::why) says why there is
+    /// nothing.
     Look {
         /// The window.
         window: Name,

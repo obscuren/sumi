@@ -13,7 +13,7 @@ const SHOWN: Shown = Shown {
         window: 4,
     },
     size: Some((720, 440)),
-    visible: true,
+    on_desk: true,
     ending: false,
 };
 const FIRST: Asked = Asked {
@@ -439,11 +439,46 @@ fn a_description_passes_the_check() {
     }
 }
 #[test]
-fn a_window_that_nobody_can_see_is_not_told() {
+fn a_covered_terminal_is_told() {
+    use sumi_proto::window::{OBSCURED, OFF_DESK, VISIBLE};
+    let mut s = two();
+    let mut app = Describing::default();
+    let mut answer = |visibility: u8| {
+        let mut shown = Shown {
+            on_desk: false,
+            ..SHOWN
+        };
+        shown.heard(visibility);
+        app.answer(FIRST, shown, "Suzuri", |hasher| {
+            s.p.marked(&mut s.t, hasher)
+        })
+    };
+    let covered = answer(OBSCURED);
+    let Message::Described(7, part) = &covered else {
+        panic!("{covered:?}")
+    };
+    let snapshot = Assembler::new(SHOWN.surface).push(part).unwrap().unwrap();
+    assert_eq!(selected(&snapshot), Some(("two", 0)));
+    // The rest of the output is told no more than in a window that can be seen.
+    assert_eq!(covered, answer(VISIBLE));
+    let hidden = answer(OFF_DESK);
+    assert_eq!(hidden, Message::ReadFailed(7, ReadError::NotNow));
+}
+/// Output goes on in a covered terminal, and its last picture has what was there before.
+#[test]
+fn a_covered_terminal_tells_no_selection_that_output_has_changed() {
+    let mut s = two();
+    s.look();
+    assert_eq!(told(&mut s), some("two", 0));
+    s.print("\x1b[2J\x1b[Hnew");
+    assert_eq!(told(&mut s), None);
+}
+#[test]
+fn a_window_off_the_desktop_is_not_told() {
     let mut s = two();
     let mut app = Describing::default();
     let hidden = Shown {
-        visible: false,
+        on_desk: false,
         ..SHOWN
     };
     let new = Shown {
@@ -526,7 +561,7 @@ fn the_loop_tells_what_the_desktop_last_said() {
     for part in [
         "if program.is_none() { clip.say(&Message::Describes) }",
         "shown.size = Some((c.width, c.height));",
-        "shown.visible = a.main_visibility == VISIBLE;",
+        "shown.heard(a.main_visibility)",
         "shown.ending = app.prepared(); let answer = describing.answer(asked, shown, &caption, |hasher| { \
          pane.marked(&mut tty.term, hasher) }); clip.say(&answer)",
         "describing.labelled(&label);",

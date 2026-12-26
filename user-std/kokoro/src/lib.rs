@@ -40,7 +40,7 @@
 //! | [`Act::ListWindows`] | [`Kokoro::windows`] |
 //! | [`Act::Read`] | [`Kokoro::read`] |
 //! | [`Act::ListModels`] | [`Kokoro::models`] |
-//! | [`Act::Run`] | [`Kokoro::windows`] |
+//! | [`Act::Run`] | [`Kokoro::windows`] or [`Kokoro::read`], as [`Wants`] says |
 //! | [`Act::Ask`] | [`Kokoro::taken`] if the service took it, and [`Kokoro::piece`] until [`Piece::End`](sumi_ai::Piece::End) or an error |
 //!
 //! **Give every act its answer, or an error.** Without one Kokoro waits. When a thread cannot start,
@@ -113,7 +113,7 @@ mod work;
 pub use panel::commands;
 pub use shown::{Goes, Identity, Part};
 pub use state::{Act, Doing, Kokoro, Other, Ticket, Turn};
-pub use steps::{Did, Step, StepState, did};
+pub use steps::{Did, Step, StepState, Wants, did};
 pub use view::view;
 pub use window::Window;
 pub use work::{Heard, Job};

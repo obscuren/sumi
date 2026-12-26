@@ -43,7 +43,14 @@ use sumi_ui::{Keys, Kind, Node, Tree};
 pub use view::*;
 /// What an app gives a [`Table`], and what it gets back.
 pub mod table {
-    pub use sumi_ui::table::{COLUMNS, Picked, RowData, Rows, Sort, Version};
+    pub use sumi_ui::table::{Amount, COLUMNS, Picked, RowData, Rows, Sort, Version};
+}
+/// What is asked with [`Reader::find`], and what comes back.
+pub mod find {
+    pub use sumi_exchange::find::{
+        By, COLUMNS, Cell, FILTERS, Filter, Found, FoundColumn, PAGE, Query, ROWS, Refused, Test,
+        Total, VALUE, Value,
+    };
 }
 use table::{Picked, Rows, Sort};
 pub mod prelude {

@@ -340,6 +340,10 @@ closed.
 **What stands in a window can steer the answer**, as [a piped text can](#ask-about-a-text). Do not trust
 an answer about a window more than you trust what is in it.
 
+**A window that others cover can go along too**, and also one that opened behind them and that you have not seen yet.
+What goes along is what is in it now. That can be newer than what you last saw there. So read the labels before you
+ask. A window that is minimised or on another desktop is not looked at.
+
 **Kokoro looks at your windows only while it is in front itself.** It says so if it cannot see one,
 and why:
 
@@ -347,23 +351,55 @@ and why:
 | --- | --- |
 | "Kokoro may not see windows." | This is not the Kokoro that came with Sumi. |
 | "Kokoro cannot look at the windows now." | Sumi was too busy, or Kokoro was not in front. When you have just opened Kokoro or come back to it, it tries once more by itself after a second. If the words stay, choose **Read again**, which you find in what goes along. |
-| "Kokoro cannot see … now" | Nothing of that window is on the screen, or Sumi was too busy, or Kokoro was not in front. Only the name of the window goes along. When you have just opened Kokoro, come back to it or added the window, it tries once more by itself after a second. If the label changes then, look at it before you ask. If the words stay and the window is in view, choose **Read again**. |
+| "Kokoro cannot see … now" | That window is minimised or on another desktop, or Sumi was too busy, or Kokoro was not in front. Only the name of the window goes along. When you have just opened Kokoro, come back to it or added the window, it tries once more by itself after a second. If the label changes then, look at it before you ask. If the words stay and the window is on this desktop, choose **Read again**. |
 | "Kokoro cannot see inside …" | That program does not say what is in its windows. Its name goes along. |
 | "… did not answer." | The program is busy or stuck. Choose **Read again**. |
 
 ### A model that looks things up
 
-Your administrator can set up a model that asks Sumi for what it needs. So far it can ask for one thing: which windows
-are open. Sumi does not set this up by itself, so without a change by your administrator all is as described above.
-**You see that you have such a model by the label**: there is only one, such as `5 window names`.
+Some models can ask Sumi for what they need while they answer. Such a model can ask which windows are open, and look
+into them. It cannot search your files, change anything or save anything.
 
-- **No window goes along with your question, and Kokoro does not look into one before you ask.** The model can only
-  ask for the names that the label counts. It cannot see what is in a window.
-- **To keep the names to yourself,** take the label away with **×** before you ask. Press the label to see the names.
-- **A window that you open after Enter** is not told of.
+**You see that you have such a model by the label.** There is only one, such as `5 windows ×`. It means that the model
+can look into five windows if your question needs it. If you see labels such as `Print Shop – Orders, 2 selected`
+instead, your model has no tools, and all is as described above.
 
-Ask, for example, "What do I have open?". Above the answer you see each step, such as `Looked which windows are open,
-5 names`. **Show** opens the very text that went to the model. `CODE` in it stands for a secret code, and `@` with
+**To get one, the list of models must say so.** On a disk that was made new for a run in QEMU it does. A disk that you
+had before stays as it is until an administrator adds the line `tools = true` to the model in `/etc/models.toml`.
+[Turn tools on](../../administration/assistant/setting-up-models.md#turn-tools-on-for-a-model-that-you-have) shows how.
+
+What to know before you ask:
+
+- **No window goes along with your question, and Kokoro does not look into one before you ask.** After that the
+  model can look into each window that the label counts, also one that others cover, and more than one of them.
+- **So before you ask, take out what the model must not see.** In the panel press the words of the label, and take the
+  tick away at each of these windows. In an ordinary window **Show** opens that list. **×** takes them all out. The
+  label then counts fewer windows, and the model hears neither the name nor what is in one that you took out.
+- **Windows on another desktop, and minimised ones, count too, but only their names can go.** The model cannot look into
+  them as long as they are there.
+- **A terminal counts too.** The model gets the folder that it is in, and of what stands there only what you have selected and
+  what is in view of that.
+- **Not everything in a window goes.** Of a table the model gets the rows in view, at most 20, and what you have
+  selected, at most 64 rows. What stands in a password field is never told, and neither is a part that an app has marked as private. **A password
+  that is ordinary text in a window is told**, as when you have selected one in a terminal.
+- **A window that you open after Enter** is not told of. If you take one out while an answer runs, that counts from your
+  next question. **Stop** ends the answer.
+- **What you took out stays out**, also if your administrator changes the model, until you put it back. It ends when you
+  choose **New conversation**, close the window that was in front, or come to Kokoro from another window. After that all
+  windows are in the label again, so look at it before you ask.
+
+Ask, for example, "What do I have open?", or select some orders and ask "Which of these is paid?". Above the answer you
+see each step:
+
+| The step | What the model got |
+| --- | --- |
+| "Looked which windows are open", "5 names" | The names of the windows, and which one was in front before Kokoro. Of that one also what is selected. |
+| "Print Shop: looked in “Orders”" | What is in that window at that moment. |
+| "Print Shop: the window is closed" | Nothing. The same if the app "did not answer", if it "does not say what is in its window", or if the window "cannot be seen now", as when it is minimised. |
+| "Print Shop: too much was being read just then" | Nothing. Kokoro tried twice, a second apart. Ask again in a moment. |
+| "Looked for a window", "There is no such window here." | Nothing. The model made up a name. |
+
+**Show** opens the very text that went to the model. `CODE` in it stands for a secret code, and `@` with
 letters and a number is a name that the model uses for a window. If the model wrote something before the step, it stands
 there too. While such a text is open, the view stays where you are, also when more of the answer comes. The line over
 the text says how far it came:
@@ -374,12 +410,13 @@ the text says how far it came:
   ended before that, for example by **Stop**, nobody can say whether the text went. If the service refused it, it did not
   go, and a notice says why.
 
-Below the answer is a line that comes from Sumi and not from the model:
+Below the answer is a grey line. It comes from Sumi and not from the model, so go by it if the two do not agree:
 
 | The line | What it means |
 | --- | --- |
 | "Nothing was looked up or changed." | No step was done. If the answer says something else, do not believe it. |
-| "1 step. Nothing was changed." | The model looked something up. With more than one step, **Show the steps** opens them. |
+| "2 steps: Print Shop. Nothing was changed." | The model looked something up, and was told what is in a window of Print Shop, or what is selected there. With more than one step, **Show the steps** opens them. |
+| "1 step. Nothing was changed." | It looked something up, such as the names of the windows, and was told nothing of what is in them. |
 
 **If you go to another window while a step runs,** the step waits and says "Come back to the front to go on". It goes on
 when you come back. **Stop** ends the step and the answer.
@@ -390,9 +427,11 @@ Your next question goes with your earlier questions and the answers, and without
 | --- | --- |
 | "The windows have changed." | A window was opened or closed since you looked. Look at the label, and press **Enter** once more. |
 | "Kokoro did not manage to look this up." | The model asked for things that there are not, or did not come to an end. Your words are in the field again. Ask in other words. |
-| "Did not look which windows are open", and "You took the windows away." | You took the label away before you asked, so the model got no names. |
+| "Did not look which windows are open" or "Did not look into a window", and "You took the windows away." | You took all windows out before you asked, so the model got nothing of them. |
 
-This is new. In Sumi it was tried only with a stand-in for a model, and with no real one.
+**This is new.** In Sumi it was tried with a stand-in for a model. A real model was asked on the computer of Sumi's
+developers only, with made-up windows. It said each time when it saw only a part of a table. It also miscounted some rows, and
+offered to sort, which it cannot do. So check what matters.
 
 **Stop** or **Escape** ends an answer. If none had come yet, your words are in the field again. If you have
 typed something new there by then, your question stays in the conversation instead. What was already sent
