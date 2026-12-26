@@ -485,6 +485,14 @@ impl InputServer {
         }
     }
 
+    /// The device of node `node` lost input (see [`Nodes::lost`]); logged once. The reader is
+    /// told at the next [`InputServer::flush`].
+    pub fn lost(&mut self, node: usize) {
+        if let Some((name, why)) = self.input.nodes.lost(node) {
+            self.input.log(name, why);
+        }
+    }
+
     /// Service this deadline even when no hardware interrupt arrives.
     pub fn retry_at(&self) -> Option<u64> {
         self.input.nodes.retry_at()

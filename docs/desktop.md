@@ -151,7 +151,13 @@ it arrives in order. The desktop can wait for about 500 keys. The repeats of a k
 hold down, clicks and turns of the wheel need some of that room too. If it is full, or if
 the keyboard or mouse stops working for a moment, everything that waited is lost. It is lost
 too if you switch to a console, lock the desktop or are asked something before the desktop
-has caught up. Then no key counts until you have let go of all keys and typed nothing for
+has caught up. If the whole computer stands still while you type, the keyboard itself has little
+room. With eight letters, four capitals or four arrow keys it is full, and all that you typed
+meanwhile is lost, the eighth letter or the fourth arrow included. A key that you hold down fills
+it too: an arrow key after about 0.3 seconds, a letter after about half a second. That key
+then does nothing until you let it go.
+
+After each of these losses no key counts until you have let go of all keys and typed nothing for
 half a second, so that Enter does not run a line with its middle missing. If you go to
 another screen or answer a question meanwhile, the half second begins when you can see the
 line again. A stuck letter key does not matter any more after 10 seconds. Clicks count at

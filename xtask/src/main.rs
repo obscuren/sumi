@@ -17,6 +17,7 @@ pub mod icons;
 mod image;
 mod install;
 mod kibi;
+mod key_room;
 mod kura;
 mod kura_boot;
 mod musl;

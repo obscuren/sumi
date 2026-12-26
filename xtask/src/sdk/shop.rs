@@ -1087,9 +1087,7 @@ mod tests {
                 let (last, tabs) = keys.split_last().unwrap();
                 let moves = |key: &&str| key.ends_with("tab") || *key == "f1";
                 assert!(tabs.iter().all(moves), "{keys:?}");
-                // The keyboard of a PC holds 16 bytes: three for a key, and as many for Shift.
-                let bytes: usize = keys.iter().map(|key| 3 * key.split('-').count()).sum();
-                assert!(!tabs.is_empty() && bytes <= 16, "{keys:?}");
+                assert!(!tabs.is_empty(), "{keys:?}");
                 first.push(*last);
             }
             assert_eq!(

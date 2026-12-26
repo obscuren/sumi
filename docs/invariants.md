@@ -959,9 +959,11 @@ When a `supervisor` gives up on a child, it stops every other running child (in 
 
 **D3. An input node has one reader, and input queues are bounded.**
 A second open of `/dev/kbd0` (or `/dev/mouse0`) while it has a reader gets `BUSY`; when the reader closes, a new one may open. At most 1024 events wait for a reader. Overflow or refused delivery discards the unsent suffix and records a reset independently of the queue. No later batch passes the reset. A refused write arms a 20 ms retry even without a new interrupt. Peer closure discards that reader's debt. The generation starts afresh on the next open.
-*Why:* keystrokes include passwords; a reader that never reads must not grow the driver's memory.
-*Where:* `Nodes::open`, `Nodes::flush`, `PENDING_MAX` in `crates/sumi-input/src/lib.rs`, `InputServer` in `user/sumi-rt/src/driver.rs` and the port deadline in `user/i8042/src/main.rs`.
-*Checked by:* `one_reader_per_node_and_a_second_is_busy`, `the_reader_closing_lets_a_new_reader_in`, `the_queue_is_bounded_and_a_full_one_is_logged_once`, `a_reader_that_cannot_take_events_is_logged_once_per_episode`, `reset_after_final_release_lost_at_send`, `reset_after_final_release_lost_at_pending_bound`, `failed_write_then_blocked_seat`, `pending_overflow_then_blocked_seat`, `selftest` `kbd_busy`. **tested**
+A PS/2 keyboard has room for 16 bytes itself, which is eight plain keys, four capitals or four arrows, and QEMU's drops what comes then without a word. So if `i8042` finds 16 or more bytes of the keyboard in one reading (until the controller is empty, also over several rounds), or the byte 0x00 or 0xFF with which a keyboard says that it lost keys, it counts that as a loss: it throws away what it read of the keyboard, forgets which keys are down, records the same reset for the keyboard's reader, and logs one line without a key or a number. The mouse has room of its own and is not touched. A key that is held sends its repeats: an arrow fills the room after about 0.27 s of a stall at 30 repeats a second, a letter after about 0.53 s. Eight keys that only just fit look the same as nine of which one is gone, so they count as a loss too. With fewer than 16 bytes QEMU dropped nothing. One key at a time, read as it comes, is never a loss.
+*Why:* keystrokes include passwords; a reader that never reads must not grow the driver's memory. A Return that is gone without a word leaves a line that never runs, and a letter that is gone changes what the next Return runs.
+*Limit:* `virtio-input` (the ARM machine) has 64 events of room and does not tell yet when they are all used.
+*Where:* `KeyReading` in `crates/sumi-ps2/src/lib.rs`, `keys_lost` in `user/i8042/src/main.rs`, `Nodes::lost`, `Nodes::open`, `Nodes::flush`, `PENDING_MAX` in `crates/sumi-input/src/lib.rs`, `InputServer` in `user/sumi-rt/src/driver.rs` and the port deadline in `user/i8042/src/main.rs`.
+*Checked by:* `one_reader_per_node_and_a_second_is_busy`, `the_reader_closing_lets_a_new_reader_in`, `the_queue_is_bounded_and_a_full_one_is_logged_once`, `a_reader_that_cannot_take_events_is_logged_once_per_episode`, `reset_after_final_release_lost_at_send`, `reset_after_final_release_lost_at_pending_bound`, `failed_write_then_blocked_seat`, `pending_overflow_then_blocked_seat`, `a_dropped_return_is_told`, `no_drop_goes_untold_and_few_keys_are_no_loss`, `a_chord_fills_the_room_with_fewer_keys`, `a_keyboard_that_says_that_it_lost_keys_is_believed`, `typing_that_is_read_in_time_is_never_a_loss`, `what_a_device_lost_is_one_reset_and_one_line`, `a_loss_that_cannot_be_told_yet_is_told_first`, `the_line_of_a_loss_names_no_key_and_no_number`, `selftest` `kbd_busy`. **tested**, but that `i8042` itself counts and forgets is checked by no test yet. The boot checks send at most 15 bytes in one go and let no more wait while the guest stands still for up to 300 ms (`KeyRoom`, `no_batch_of_any_check_is_too_long`, `xtask`)
 
 **D4. The device is untrusted input to `virtio-blk`.**
 Every region the device names (its virtio structures, the MSI-X table) must fit inside its BAR, checked with 64-bit sums before it is touched. The notify address is computed without overflow and must lie in the notify region; an odd one is refused. The used ring is read at most one queue's worth per call, entries that name no chain in flight are skipped, and the length the device reports is clamped to the chain's writable length; a short transfer is `IO`.
@@ -1009,7 +1011,8 @@ with no button, key or turn of the wheel between them are joined, but only so th
 pointer ends at the same place, also at the edges of the screen, where the reader stops it.
 
 One event more, or a lost keyboard, mouse or output while the screen in front takes input, is a
-loss for that screen. If there were too many events, everything that waits for it is thrown away.
+loss for that screen. So is a keyboard that had no room for more keys before its driver read
+them (D3). If there were too many events, everything that waits for it is thrown away.
 On the desktop every loss does that, and a new epoch begins (D7a). After a loss no press of a key
 goes to that screen until there was a pause: a press counts again after 500 ms in which that
 screen itself was in front, with nothing of `dispd` over it, and no key was pressed or repeated,
@@ -1108,10 +1111,10 @@ Super key that hangs after a loss keeps the screen silent until it is let go or 
 This is about what goes away. What comes in the middle of a line is D7x.
 
 After the keyboard was lost, `dispd` cannot know that Shift, say, is still down: a letter
-after the pause then comes without it. A key that went down while the keyboard was closed
-is first heard of by its repeat, and that counts if it comes 500 ms or more after the
-opening. If a button of the mouse was down when the mouse closed and was let go before it
-opened again, the next click of that button is lost.
+after the pause then comes without it. A key that went down while the keyboard was closed,
+or among the keys that were lost, is first heard of by its repeat, and that counts if it comes
+500 ms or more after the opening or the loss. If a button of the mouse was down when the mouse
+closed and was let go before it opened again, the next click of that button is lost.
 
 *Where:* `Waiting`, `join`, `Pauses` and `Typing::hangs` in `user-std/dispd/src/room.rs`;
 `key_down`, `key_up`, `missed`, `repeat_missed`, `uncovered`, `front_hears`, `gone_by_itself` and
@@ -1219,7 +1222,9 @@ a review, the lock, the form for a link),
 `a_key_too_many_is_missing_in_the_line`,
 `what_is_lost_while_logind_answers_is_missing_in_the_line`,
 `a_form_on_another_screen_costs_a_console_no_pause`,
-`a_prompt_over_a_console_hides_its_line_too` and
+`a_prompt_over_a_console_hides_its_line_too`,
+`whatever_is_in_front_waits_after_the_driver_lost_keys` (a console, the desktop, a prompt, the
+login form, a review) and
 `a_line_is_covered_until_the_box_is_gone_from_the_screen` in
 `state/tests/waiting/boxes.rs`; and
 `a_wait_never_gets_shorter` in `room.rs` and `eight_keys_are_modifiers` in `keys.rs`. No boot checks

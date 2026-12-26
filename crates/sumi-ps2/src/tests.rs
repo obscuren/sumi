@@ -1,5 +1,5 @@
 //! Host tests of the PS/2 decoders: every key of the set 1 table, the `E0`/`E1` sequences,
-//! mouse packets with and without a wheel, resynchronisation, and random bytes.
+//! lost keys, mouse packets with and without a wheel, resynchronisation, and random bytes.
 
 use super::*;
 use std::vec::Vec;
@@ -370,4 +370,116 @@ fn random_mouse_bytes_never_panic() {
             }
         }
     }
+}
+
+/// What one reading gives after `typed` waited: the keyboard keeps 16 bytes and drops what comes
+/// then without a word, as QEMU does.
+fn read_after(typed: &[u8]) -> (Vec<(u16, bool)>, bool) {
+    let mut dec = KeyDecoder::new();
+    let mut reading = KeyReading::new();
+    let mut got = Vec::new();
+    for &byte in typed.iter().take(16) {
+        reading.take(byte);
+        got.extend(dec.feed(byte));
+    }
+    (got, reading.pause(false))
+}
+/// `n` letters, each pressed and let go.
+fn typed(n: usize) -> Vec<u8> {
+    (0x10..)
+        .take(n)
+        .flat_map(|make| [make, make | 0x80])
+        .collect()
+}
+
+/// The line that the owner of a slow machine typed ahead: its Return was gone.
+#[test]
+fn a_dropped_return_is_told() {
+    let mut line = typed(8);
+    line.extend([0x1C, 0x9C]);
+    let (got, lost) = read_after(&line);
+    assert!(!got.contains(&(0x28, true)));
+    assert_eq!(got.len(), 16, "nothing else shows it");
+    assert!(lost);
+}
+
+/// Whatever was dropped is told, and up to seven keys never are.
+#[test]
+fn no_drop_goes_untold_and_few_keys_are_no_loss() {
+    for n in 0..40 {
+        let all = typed(n);
+        let (_, lost) = read_after(&all);
+        assert!(lost || all.len() <= 16, "{n} keys");
+        // Eight keys fill it, and look the same whether or not a ninth was dropped.
+        assert_eq!(lost, n >= 8, "{n} keys");
+    }
+}
+
+/// Keys with a prefix and with Shift are longer. The count is of bytes, as the room is.
+#[test]
+fn a_chord_fills_the_room_with_fewer_keys() {
+    let up = [0xE0, 0x48, 0xE0, 0xC8];
+    assert!(!read_after(&up.repeat(3)).1);
+    assert!(read_after(&up.repeat(4)).1);
+    // The last byte that fits is a prefix. What follows it is gone.
+    let mut cut = typed(7);
+    cut.extend([0x39, 0xE0, 0x5B]);
+    let (got, lost) = read_after(&cut);
+    assert!(lost && !got.contains(&(0xE3, true)));
+}
+
+/// A keyboard that has no more room itself says so with a byte, 0x00 or 0xFF by its set of codes.
+#[test]
+fn a_keyboard_that_says_that_it_lost_keys_is_believed() {
+    for code in [0x00, 0xFF] {
+        assert!(read_after(&[0x1E, 0x9E, code, 0x1E, 0x9E]).1);
+        assert!(read_after(&[code]).1);
+        assert_eq!(KeyDecoder::new().feed(code), None);
+    }
+    for code in 0x01..=0xFE {
+        assert!(!read_after(&[code]).1, "{code:#x}");
+    }
+}
+
+/// Each key is read as it comes, for as long as the person types.
+#[test]
+fn typing_that_is_read_in_time_is_never_a_loss() {
+    for byte in typed(100) {
+        assert!(!read_after(&[byte]).1);
+    }
+}
+
+/// The driver reads a part and comes back for the rest.
+#[test]
+fn a_full_keyboard_that_is_read_in_two_parts_is_told_once() {
+    let line = typed(8);
+    for cut in 0..=line.len() {
+        let mut reading = KeyReading::new();
+        let mut told = 0;
+        for (part, more) in [(&line[..cut], true), (&line[cut..], false)] {
+            part.iter().for_each(|&byte| reading.take(byte));
+            told += usize::from(reading.pause(more));
+        }
+        assert_eq!(told, 1, "cut at {cut}");
+        assert!(!reading.pause(false), "the next one begins at nothing");
+    }
+}
+
+/// What was read before the controller was empty does not count for later keys.
+#[test]
+fn keys_that_were_read_in_time_do_not_add_up() {
+    let mut reading = KeyReading::new();
+    for byte in typed(100) {
+        reading.take(byte);
+        assert!(!reading.pause(false));
+    }
+}
+
+/// The keyboard repeats an arrow with its prefix.
+#[test]
+fn a_held_arrow_fills_the_room_with_eight_repeats() {
+    assert!(!read_after(&[0xE0, 0x48].repeat(7)).1);
+    assert!(read_after(&[0xE0, 0x48].repeat(8)).1);
+    assert!(!read_after(&[0x1E; 15]).1);
+    assert!(read_after(&[0x1E; 16]).1);
 }

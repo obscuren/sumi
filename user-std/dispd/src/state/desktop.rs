@@ -127,7 +127,9 @@ impl State {
         }
         self.blocked_keys.contains(&e.code)
     }
-    /// In-band loss: the decoder still tracks held keys and sends repeats.
+    /// The driver lost events, or its queue was full. After a full queue it still knows which keys
+    /// are down and sends their repeats. After a keyboard without room it starts anew, and a key
+    /// that is still down comes back as a press.
     pub fn reset_reader(&mut self, mouse: bool) {
         if mouse {
             self.buttons_down = 0;

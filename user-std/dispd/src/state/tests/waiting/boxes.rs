@@ -270,6 +270,70 @@ fn a_password_that_lost_its_middle_is_not_sent() {
     assert_eq!(s.shown_box(1).unwrap().typed, 3);
 }
 
+/// The keyboard had no room for the end of a line, Return and what let Shift and a key go
+/// among it. Its driver starts anew, so a key that is pressed again is a press.
+#[test]
+fn whatever_is_in_front_waits_after_the_driver_lost_keys() {
+    type Hears = fn(&mut State) -> usize;
+    type Front = (&'static str, fn() -> State, Hears);
+    let window: Hears = |s| behind(s).len();
+    let fronts: [Front; 5] = [
+        ("console", || before(1), window),
+        ("desktop", || before(DESKTOP), window),
+        (
+            "prompt",
+            || {
+                let mut s = before(1);
+                prompt(&mut s, 9, 0);
+                s
+            },
+            |s| s.shown_box(1).map_or(0, |b| b.typed),
+        ),
+        ("login form", greeted, |s| s.greeter().unwrap().name.len()),
+        (
+            "review",
+            || {
+                let mut s = before(DESKTOP);
+                review(&mut s, 0);
+                s
+            },
+            window,
+        ),
+    ];
+    for (name, front, hears) in fronts {
+        for (after, counts) in [(2, false), (499, false), (600, true)] {
+            let mut s = front();
+            if name != "review" {
+                press(&mut s, 1000, usage::LEFT_SHIFT);
+                press(&mut s, 1010, 4);
+            }
+            s.clock(1100 * MS);
+            let reset = input::InputReset { generation: 1 };
+            s.device_message(input::DeviceMessage::Reset(reset), false);
+            match name {
+                "login form" => displayed(&mut s, 1101),
+                // It ends, and the window behind it waits.
+                "review" => {
+                    assert!(!s.reviewing());
+                    revealed(&mut s, 1101);
+                }
+                _ => (),
+            }
+            s.sent_state();
+            let had = hears(&mut s);
+            stroke(&mut s, 1100 + after, 4);
+            assert_eq!(s.mods.bits(), 0, "{name}: Shift hangs");
+            let has = hears(&mut s);
+            let got = if matches!(name, "prompt" | "login form") {
+                has - had
+            } else {
+                has
+            };
+            assert_eq!(got, usize::from(counts), "{name} {after} ms");
+        }
+    }
+}
+
 /// Another program asks on another console. That is not the question in front.
 #[test]
 fn a_prompt_on_another_screen_does_not_stop_a_password() {

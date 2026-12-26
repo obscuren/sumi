@@ -2,7 +2,8 @@
 //!
 //! [`KeyDecoder`] turns scancode set 1 (what the controller sends with translation on) into USB
 //! HID usages (page 7) with a down/up flag; [`MouseDecoder`] turns the standard 3-byte packets,
-//! or the IntelliMouse 4-byte ones with a wheel, into [`MousePacket`]s.
+//! or the IntelliMouse 4-byte ones with a wheel, into [`MousePacket`]s. [`KeyReading`] tells
+//! whether keys were lost before they could be read.
 //!
 //! The bytes come from hardware and are untrusted: any sequence is accepted, an unknown code
 //! gives nothing, and neither decoder panics, indexes out of bounds or loops. Each `feed` does
@@ -158,6 +159,53 @@ const EXTENDED: &[(u8, u8)] = &[
     (0x5D, 0x65), // Menu
     (0x5E, 0x66), // Power
 ];
+
+/// The bytes that wait for the driver at most. A PS/2 keyboard has room for 16, and QEMU's too,
+/// which drops what comes then and says nothing.
+pub const KEYBOARD_ROOM: usize = 16;
+
+/// What a keyboard sends in place of the keys that it had no room for: 0x00, or 0xFF in set 1
+/// and after the controller's translation. Some send it also for more keys at once than they
+/// can tell apart. A key is missing then too.
+const KEYS_LOST: [u8; 2] = [0x00, 0xFF];
+
+/// The keyboard's bytes in one reading of the controller, from the first until it has no more.
+///
+/// If they are as many as there is room for, nobody can tell whether one more came, so that
+/// counts as a loss. With fewer nothing was dropped. A driver that reads in time sees one key
+/// or two. It takes a stop in which eight letters, four capitals or four arrows are typed, or in
+/// which an arrow is held for about 0.3 s: each of its repeats is two bytes.
+#[derive(Clone, Debug, Default)]
+pub struct KeyReading {
+    bytes: usize,
+    told: bool,
+}
+
+impl KeyReading {
+    pub const fn new() -> Self {
+        KeyReading {
+            bytes: 0,
+            told: false,
+        }
+    }
+
+    /// Counts the next byte from the keyboard, whatever it means.
+    pub fn take(&mut self, byte: u8) {
+        self.bytes = self.bytes.saturating_add(1);
+        self.told |= KEYS_LOST.contains(&byte);
+    }
+
+    /// The driver stops reading for now, and the controller may have `more`. Whether keys were
+    /// lost, or may have been. The count goes on only if there is more and no loss: a full
+    /// keyboard that is read in two parts is one reading.
+    pub fn pause(&mut self, more: bool) -> bool {
+        let lost = self.told || self.bytes >= KEYBOARD_ROOM;
+        if lost || !more {
+            *self = KeyReading::new();
+        }
+        lost
+    }
+}
 
 /// Where a [`KeyDecoder`] is within a multi-byte sequence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

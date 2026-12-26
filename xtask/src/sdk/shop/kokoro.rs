@@ -297,10 +297,12 @@ fn question() -> Vec<Act> {
         key("sendkey esc"),
         gone("rows-gone"),
         pause(REST),
-        // The letters come before the first picture. `llmfake` knows the word only if they are all there and
-        // in order.
-        Do(Step::Batch(&["meta_l-spc", "s", "i", "l", "e", "n", "t"])),
+        // These letters come before the first picture. `llmfake` knows the word only if they are all there and
+        // in order. More would fill the keyboard. The line comes only after the guest has read Super+Space, so
+        // then there is room for the rest, however long it stands still.
+        Do(Step::Batch(&["meta_l-spc", "s", "i", "l", "e"])),
         log(RUNNER),
+        Do(Step::Type("nt")),
         // It looks, and the labels have to be there for half a second.
         pause(2 * REST),
     ]);
@@ -576,7 +578,7 @@ mod tests {
             })
             .collect();
         // What is asked in the panel comes after that.
-        let [before, a, b, opened, c, d, ASKED, again, AFTER] = typed[..] else {
+        let [before, a, b, opened, c, d, ASKED, again, "nt", AFTER] = typed[..] else {
             panic!("{typed:?}")
         };
         assert_eq!(([a, b], [c, d]), (OPENED, AGAIN));

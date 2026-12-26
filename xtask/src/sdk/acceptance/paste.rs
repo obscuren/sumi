@@ -48,6 +48,8 @@ struct Part {
     what: &'static str,
     /// In one go. The last one opens the panel for the name of the file, but not in `NOTHING`.
     keys: &'static [&'static str],
+    /// This opens the panel instead, if it would fill the keyboard. It goes when there is room again.
+    panel: Option<&'static str>,
     file: &'static str,
     text: &'static str,
 }
@@ -56,6 +58,7 @@ struct Part {
 const NOTHING: Part = Part {
     what: "Super+V with an empty clipboard, then at once Return and x",
     keys: &["meta_l-v", "ret", "x"],
+    panel: None,
     file: "nothing.txt",
     text: "x",
 };
@@ -64,12 +67,14 @@ const PARTS: [Part; 4] = [
     Part {
         what: "Super+V, then at once Return and x",
         keys: &["meta_l-v", "ret", "x", "ctrl-s"],
+        panel: None,
         file: "return.txt",
         text: "suminine\nx",
     },
     Part {
         what: "two quick Super+V, then at once z",
-        keys: &["meta_l-v", "meta_l-v", "z", "ctrl-s"],
+        keys: &["meta_l-v", "meta_l-v", "z"],
+        panel: Some("sendkey ctrl-s"),
         file: "twice.txt",
         text: "sumininesumininez",
     },
@@ -78,7 +83,8 @@ const PARTS: [Part; 4] = [
         // The question about the changes takes no Ctrl+Shift+S. Without a question the panel
         // opens. This passes even in a Kami that does not wait, probably because Ctrl is a press of
         // its own and gives the desktop time to answer before the W.
-        keys: &["meta_l-v", "ctrl-w", "ctrl-shift-s"],
+        keys: &["meta_l-v", "ctrl-w"],
+        panel: Some("sendkey ctrl-shift-s"),
         file: "close.txt",
         text: "sumininekept",
     },
@@ -178,6 +184,7 @@ fn steps<'a>(shots: &'a Shots, saves: &'a [String]) -> Vec<Step<'a>> {
             look::COUNTS,
             Batch(part.keys),
         ]);
+        steps.extend(part.panel.map(Monitor));
         if part.file == "close.txt" {
             // Nothing has answered: Return does, with Cancel. Else it is a new line in the text.
             steps.extend([

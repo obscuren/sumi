@@ -174,6 +174,8 @@ pub enum Dropping {
     /// Writing them to the reader failed with this error (its queue is full, its job cannot
     /// pay, …); the reader stays connected.
     Refused(Error),
+    /// The device itself had no room for more ([`Nodes::lost`]).
+    Device,
 }
 
 impl fmt::Display for Dropping {
@@ -181,6 +183,7 @@ impl fmt::Display for Dropping {
         match self {
             Dropping::Full => write!(f, "reader is behind; dropping events"),
             Dropping::Refused(e) => write!(f, "reader cannot take events ({e:?}); dropping them"),
+            Dropping::Device => write!(f, "the device had no more room; input lost"),
         }
     }
 }
@@ -342,6 +345,16 @@ impl Nodes {
         }
         n.pending.push(event);
         None
+    }
+
+    /// The device of node `node` lost input before the driver read it. The reader hears of it
+    /// before anything else, and what waits for it goes too: a line without its middle. The
+    /// node's name and [`Dropping::Device`] if that starts a drop episode (to log).
+    pub fn lost(&mut self, node: usize) -> Option<(&'static str, Dropping)> {
+        let n = self.nodes.get_mut(node)?;
+        n.reader?;
+        n.invalidate(0);
+        n.drop_for(Dropping::Device)
     }
 
     /// Earliest outstanding reset. The driver arms its port wait to this deadline.

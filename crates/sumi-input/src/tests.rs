@@ -515,3 +515,57 @@ fn virtio_turns_the_wheel_the_other_way() {
         assert_eq!(Mouse::virtio_axis(code, value), axis, "{code} {value}");
     }
 }
+
+/// The device lost keys before the driver could read them.
+#[test]
+fn what_a_device_lost_is_one_reset_and_one_line() {
+    let mut n = published();
+    // Nobody reads: nobody missed anything.
+    assert_eq!(n.lost(KBD), None);
+    assert_eq!(n.lost(7), None);
+    n.open(Some(KBD_NODE), READER, "", 0).unwrap();
+    n.open(Some(MOUSE_NODE), SECOND, "", 0).unwrap();
+    assert_eq!(n.retry_at(), None, "no debt from before the reader");
+    n.push(KBD, key(4, 1, 1));
+    n.push(MOUSE, ev(REL, 0, 9));
+    assert_eq!(n.lost(KBD), Some(("kbd", Dropping::Device)));
+    // Again before the reader heard of it: the same loss.
+    assert_eq!(n.lost(KBD), None);
+    // What was read of the line does not go without its rest. The mouse lost nothing.
+    assert_eq!(
+        flush(&mut n, Ok(())),
+        (vec![(READER, 0), (SECOND, 1)], vec![])
+    );
+    n.push(KBD, key(5, 1, 2));
+    assert_eq!(flush(&mut n, Ok(())).0, [(READER, 1)]);
+    // The next loss is another one.
+    assert_eq!(n.lost(KBD), Some(("kbd", Dropping::Device)));
+    let mut resets = vec![];
+    n.flush(
+        0,
+        |_, b| {
+            resets.extend(matches!(b, Batch::Reset(2)).then_some(2));
+            Ok(())
+        },
+        |_, _| panic!(),
+    );
+    assert_eq!(resets, [2]);
+}
+
+/// The reader takes nothing for now. The reset waits, and no key passes it.
+#[test]
+fn a_loss_that_cannot_be_told_yet_is_told_first() {
+    let mut n = published();
+    n.open(Some(KBD_NODE), READER, "", 0).unwrap();
+    n.lost(KBD);
+    assert_eq!(flush(&mut n, Err(Error::ShouldWait)).0, [(READER, 0)]);
+    n.push(KBD, key(4, 1, 1));
+    assert_eq!(flush(&mut n, Ok(())).0, [(READER, 0), (READER, 1)]);
+}
+
+/// The line in the log is read by others than the person who typed.
+#[test]
+fn the_line_of_a_loss_names_no_key_and_no_number() {
+    let line = std::format!("{}", Dropping::Device);
+    assert_eq!(line, "the device had no more room; input lost");
+}

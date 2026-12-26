@@ -22,6 +22,8 @@
 //!    the keyboard's decoder (`sumi-ps2`) → the events (`sumi-input`) to the readers →
 //!    re-arm. A key's make while it is down is value 2 (autorepeat). The wheel is passed on
 //!    with the device's sign (positive: rolled toward the user, scrolling down, like y).
+//!    If the keyboard had no room for more keys before they were read, the reader is told that
+//!    input was lost instead of getting the rest of a line (`KeyReading`).
 //!
 //! Exit codes: 1 a bootstrap handle is missing (or an `ns` one is there: a driver must have
 //! none) or the device is not a PS/2 controller; 2 the
@@ -33,7 +35,7 @@ extern crate alloc;
 
 use sumi_input::{Keys, Mouse};
 use sumi_proto::device::Bus;
-use sumi_ps2::{KeyDecoder, MouseDecoder, MousePacket};
+use sumi_ps2::{KeyDecoder, KeyReading, MouseDecoder, MousePacket};
 use sumi_rt::driver::{InputServer, IoPorts, Irq, holds_no_namespace, raise_priority, take_device};
 use sumi_rt::{
     Handle, PACKET_USER, Packet, WAIT_FOREVER, bootstrap, clock_get, debug_format, debug_write,
@@ -248,6 +250,8 @@ struct Driver {
     mouse: Option<MouseDecoder>,
     /// The keys held down (for autorepeat) and the mouse's buttons (`sumi-input`).
     down: Keys,
+    /// The keyboard's bytes since the controller was empty.
+    reading: KeyReading,
     buttons: Mouse,
     server: InputServer,
     port: Handle,
@@ -289,6 +293,15 @@ impl Driver {
         for event in events {
             self.server.push(MOUSE, event);
         }
+    }
+
+    /// Keys may be missing, so what the decoder and the keys that are down say is worth
+    /// nothing: the byte after a prefix can be gone, or the one that lets a key go. A key that
+    /// still seemed down would do nothing when it is pressed again.
+    fn keys_lost(&mut self) {
+        self.keys = KeyDecoder::new();
+        self.down = Keys::new();
+        self.server.lost(KBD);
     }
 
     /// Reads the data port while the controller has a byte, routing each by the status
@@ -346,8 +359,12 @@ impl Driver {
             if status & FROM_MOUSE != 0 {
                 self.mouse_byte(byte, now);
             } else {
+                self.reading.take(byte);
                 self.key_byte(byte, now);
             }
+        }
+        if self.reading.pause(more) {
+            self.keys_lost();
         }
         self.server.flush();
         more
@@ -447,6 +464,7 @@ fn main() -> i64 {
         keys: KeyDecoder::new(),
         mouse: mouse.ok().map(MouseDecoder::new),
         down: Keys::new(),
+        reading: KeyReading::new(),
         buttons: Mouse::new(),
         server,
         port,

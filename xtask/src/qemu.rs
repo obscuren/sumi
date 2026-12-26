@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use crate::guest::Guest;
+use crate::key_room::{self, KeyRoom};
 use crate::net::NetProfile;
 use crate::pace::Pace;
 
@@ -763,13 +764,15 @@ pub enum Step<'a> {
     },
     /// Type this text on the QEMU monitor once the steps before it are met: one `sendkey` a
     /// character ([`type_keys`]: printable ASCII and `\n` for Return), each held
-    /// [`TYPE_HOLD_MS`] and [`TYPE_GAP`] apart (plan 7d Task 4, ruling L26).
+    /// [`TYPE_HOLD_MS`] and at least [`TYPE_GAP`] apart (plan 7d Task 4, ruling L26). Every key
+    /// waits until the keyboard has room for it ([`KeyRoom`]).
     Type(&'a str),
     Secret(Protected<'a>),
     /// Press these keys (QEMU's names, `meta_l-v`) once the steps before it are met. All go to QEMU
     /// in one write, so none waits for the answer to the one before, and each is held
     /// [`BATCH_HOLD_MS`]. The last has to differ from the others, or the run fails. For a press
-    /// that has to come before the guest has done what the one before it asks for.
+    /// that has to come before the guest has done what the one before it asks for. They must not
+    /// fill the keyboard ([`key_room::MOST`]), or nothing starts.
     Batch(&'a [&'a str]),
     /// The steps from here on, up to the next `Part`, check this. An error names it first. Met as
     /// soon as it is reached.
@@ -1901,6 +1904,11 @@ fn run_script(
     console: &Console,
     quiet: Quiet,
 ) -> Result<(), String> {
+    for step in script {
+        if let Step::Batch(keys) = step {
+            key_room::batch_bytes(keys)?;
+        }
+    }
     if let Some(path) = monitor {
         // The picture and the cores too: those of an earlier boot must not be taken for this one's.
         for path in [path, &picture_path(path), &cores_path(path)] {
@@ -1981,6 +1989,7 @@ fn run_script(
     let mut connected: Option<Monitor> = None;
     // When the next monitor command may go (serial lines queue up meanwhile; none is lost).
     let mut next_send = Instant::now();
+    let mut keys = KeyRoom::default();
     // A `Within` step's bound: (when, its seconds, the step it bounds).
     let mut within: Option<(Instant, u64, usize)> = None;
     // A `NotWithin` step's bound: (not before, its seconds, the step it bounds).
@@ -2035,7 +2044,8 @@ fn run_script(
                 let command = command.as_str();
                 // Each command its gap ([`MONITOR_GAP`], or [`TYPE_GAP`] for a typed key)
                 // after the last; none waits after itself, so a `NotWithin` step's clock starts
-                // as the last key goes.
+                // as the last key goes. A key also waits for room in the keyboard.
+                next_send = keys.free_at(command, next_send.max(Instant::now()));
                 if dump.is_some() && next_send >= until {
                     break 'watch Err("timed out waiting for screen pixels".into());
                 }
@@ -2082,6 +2092,7 @@ fn run_script(
                     console.line(&format!("xtask: monitor {command:?}: {}", answer.trim()));
                 }
                 last_sent = Instant::now();
+                keys.sent(command, last_sent);
                 next_send = last_sent + gap;
                 if let Some((path, wait_for)) = dump {
                     match check_screendump(path, wait_for, answer) {
@@ -3919,6 +3930,74 @@ mod tests {
             let _ = tx.send((result.expect_err("the line never comes"), started.elapsed()));
         });
         rx.recv_timeout(bound).ok()
+    }
+
+    /// Runs `steps` against a fake monitor. The result, and when each line came to it.
+    fn sent_by(steps: &[Step], name: &str) -> (Result<(), String>, Vec<(Instant, String)>) {
+        use std::io::Write;
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!("sumi-xtask-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mon.sock");
+        // What an earlier boot left goes first, and QEMU opens its own then.
+        std::fs::write(&path, "").unwrap();
+        let (tx, rx) = mpsc::channel();
+        let own = path.clone();
+        std::thread::spawn(move || {
+            while own.exists() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let Ok(listener) = UnixListener::bind(&own) else {
+                return;
+            };
+            let (mut s, _) = listener.accept().unwrap();
+            s.write_all(b"(qemu) ").unwrap();
+            for line in BufReader::new(s.try_clone().unwrap()).lines() {
+                let Ok(line) = line else { return };
+                let answered = s.write_all(format!("{line}\r\n(qemu) ").as_bytes());
+                if tx.send((Instant::now(), line)).is_err() || answered.is_err() {
+                    return;
+                }
+            }
+        });
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "exec sleep 30"]);
+        let quiet = Quiet {
+            first: Duration::from_secs(20),
+            between: Duration::from_secs(20),
+        };
+        let wait = Duration::from_secs(20);
+        let console = Console::kept();
+        let ran = run_watched(cmd, steps, &[], false, wait, Some(&path), &console, quiet);
+        let _ = std::fs::remove_dir_all(&dir);
+        (ran, rx.try_iter().collect())
+    }
+
+    #[test]
+    fn a_key_waits_for_room_in_the_keyboard() {
+        let steps = [
+            Step::Batch(&["meta_l-v", "meta_l-v", "z"]),
+            Step::Type("a"),
+            Step::Monitor("mouse_move 1 1"),
+        ];
+        let (ran, lines) = sent_by(&steps, "room");
+        assert_eq!(ran, Ok(()));
+        let texts: Vec<_> = lines.iter().map(|(_, line)| line.as_str()).collect();
+        let batch = ["sendkey meta_l-v 1", "sendkey meta_l-v 1", "sendkey z 1"];
+        assert_eq!(texts[..3], batch);
+        assert_eq!(texts[3..], ["sendkey a 20", "mouse_move 1 1"]);
+        let after = lines[3].0 - lines[2].0;
+        assert!(after >= key_room::STILL, "{after:?}");
+    }
+
+    #[test]
+    fn keys_that_fill_the_keyboard_start_nothing() {
+        let keys = ["meta_l-v", "meta_l-v", "ctrl-s"];
+        let (ran, lines) = sent_by(&[Step::Batch(&keys)], "full");
+        let why = ran.unwrap_err();
+        assert!(why.contains("16 bytes"), "{why}");
+        assert!(lines.is_empty());
     }
 
     #[test]
