@@ -9,7 +9,10 @@ use std::{
 };
 #[cfg(any(test, target_os = "sumi"))]
 use {
-    super::{Result, draw::Screen},
+    super::{
+        Result,
+        draw::{Memory, Screen},
+    },
     sumi_proto::window::desktop::sheet::{CLOSED, CONVERSATION, LEAST, RUNNER, WINDOW},
 };
 
@@ -65,6 +68,9 @@ struct Inner {
     /// Until when the edge moves at least.
     moves: State<bool>,
     until: Cell<Option<u64>>,
+    /// When the memory of a picture was last given back, and until when it is kept now.
+    given: Cell<Option<u64>>,
+    keeps: Cell<Option<u64>>,
     rests: State<u64>,
     moved: RefCell<Option<Moved>>,
 }
@@ -95,6 +101,10 @@ const SLIDE: u64 = 400_000_000;
 /// down by itself after a lock.
 #[cfg(any(test, target_os = "sumi"))]
 const PATIENCE: u64 = 2_000_000_000;
+/// A closed sheet that draws again within this time keeps its memory until it draws no more. An app that counts
+/// seconds draws once in each.
+#[cfg(any(test, target_os = "sumi"))]
+const QUIET: u64 = 1_500_000_000;
 
 impl Sheet {
     #[must_use]
@@ -290,6 +300,42 @@ impl Sheet {
         }
         Ok(place == Place::Ready || done)
     }
+    /// Closed, it waits without the memory of its picture, which is as wide as the screen. It can wait so
+    /// all day. When it opens, the desktop shows its own copy until the next picture. `due` is that the
+    /// app still has to draw. Says when the loop has to come round for this.
+    pub(super) fn gives_back(&self, w: &mut impl Screen, due: bool, now: u64) -> u64 {
+        const NOT_NOW: u64 = u64::MAX;
+        if self.0.place.get() != Place::Ready || self.at() != At::Closed {
+            return NOT_NOW;
+        }
+        let memory = w.memory();
+        if due || memory == Memory::Sent {
+            // An answer can come in pieces while nobody looks. New memory for each would be two more
+            // requests every time.
+            let again = self
+                .0
+                .given
+                .get()
+                .is_some_and(|at| now < at.saturating_add(QUIET));
+            if again || self.0.keeps.get().is_some() {
+                self.0.keeps.set(Some(now.saturating_add(QUIET)))
+            }
+            return NOT_NOW;
+        }
+        if memory == Memory::None || self.0.wish.get().is_some() {
+            return NOT_NOW;
+        }
+        if let Some(until) = self.0.keeps.get().filter(|until| now < *until) {
+            return until;
+        }
+        // It can be about to open. The loop reads that next, and comes back here.
+        if !w.sheet_waits() {
+            w.give_back();
+            self.0.given.set(Some(now));
+            self.0.keeps.set(None)
+        }
+        NOT_NOW
+    }
     /// When to come round to forget a wish.
     pub(super) fn wakes(&self) -> u64 {
         let wish = self.0.wish.get();
@@ -355,6 +401,10 @@ mod tests {
         /// What the loop has not read yet.
         unread: VecDeque<(u32, u32)>,
         asked: Vec<(u32, u32)>,
+        memory: Memory,
+        /// Too much to do to take the memory.
+        busy: bool,
+        given_back: u32,
     }
     impl Screen for Desktop {
         fn input_supported(&self) -> bool {
@@ -381,6 +431,16 @@ mod tests {
         }
         fn sheet_waits(&mut self) -> bool {
             !self.unread.is_empty()
+        }
+        fn memory(&self) -> Memory {
+            self.memory
+        }
+        fn give_back(&mut self) {
+            assert_eq!(self.memory, Memory::Idle);
+            self.given_back += 1;
+            if !self.busy {
+                self.memory = Memory::None
+            }
         }
     }
     /// It has drawn, and waits closed.
@@ -414,6 +474,150 @@ mod tests {
         assert!(sheet.drawn() && !sheet.drawn());
         assert!(sheet.turn(&mut w, 0).unwrap());
         assert_eq!((w.asked.len(), sheet.at()), (4, At::Closed));
+    }
+
+    /// Whether it gives the memory of a picture back that the desktop has taken.
+    fn gives(sheet: &Sheet, w: &mut Desktop, now: u64) -> bool {
+        (w.memory, w.given_back) = (Memory::Idle, 0);
+        sheet.gives_back(w, false, now);
+        w.given_back == 1
+    }
+
+    #[test]
+    fn it_waits_without_the_memory_of_its_picture() {
+        let mut w = Desktop::default();
+        // Its first picture makes it ready.
+        let new = Sheet::default();
+        new.takes_place();
+        assert!(!gives(&new, &mut w, 0));
+        new.turn(&mut w, 0).unwrap();
+        assert!(!gives(&new, &mut w, 0));
+        new.drawn();
+        assert!(gives(&new, &mut w, 0));
+        for (position, closed) in [
+            (RUNNER, false),
+            (CONVERSATION, false),
+            (WINDOW, false),
+            (CLOSED, true),
+        ] {
+            let sheet = waiting(&mut w);
+            sheet.event(position, 65);
+            assert_eq!(gives(&sheet, &mut w, 0), closed, "{position}");
+        }
+        // Every other app keeps its picture.
+        assert!(!gives(&Sheet::default(), &mut w, 0));
+    }
+
+    #[test]
+    fn it_keeps_the_memory_while_a_request_is_on_its_way() {
+        let mut w = Desktop {
+            refuses: true,
+            ..Default::default()
+        };
+        let sheet = waiting(&mut Desktop::default());
+        sheet.asked();
+        assert!(!gives(&sheet, &mut w, 0));
+        // Refused, and then taken.
+        for refuses in [true, false] {
+            w.refuses = refuses;
+            sheet.turn(&mut w, 0).unwrap();
+            assert!(!gives(&sheet, &mut w, 0));
+        }
+        sheet.turn(&mut w, PATIENCE).unwrap();
+        assert!(gives(&sheet, &mut w, PATIENCE));
+    }
+
+    #[test]
+    fn it_keeps_the_memory_while_a_word_waits() {
+        let mut w = Desktop::default();
+        let sheet = waiting(&mut w);
+        w.unread = [(RUNNER, 65)].into();
+        assert!(!gives(&sheet, &mut w, 0));
+        comes_round(&sheet, &mut w, 0);
+        assert!(!gives(&sheet, &mut w, 0));
+        w.unread = [(CLOSED, 0)].into();
+        comes_round(&sheet, &mut w, 0);
+        assert!(gives(&sheet, &mut w, 0));
+    }
+
+    #[test]
+    fn it_keeps_the_memory_of_a_picture_that_is_not_answered_or_still_due() {
+        let mut w = Desktop::default();
+        let sheet = waiting(&mut w);
+        w.memory = Memory::Sent;
+        assert_eq!(sheet.gives_back(&mut w, false, 0), u64::MAX);
+        w.memory = Memory::Idle;
+        assert_eq!(sheet.gives_back(&mut w, true, 0), u64::MAX);
+        assert_eq!(w.given_back, 0);
+        sheet.gives_back(&mut w, false, 0);
+        assert_eq!(w.given_back, 1);
+    }
+
+    #[test]
+    fn a_closed_sheet_gives_back_once_and_sleeps() {
+        let mut w = Desktop::default();
+        let sheet = waiting(&mut w);
+        w.memory = Memory::Idle;
+        for now in 0..100 {
+            assert_eq!(sheet.gives_back(&mut w, false, now * QUIET / 10), u64::MAX);
+            // It is no reason to ask for anything.
+            assert!(sheet.turn(&mut w, now).unwrap());
+        }
+        assert_eq!((w.given_back, w.asked.len()), (1, 0));
+    }
+
+    #[test]
+    fn a_busy_desktop_is_asked_again_to_take_the_memory() {
+        let mut w = Desktop {
+            memory: Memory::Idle,
+            busy: true,
+            ..Default::default()
+        };
+        let sheet = waiting(&mut w);
+        for round in 1..4 {
+            // Nothing wakes the loop for this alone. It tries at each round that something else brings.
+            assert_eq!(sheet.gives_back(&mut w, false, round), u64::MAX);
+            assert_eq!((w.memory, w.given_back), (Memory::Idle, round as u32));
+            // The app goes on as before.
+            assert!(sheet.turn(&mut w, round).unwrap());
+            assert_eq!((sheet.at(), w.asked.len()), (At::Closed, 0));
+        }
+        w.busy = false;
+        for round in 4..9 {
+            sheet.gives_back(&mut w, false, round);
+        }
+        assert_eq!((w.memory, w.given_back), (Memory::None, 4));
+    }
+
+    /// New memory for each picture would be two more requests for each piece of an answer.
+    #[test]
+    fn pictures_in_a_row_share_their_memory_until_the_last_one() {
+        const MS: u64 = 1_000_000;
+        // Pieces of an answer, and the seconds that somebody waits.
+        for pace in [16 * MS, 200 * MS, 1000 * MS] {
+            let mut w = Desktop::default();
+            let sheet = waiting(&mut w);
+            let mut taken = 0;
+            let mut sent = 0;
+            for piece in 0..50 {
+                sent = piece * pace;
+                taken += u32::from(w.memory == Memory::None);
+                w.memory = Memory::Sent;
+                sheet.gives_back(&mut w, false, sent);
+                w.memory = Memory::Idle;
+                sheet.gives_back(&mut w, false, sent + 5 * MS);
+            }
+            assert_eq!((taken, w.given_back), (2, 1), "{pace}");
+            // The loop wakes for the end by itself.
+            let until = sheet.gives_back(&mut w, false, sent + 6 * MS);
+            assert_eq!(until, sent + QUIET);
+            assert_eq!(sheet.gives_back(&mut w, false, until), u64::MAX);
+            assert_eq!(w.given_back, 2);
+            // One alone much later goes back at once.
+            w.memory = Memory::Sent;
+            sheet.gives_back(&mut w, false, until + QUIET);
+            assert!(gives(&sheet, &mut w, until + QUIET));
+        }
     }
 
     #[test]
@@ -906,7 +1110,9 @@ mod tests {
         at("}.min(rest);");
         // One event is read in each turn, after all this, and the words of the sheet in their order.
         assert!(may < at("matchbroker.wait(w,&mutapp,&mutscene,shown,tick)"));
-        assert!(may < at("draw::draw(w,"));
+        let draws = at("draw::draw(w,");
+        let gives = at("tick=tick.min(services.6.gives_back(w,redraw,sumi_rt::clock_get()));");
+        assert!(may < draws && draws < gives);
         let asked = at(
             "ifwork.intent==Intent::Reopen{self.sheet.asked();self.sheet.turn(w,clock_get())?;}",
         );

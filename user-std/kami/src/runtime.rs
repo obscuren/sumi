@@ -1798,6 +1798,7 @@ fn run(
                 true => draw::draw(w, &mut scene, c, active, &mut redraw, &mut text),
                 false => Ok(()),
             });
+            tick = tick.min(services.6.gives_back(w, redraw, sumi_rt::clock_get()));
             if let Err(error) = drawn {
                 // A failed channel write can report PeerClosed before
                 // the next receive marks the window disconnected.

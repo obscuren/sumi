@@ -17,6 +17,19 @@ pub(super) trait Screen {
     fn sheet(&mut self, position: u32, height: u32) -> Result<bool>;
     /// Whether the desktop has said something of the sheet that the loop has still to read.
     fn sheet_waits(&mut self) -> bool;
+    fn memory(&self) -> Memory;
+    /// Gives the memory of the last picture back. The desktop has its own copy of it, and the next
+    /// `prepare_single` gets new memory. If the desktop is busy, nothing happens.
+    fn give_back(&mut self);
+}
+/// What a window has of the memory for its pictures.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) enum Memory {
+    #[default]
+    None,
+    /// The picture in it is on its way, and the desktop has not answered yet.
+    Sent,
+    Idle,
 }
 
 #[cfg(target_os = "sumi")]
@@ -48,6 +61,18 @@ impl Screen for sumi_window::Window {
     }
     fn sheet_waits(&mut self) -> bool {
         self.sheet_waits()
+    }
+    fn memory(&self) -> Memory {
+        match (self.is_pending(), self.has_idle()) {
+            (true, _) => Memory::Sent,
+            (false, true) => Memory::Idle,
+            (false, false) => Memory::None,
+        }
+    }
+    fn give_back(&mut self) {
+        // Nobody needs this, so no error of it ends the app. If the connection is lost, the loop hears it
+        // from its next `poll`.
+        let _ = self.unregister_idle();
     }
 }
 
@@ -186,6 +211,12 @@ mod tests {
             unreachable!()
         }
         fn sheet_waits(&mut self) -> bool {
+            unreachable!()
+        }
+        fn memory(&self) -> Memory {
+            unreachable!()
+        }
+        fn give_back(&mut self) {
             unreachable!()
         }
     }

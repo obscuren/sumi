@@ -631,6 +631,14 @@ impl Window {
         let n = Unregister { buffer }.encode(&mut b)?;
         self.request(&mut b[..n], None).map(drop)
     }
+    /// Whether a picture is on its way, and windowd has not answered it yet.
+    pub fn is_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+    /// Whether [`Self::unregister_idle`] has something to give back.
+    pub fn has_idle(&self) -> bool {
+        self.live && self.buffers.iter().any(|b| b.state == LeaseState::Free)
+    }
     /// Release idle mappings before replacing a buffer pair. What windowd does
     /// not take back now stays until the next call.
     pub fn unregister_idle(&mut self) -> Result<()> {

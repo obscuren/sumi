@@ -2331,7 +2331,8 @@ else. (What reading windows means is D7u.) `Kokoro.app` is in the graphical imag
   the reason to its standard error, which `logind` drops for a desktop today (A4).
 - **Kokoro starts with the desktop, closed, and costs nobody anything.** `appd` starts one copy in
   the place of the sheet (D7i), after the launcher first has its list. No login waits for it. It draws one
-  picture that nobody sees, and then waits. The launcher starts programs. The person opens Kokoro from it, or by the
+  picture that nobody sees, and then waits. While it is closed and draws nothing, Kami gives the memory of its picture back, and `windowd`
+  keeps its own copy for the next opening. The launcher starts programs. The person opens Kokoro from it, or by the
   upper edge of the screen, and it comes as a panel at the top. While the screen is locked, `appd` tells `windowd` that the
   sheet has to stay shut. If the person closes Kokoro's window, it goes back to the top, closed, and does not
   end. If it is missing, ends or hangs, only

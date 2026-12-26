@@ -191,10 +191,11 @@ pub(super) fn exercise(large: bool) -> Vec<qemu::Step<'static>> {
     ]);
     steps.extend(close);
     steps.push(frame(DRAINED));
-    // Cold idle is 1721/1740 pages. Leave room for retained glyphs and
-    // broker collections, well below a surviving terminal's footprint.
-    // Without Kokoro x86 had 1940 here and ARM 1896. The one that waits in its place takes about 1000 more:
-    // 2968 and 2886, the same at both locks.
+    // A session without Kokoro had 1940 pages here on x86. A closed Kokoro takes about 1000 more, 900 of them
+    // for its program. While it kept the picture of its panel, there were 3020 on x86, 3080 there on the
+    // large screen, and 2938 on ARM, of which the picture was 82, 122 and 82. Kami gives that back.
+    // A heap grows by 16 pages at a time and never shrinks, so one such step can come late.
+    // A terminal that survives has more than 2000, and is found.
     steps.extend([
         Monitor("sendkey ctrl-alt-l"),
         ExpectAtMost {

@@ -180,6 +180,12 @@ impl draw::Screen for Screen {
     fn sheet_waits(&mut self) -> bool {
         unreachable!()
     }
+    fn memory(&self) -> draw::Memory {
+        unreachable!()
+    }
+    fn give_back(&mut self) {
+        unreachable!()
+    }
 }
 impl Screen {
     /// As `Keyboard::edits` in `windowd`, for letters and Space.
