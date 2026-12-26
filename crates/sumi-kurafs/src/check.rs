@@ -35,6 +35,8 @@
 //!      reads through that root's map. Revision 5 reads only newest-root data.
 //!    - Revisit shared metadata with the bounds of each view. Consecutive slots
 //!      publishing identical trees and feature state need only one walk.
+//!      A walk that does not read file data keeps the nodes it has read
+//!      (kept.rs), so another root visits them without a second read.
 //!      A history view includes its catalogue, active saved roots and retention
 //!      lists. Check each list against membership derived independently from
 //!      the roots. A drain protects its remaining extents individually.
@@ -194,6 +196,7 @@ use alloc::vec::Vec;
 
 mod authority;
 mod history;
+mod kept;
 mod layout;
 mod steps;
 pub use steps::CheckSteps;
@@ -440,9 +443,8 @@ struct Walk {
     /// Highest verified live key per selected volume, excluding detached and saved trees.
     last_objects: BTreeMap<u64, u64>,
     seen: BTreeMap<u64, Seen>,
-    /// At most 1 MiB of verified node payloads for a single metadata walk.
-    /// No file contents, I/O failures or cross-walk entries.
-    verified_nodes: VecDeque<(BlockPtr, Vec<u8>)>,
+    /// Nodes that read and decoded, for a walk that does not read file data.
+    kept: kept::Kept,
     /// The recomputed set, per chunk (bit layout of alloc.rs).
     bits: BTreeMap<u64, Vec<u8>>,
     /// Recomputed blocks in no chunk of the map.
@@ -493,7 +495,7 @@ impl Walk {
             data: false,
             last_objects: BTreeMap::new(),
             seen: BTreeMap::new(),
-            verified_nodes: VecDeque::new(),
+            kept: kept::Kept::default(),
             bits: BTreeMap::new(),
             outside: BTreeSet::new(),
             doubly: 0,
@@ -667,25 +669,22 @@ impl Walk {
         // has already checked owner, physical mapping and birth for it.
         if !self.read_data
             && !first
-            && let Some((_, bytes)) = self.verified_nodes.iter().find(|(p, _)| p == ptr)
+            && let Some(block) = self.kept.get(ptr)
         {
-            return Ok(decode_node(bytes, ptr, tree, exp.lo, exp.hi));
+            return Ok(decode_node(&block, ptr, tree, exp.lo, exp.hi));
         }
         let bytes = match self.block(store, ptr, first).await? {
             Ok(bytes) => bytes,
             Err(what) => return Ok(Err(what)),
         };
-        let node = decode_node(&bytes, ptr, tree, exp.lo, exp.hi);
+        let mut node = decode_node(&bytes, ptr, tree, exp.lo, exp.hi);
         if !self.read_data
-            && node.is_ok()
-            && !self.repaired.contains(&ptr.addr)
-            && bytes.len() == crate::BLOCK
+            && let Ok(node) = &mut node
         {
-            const MAX_VERIFIED_NODES: usize = 256;
-            if self.verified_nodes.len() >= MAX_VERIFIED_NODES {
-                self.verified_nodes.pop_front();
+            kept::strip(node);
+            if !self.repaired.contains(&ptr.addr) {
+                self.kept.put(ptr, node);
             }
-            self.verified_nodes.push_back((*ptr, bytes));
         }
         Ok(node)
     }
@@ -771,6 +770,14 @@ impl Walk {
             }
         }
         Ok(())
+    }
+
+    /// Makes room after a root. A block is in use from its birth until it is
+    /// freed, so an older root hardly ever reaches what this one does not.
+    fn forget_unreached(&mut self) {
+        let (seen, root) = (&self.seen, self.root);
+        self.kept
+            .retain(|addr| seen.get(&addr).is_some_and(|s| s.root == root));
     }
 
     /// Walks one kept root. Read its own chunk table before interpreting
@@ -1203,7 +1210,10 @@ impl Walk {
                             if stage.is_some_and(|s| s.obj == o) {
                                 self.pool_item(DamageKind::Tree);
                             }
-                            entries.push((k.obj, name.to_vec(), o.0));
+                            // Only a diagnosis says which path is damaged.
+                            if self.read_data {
+                                entries.push((k.obj, name.to_vec(), o.0));
+                            }
                         }
                         None => bad.push((k.obj, DamageKind::Decode)),
                     },
@@ -1864,7 +1874,9 @@ impl<D: Disk> Pool<D> {
             w.walk_root(&mut self.store, root, i, &mut lists, self.label.pool_uuid)
                 .await?;
             i += group.len();
+            w.forget_unreached();
         }
+        w.kept = kept::Kept::default();
         let oldest = self.ring.oldest().unwrap_or(0);
         w.pending(
             self.store.chunks(),

@@ -257,8 +257,11 @@ fn refused_cleanly(b: &mut Bench, q: &Job, what: &str) {
     clean(&mut b.p, what);
     scrub(b, what);
 }
-/// A whole scrub of a copy of the disk, which must find nothing.
+/// A whole scrub of a copy of the disk, which must find nothing. Older formats have no scrub.
 fn scrub(b: &mut Bench, what: &str) {
+    if !crate::format::STAGE6 {
+        return;
+    }
     let copy = SimDisk::from_image(b.p.disk_mut().image().to_vec());
     let mut p = Pool::open(Shared(Arc::new(Mutex::new(copy))), Mode::ReadWrite).unwrap();
     p.start_scrub([91; 16], b.t + S).unwrap();
