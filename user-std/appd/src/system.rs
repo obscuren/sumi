@@ -680,10 +680,15 @@ pub(crate) mod tests {
         let guest = &code["guest.rs"];
         assert!(guest.contains("ifletSome(end)=extras.programs{cmd.handle(\"programs\",end)"));
         assert!(guest.contains("programs.is_none()||sheet&&app.rights.programs"));
+        // The fixture has to name the role too, and starts nothing in it.
         assert_eq!(
             places(&code, "Role::Sheet"),
-            once("driver/desktop/sheet.rs")
+            [
+                ("driver/desktop/sheet.rs".into(), 1),
+                ("fixture/editor.rs".into(), 1)
+            ]
         );
+        assert!(code["fixture/editor.rs"].contains("Role::Sheet=>returnErr("));
         let sheet = &code["driver/desktop/sheet.rs"];
         assert!(sheet.contains("Launcher::new(child.owner,Role::Sheet,"));
     }
