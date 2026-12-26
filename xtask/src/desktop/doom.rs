@@ -32,6 +32,10 @@ pub(crate) fn check(place: &Place) -> Result<String, String> {
             tag: "windowd",
             text: "desk presented",
         },
+        Await {
+            tag: "windowd",
+            text: RUNNER_READY,
+        },
         Pause(900),
     ];
     steps.extend(std::iter::repeat_n("mouse_move -110 110", 18).map(Monitor));

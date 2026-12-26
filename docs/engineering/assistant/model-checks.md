@@ -194,7 +194,8 @@ memory, on the screen of 1280x800. It adds:
    Kokoro has looked into the window and does not only know its name. In no line may be "cannot look", as in
    "Kokoro cannot look at the windows now." Then a window of 330x230 comes and goes. The
    log says `size=330x208 serial=2`: below the open sheet each new window gets a smaller size right after its first
-   picture, and that first picture has no line. After that **Move to a window** in the menu of its name, by mouse and keys, makes a window of 640x480 of Kokoro.
+   picture, and that first picture has no line. After that **Move to a window** in the menu of its name, by mouse and keys, makes a window of 640x480 of Kokoro. `te` is typed there and taken
+   away again. Look at `open-rows.png`: the rows stand above the field, with the terminal marked.
 3. The terminal comes to the front. Super+Space, `te` and Enter are typed at once: that is for Kokoro's window, and a
    new terminal has to come. It opens a window of 360x260, so it had the keys, and ends. Then the first shell goes to `/sys`. Kokoro comes back to the front, and the shell waits
    for the same line with the new title. Then a window of 340x240 comes and goes. Kokoro was not in front
@@ -202,7 +203,8 @@ memory, on the screen of 1280x800. It adds:
 4. Its window closes, which sends Kokoro back to the top. The terminal is not covered any more, and `windowd` tells of no
    program that ended. Still nothing was asked. Then `ask hello` asks, and `/tmp/asked` has one question. So
    `llmfake` does keep what it gets, and "nothing was asked" says something.
-5. The same with `te` in the panel. Then Super+Space and the letters of `silent` are typed at once, and
+5. The same with `te` in the panel. It opens once more, and `t` and `e` are typed one by one. Look at `runner-rows.png` for the
+   rows in the small panel. They are taken away, and **Escape** closes it. Then Super+Space and the letters of `silent` are typed at once, and
    Enter comes when the labels have been there. `llmfake` knows the word only if all letters came, in order. The log has to say
    `size=1280x222`, the height with room to read. The mouse drags the lower edge up until the panel is closed, while
    the answer runs. Super+Space opens it again, and now it has to come at that height at once, and says again how long that took. Look at `back.png`:
@@ -219,7 +221,7 @@ again. In the second case it does so by itself after a second, once in each time
 all is well also if the first try to read a window never works. For this `llmfake` counts in the boot log how
 often Kokoro said it: `kept what Kokoro shows; windows it could not see so far: 1`. **Look for this line also when
 the check passed.** On a slow machine it can be there now and then. If it comes in every boot, and at the same
-place, something is wrong. Kokoro comes to the front six times before step 5 and three times in it, and with the sixth such line the boot
+place, something is wrong. Kokoro comes to the front six times before step 5 and four times in it, and with the sixth such line the boot
 fails: then most first tries failed, or the machine is too slow. One time in front can give two such lines, if the
 window is refused, then the list, and then the window again. "Cannot look" in step 2 is a fault, or `windowd` took more
 than 500 ms for the list. Kokoro asks for the list once more after a second, so a person would hardly see it, and the

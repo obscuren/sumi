@@ -1246,6 +1246,23 @@ fn without_a_model_apps_still_open() {
     assert_eq!(shelf.opened().unwrap().1, "Terminal");
 }
 
+/// `editor-check` waits for this height, on a disk without a model: it says that an app was found.
+#[test]
+fn one_app_and_no_model_have_this_height() {
+    let mut desk = Desk::new();
+    desk.models = Ok(Listing::default());
+    let mut shelf = Shelf::with(Rig::panel(desk, 1280));
+    shelf.opens();
+    shelf.lists();
+    assert_eq!(shelf.rig.high(), 87);
+    // No other app has a "v", so no letter on the way finds more.
+    for letter in ["v", "i", "e", "w"] {
+        shelf.rig.types(letter);
+        assert_eq!(shelf.rows().len(), 2, "{:?}", shelf.rows());
+        assert_eq!(shelf.rig.high(), 161);
+    }
+}
+
 /// The bar shows them whether Kokoro is open or not. A click there counts for what it showed.
 #[test]
 fn favourites_go_to_the_bar() {

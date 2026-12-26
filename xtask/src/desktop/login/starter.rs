@@ -22,13 +22,13 @@ fn told(text: &str) -> qemu::Step<'_> {
 }
 /// The launcher comes with its list, and goes again.
 fn opens_launcher(capture: &Path) -> Vec<qemu::Step<'_>> {
-    let mut steps = launcher_listed(capture, false).to_vec();
+    let mut steps = launcher_listed(capture).to_vec();
     steps.extend([Monitor("sendkey esc"), Pause(REST)]);
     steps
 }
 /// A new terminal from the launcher, and back.
 fn starts_terminal(capture: &Path) -> Vec<qemu::Step<'_>> {
-    let mut steps = launcher_listed(capture, false).to_vec();
+    let mut steps = launcher_listed(capture).to_vec();
     steps.extend([
         Type("suz"),
         Pause(900),
@@ -36,6 +36,22 @@ fn starts_terminal(capture: &Path) -> Vec<qemu::Step<'_>> {
         told("size=720x440 serial=1"),
         Pause(REST),
         Type("exit\n"),
+        told("retired launch"),
+        Pause(REST),
+    ]);
+    steps
+}
+/// A command that the launcher found is a line in a new terminal, for the person to read. If it had run
+/// already, this shell in the shell would get the rest, which is no command, and the terminal would stay.
+fn drafts_command(capture: &Path) -> Vec<qemu::Step<'_>> {
+    let mut steps = launcher_listed(capture).to_vec();
+    steps.extend([
+        Type("fude"),
+        Pause(900),
+        Monitor("sendkey ret"),
+        told("size=720x440 serial=1"),
+        Pause(REST),
+        Type(" -c true && exit\n"),
         told("retired launch"),
         Pause(REST),
     ]);
@@ -76,9 +92,9 @@ fn opens_kokoro() -> [qemu::Step<'static>; 5] {
         Pause(REST),
     ]
 }
-/// Kokoro is closed until the person opens it, the lock leaves it alone, and it does not hold up a
-/// log-out.
-fn with_kokoro(processes: &str) -> Vec<qemu::Step<'_>> {
+/// Kokoro is closed until the person opens it, the lock leaves it alone, and one that nobody opened does
+/// not hold up a log-out.
+fn with_kokoro<'a>(processes: &'a str, capture: &'a Path) -> Vec<qemu::Step<'a>> {
     let mut steps = vec![
         // It is no window, and it was not ended for that.
         Forbid {
@@ -132,7 +148,15 @@ fn with_kokoro(processes: &str) -> Vec<qemu::Step<'_>> {
     steps.extend(opens_kokoro());
     steps.extend(runs_terminal());
     steps.extend(ends_kokoro());
+    steps.push(qemu::Step::Allow {
+        tag: "windowd",
+        text: "size=500x320",
+    });
+    // Closing the launcher starts a new Kokoro, which has the key before it can be opened.
+    steps.extend(opens_launcher(capture));
     steps.extend([
+        told(RUNNER_READY),
+        Pause(REST),
         Monitor("sendkey ctrl-alt-q"),
         Expect {
             tag: "dispd",
@@ -152,6 +176,7 @@ fn with_kokoro(processes: &str) -> Vec<qemu::Step<'_>> {
 }
 fn without_kokoro(capture: &Path) -> Vec<qemu::Step<'_>> {
     let mut steps = starts_terminal(capture);
+    steps.extend(drafts_command(capture));
     steps.extend(opens_launcher(capture));
     steps
 }
@@ -207,11 +232,11 @@ pub(crate) fn check(root: &Path, guest: Guest) -> Result<(), String> {
         let processes = format!("screendump {} -f png", dir.join("processes.png").display());
         let memory = desktop_memory::selected();
         let mut steps = match name {
-            "with" => acceptance::signed_in_with_runner(memory),
-            _ => acceptance::signed_in(memory, &capture, false),
+            "with" => acceptance::signed_in(memory),
+            _ => acceptance::signed_in_with_launcher(memory, &capture),
         };
         steps.extend(match name {
-            "with" => with_kokoro(&processes),
+            "with" => with_kokoro(&processes, &capture),
             "without" => without_kokoro(&capture),
             _ => with_one_that_hangs(&capture),
         });
@@ -266,7 +291,7 @@ mod tests {
 
     #[test]
     fn a_closed_kokoro_shows_nothing_and_then_opens_programs() {
-        let steps = || with_kokoro("screendump processes");
+        let steps = || with_kokoro("screendump processes", Path::new("a.ppm"));
         let lines = [
             PROMPT,
             GRANTED,
@@ -279,6 +304,8 @@ mod tests {
             GONE,
             TERMINAL,
             REGISTERED,
+            LAUNCHER_FRAME,
+            "19.0  windowd  sheet shortcuts registered",
             "20.0  dispd  protected form Confirm",
             "20.5  logind  desktop session 1 logout committed",
             "20.6  logind  desktop session 1 ended, job empty",
@@ -291,6 +318,13 @@ mod tests {
         assert!(qemu::replay(&steps, &[], &[LAUNCHER_FRAME]).is_err());
         assert!(qemu::replay(&steps, &[], &[HUNG]).is_err());
         assert!(qemu::replay(&steps, &[], &[SILENT]).is_err());
+        // Somebody opened the last one.
+        let mut used = lines.to_vec();
+        used.insert(
+            13,
+            "19.5  windowd  client frame 1 pid 41 size=1280x65 serial=1",
+        );
+        assert!(qemu::replay(&steps, &[], &used).is_err());
         let mut new = lines;
         new[6] = "14.0  windowd  client frame 1 pid 40 size=1280x65 serial=3";
         assert!(qemu::replay(&steps, &[], &new).is_err());
@@ -299,7 +333,49 @@ mod tests {
     #[test]
     fn without_kokoro_the_launcher_does_all() {
         let steps = without_kokoro(Path::new("a.ppm"));
-        needs(steps, &[LAUNCHER_FRAME, TERMINAL, GONE, LAUNCHER_FRAME]);
+        let program = [LAUNCHER_FRAME, TERMINAL, GONE];
+        needs(steps, &[&program[..], &program, &[LAUNCHER_FRAME]].concat());
+    }
+
+    /// Every other check is of the desktop that a person has.
+    #[test]
+    fn no_other_check_boots_without_kokoro() {
+        let mut folders = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+        let (mut read, mut found) = (0, Vec::new());
+        while let Some(folder) = folders.pop() {
+            for entry in fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                    continue;
+                }
+                if path.extension().is_none_or(|ending| ending != "rs") {
+                    continue;
+                }
+                read += 1;
+                let text = fs::read_to_string(&path).unwrap();
+                let text = text.replace("fn ", "fn_");
+                let uses = |call: &str| {
+                    let call = format!("{call}(");
+                    let mut calls = text.match_indices(&call);
+                    calls.any(|(at, _)| !text[..at].ends_with("fn_"))
+                };
+                if [
+                    "leave_kokoro_out",
+                    "use_hanging_kokoro",
+                    "signed_in_with_launcher",
+                ]
+                .into_iter()
+                .any(uses)
+                {
+                    found.push(path.file_name().unwrap().to_str().unwrap().to_owned());
+                }
+            }
+        }
+        assert!(read > 50, "{read}");
+        found.sort();
+        // One is a test of the limits of the steps.
+        assert_eq!(found, ["look.rs", "starter.rs"]);
     }
 
     #[test]

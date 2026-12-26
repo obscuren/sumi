@@ -166,11 +166,11 @@ names that app. So always check the contents.
   `app.toml` declares an action with one of these names, the file is invalid and
   the app does not start.
 - **Icon.** If `app.toml` names an icon, the app does not start while that file
-  is missing. The launcher then shows `Check code, libraries and icon`. An app
+  is missing. Kokoro does not list it then, and the launcher shows `Check code, libraries and icon`. An app
   without `icon` starts without one.
 - **Everything else in `app.toml`.** An unknown key, or a type or extension
-  written in a way that is not allowed, also makes the file invalid. The launcher
-  then shows `Check app.toml`.
+  written in a way that is not allowed, also makes the file invalid. Kokoro
+  does not list the app then, and the launcher shows `Check app.toml`.
 
 To let people control your app with `tell`, see
 [Register commands and actions](../../desktop.md#register-commands-and-actions).

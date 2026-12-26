@@ -250,7 +250,7 @@ visible on this branch.
 | 03 | `greeter.png`, `locked.png` | Centred logo, recessed fields, focus caret and system strip. The protected form uses system monospace text, keyboard navigation and pointer controls. It has no shutdown action. |
 | 06 | `hello.png`, `restored.png` | Two live windows, inset tasks, four workspaces, tray and clock. The active frame has a close button and resize grip. Minimise and maximise use shortcuts. Files and Notes are absent. |
 | 07 and 08 | `sumi-menu.png`, `switcher.png` | The isolated captures show the upward menu and keyboard chooser. Available destinations depend on installed roles. |
-| 09 and 10 | `controls.png`, `gallery.png`, `programs.png` | Isolated type, controls and launcher checks. The login image offers Suzuri and the command draft path. There is no Settings sheet. |
+| 09 and 10 | `controls.png`, `gallery.png`, `programs.png` | Isolated type, controls and launcher checks. The login image offers Suzuri. There is no Settings sheet. |
 
 See the [9.8 comparison](superpowers/plans/2026-12-15-sumi-phase9_8-desktop-shell.md)
 for the isolated views. These are behavioural and visual checks, with

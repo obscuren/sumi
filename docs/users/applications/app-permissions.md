@@ -90,8 +90,8 @@ An app without a line has no permission, and you have denied it nothing. If no a
 has a line, you see `No app has asked for anything`.
 
 The list holds the apps that the desktop knows. An app that you only just copied
-may not be known yet. Open the launcher with **Super+Space** and wait until it
-shows the apps, or start the app. Then look again.
+may not be known yet. Press **Super+Space**, type its name and wait until it
+is listed, or start the app. Then look again.
 
 ## Take a permission back
 
@@ -138,7 +138,7 @@ Sumi also forgets the answers for an app in `/applications` when an app that com
 its name.
 
 Sumi notices this when it next reads the folders with the apps. It does so when you
-open the launcher or start that app. If you only changed a file inside an app,
+open Kokoro with **Super+Space** or start that app. If you only changed a file inside an app,
 `security apps` can show the old answers until then.
 
 ## If it does not work

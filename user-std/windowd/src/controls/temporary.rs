@@ -12,7 +12,11 @@ pub(super) struct Active {
     pending: bool,
     /// Whether there was a window to choose from at the start.
     any_window: bool,
+    /// The person has seen it.
+    seen: bool,
 }
+/// The launcher has two minutes to show.
+const LAUNCHER_NS: u64 = 120_000_000_000;
 fn notify(owner: u64, code: u64) -> (u64, Routing) {
     (
         owner,
@@ -64,9 +68,10 @@ impl Desk {
         self.controls.open(Active {
             owner,
             key: SPACE,
-            until: now.saturating_add(120_000_000_000),
+            until: now.saturating_add(LAUNCHER_NS),
             pending: true,
             any_window: false,
+            seen: false,
         });
         // What waited since the click on the bar is lost: the launcher shows too late.
         self.controls.began = Some(SPACE);
@@ -78,6 +83,23 @@ impl Desk {
     pub fn take_launcher_begin(&mut self) -> Option<(u64, Routing)> {
         let a = self.controls.active.as_mut()?;
         core::mem::take(&mut a.pending).then(|| notify(a.owner, BEGIN))
+    }
+
+    /// The launcher has its picture on the screen.
+    pub(crate) fn launcher_drew(&mut self) {
+        let s = self.sight();
+        if let Some(a) = &mut self.controls.active
+            && (a.key, a.seen, s.in_view) == (SPACE, false, true)
+            && s.owner.is_some_and(|o| o.root == a.owner)
+        {
+            a.seen = true;
+            let since = a.until.saturating_sub(LAUNCHER_NS);
+            self.controls.launcher_after = Some(s.now.saturating_sub(since));
+        }
+    }
+    /// For the log, as [`take_sheet_shown`](Self::take_sheet_shown).
+    pub fn take_launcher_shown(&mut self) -> Option<u64> {
+        self.controls.launcher_after.take()
     }
 
     pub fn chooser_deadline(&self) -> u64 {
@@ -238,13 +260,14 @@ impl Controls {
         let ttl = if key == TAB {
             10_000_000_000
         } else {
-            120_000_000_000
+            LAUNCHER_NS
         };
         self.open(Active {
             owner,
             key,
             pending: false,
             any_window,
+            seen: false,
             until: e.time_ns.saturating_add(ttl),
         });
         out.push(notify(owner, BEGIN));

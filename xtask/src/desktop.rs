@@ -32,32 +32,53 @@ fn check_console_return(steps: &mut Vec<qemu::Step<'_>>) {
     ]);
 }
 
-/// Opens the launcher and waits until it is on screen. Letters that are typed before that go to the
-/// window below, and on a busy host it can take longer than any fixed pause.
-///
-/// Before you type into the launcher, pause for 700 ms more: it asks windowd for letters only after
-/// its first picture, and nothing says when it has. Letters before that are lost.
-pub(super) const LAUNCHER: [qemu::Step<'static>; 3] = [
-    Monitor("sendkey meta_l-spc"),
-    Within(20),
-    Expect {
-        tag: "windowd",
-        text: "size=500x320 serial=1",
-    },
-];
+/// `windowd` writes this when Kokoro has taken Super+Space and Super+Enter, once in each session. Before
+/// that, nothing opens a program.
+pub(crate) const RUNNER_READY: &str = "sheet shortcuts registered";
 
-/// [`LAUNCHER`], and then waits for its list. The launcher shows its window before it has the list
-/// and keeps letters that come before it, but Return before the list closes the launcher and
-/// starts nothing.
-pub(super) fn launcher_listed(capture: &Path, large: bool) -> [qemu::Step<'_>; 6] {
-    let [open, within, window] = LAUNCHER;
+/// Opens the app that the letters of `line` find, from Kokoro, as a person does who does not look:
+/// Super+Space, the letters and Return, which ends `line`. It waits for nothing. Kokoro gets all of the
+/// letters, in this order, and its Return waits for the list of apps. If they find no app, no window comes.
+pub(crate) fn run(line: &'static str) -> [qemu::Step<'static>; 2] {
+    assert!(
+        line.len() > 1 && line.find('\n') == Some(line.len() - 1),
+        "{line:?}"
+    );
+    [Monitor("sendkey meta_l-spc"), Type(line)]
+}
+
+/// Opens the old launcher, which comes only where there is no Kokoro or where Kokoro hangs, and waits for
+/// its list. It shows its window before it has the list and keeps letters that come before it, but
+/// Return before the list closes it and starts nothing.
+///
+/// The pause is for letters: it asks windowd for them only after its first picture, and nothing says
+/// when it has. Letters before that are lost.
+fn launcher_listed(capture: &Path) -> [qemu::Step<'_>; 6] {
+    [
+        Monitor("sendkey meta_l-spc"),
+        Within(20),
+        Expect {
+            tag: "windowd",
+            text: "size=500x320 serial=1",
+        },
+        Within(20),
+        launcher_pixel(capture, false, LISTED),
+        Pause(700),
+    ]
+}
+
+/// Opens a terminal where the launcher opens the programs. While it looks for programs, it drops this
+/// shortcut without a word. It shows its window before that, so wait for its list.
+pub(crate) fn launcher_terminal(capture: &Path) -> [qemu::Step<'_>; 7] {
+    let [open, within, window, within_list, list, _] = launcher_listed(capture);
     [
         open,
         within,
         window,
-        Within(20),
-        launcher_pixel(capture, large, LISTED),
-        Pause(700),
+        within_list,
+        list,
+        Monitor("sendkey esc"),
+        Monitor("sendkey meta_l-ret"),
     ]
 }
 

@@ -9462,7 +9462,7 @@ fn doom_image(root: &Path, arm: Option<&image::ArmImages>) -> Result<Option<Doom
             Ok(Some(DoomImages {
                 game: doom,
                 console,
-                graphical: graphical.with_launcher()?,
+                graphical,
             }))
         }
         None => {
@@ -9762,7 +9762,7 @@ impl ServiceImages {
             consoles: compile(image::Ramdisk::Consoles)?,
             login: compile(image::Ramdisk::Login)?,
             terminal: compile(image::Ramdisk::Terminal)?,
-            graphical: compile(image::Ramdisk::Graphical)?.with_launcher()?,
+            graphical: compile(image::Ramdisk::Graphical)?,
             desktop: compile(image::Ramdisk::Desktop)?,
             control: compile(image::Ramdisk::DesktopControl)?,
             kura: compile(image::Ramdisk::Kura)?,
@@ -10324,9 +10324,7 @@ fn hvf_check(root: &Path) -> Result<(), String> {
         let images = image::ArmImages::new(root)?;
         (
             images.compile(root, image::Ramdisk::Services)?,
-            images
-                .compile(root, image::Ramdisk::Graphical)?
-                .with_launcher()?,
+            images.compile(root, image::Ramdisk::Graphical)?,
         )
     };
     services_boot_check(&place("hvf-services", &services)?, &services)?;

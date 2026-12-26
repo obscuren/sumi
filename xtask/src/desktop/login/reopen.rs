@@ -147,6 +147,11 @@ pub(super) fn check(
             tag: "logind",
             text: "desktop session 2 verified",
         },
+        // The steps of `soak::exercise` need Super+Enter.
+        Expect {
+            tag: "windowd",
+            text: RUNNER_READY,
+        },
         Forbid {
             tag: "windowd",
             text: "size=720x440",

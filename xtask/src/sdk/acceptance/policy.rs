@@ -17,7 +17,7 @@ pub(super) fn login(account: &'static str) -> [Step<'static>; 10] {
         },
         Await {
             tag: "windowd",
-            text: "launcher shortcuts registered",
+            text: crate::desktop::RUNNER_READY,
         },
         Pause(700),
         Monitor("sendkey meta_l-ret"),
@@ -187,7 +187,7 @@ pub(super) fn steps<'a>(
         sketch,
     ]);
     guest.extend(close());
-    // The launcher follows the folder. appd's probe writes how far it is.
+    // The list of apps follows the folder. appd's probe writes how far it is.
     guest.extend([
         Type(concat!(
             "cd applications && mkdir WatchProbe.app && for i in 1 2 3 4 5 6 7 8 9",
@@ -297,6 +297,9 @@ fn each_wait_of_the_policy_boots_has_a_limit() {
     use super::look::{count_waits, limited};
     let waits = steps("", "", "", "").map(|steps| count_waits(&limited(steps)));
     assert_eq!(waits, [15, 15, 20]);
+    for steps in steps("", "", "", "") {
+        assert_eq!(super::look::count_openings(&steps), 1);
+    }
 }
 
 #[test]

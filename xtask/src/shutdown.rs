@@ -100,7 +100,7 @@ pub(super) fn desktop_run(
     } else {
         (
             "desktop-power",
-            image::test_image(root, guest, image::Ramdisk::Graphical)?.with_launcher()?,
+            image::test_image(root, guest, image::Ramdisk::Graphical)?,
         )
     };
     let place = Place {
@@ -145,6 +145,10 @@ fn desktop_check(place: &Place, image: &image::Image, pressure: bool) -> Result<
         Await {
             tag: "windowd",
             text: "desk presented",
+        },
+        Await {
+            tag: "windowd",
+            text: desktop::RUNNER_READY,
         },
         Pause(900),
     ];
@@ -498,6 +502,11 @@ fn desktop_check(place: &Place, image: &image::Image, pressure: bool) -> Result<
             tag: "logind",
             text: "desktop session 1 verified",
         },
+        // For Super+Enter, and from this start of the system.
+        Expect {
+            tag: "windowd",
+            text: desktop::RUNNER_READY,
+        },
         Pause(900),
         // Again with an application that refuses to quit, as one asking about unsaved work
         // does. Esc returns to the lock screen, and only F and Enter end the session.
@@ -600,6 +609,11 @@ fn desktop_check(place: &Place, image: &image::Image, pressure: bool) -> Result<
         Expect {
             tag: "logind",
             text: "desktop session 1 verified",
+        },
+        // For Super+Enter, and from this start of the system.
+        Expect {
+            tag: "windowd",
+            text: desktop::RUNNER_READY,
         },
         Pause(900),
         Monitor("sendkey meta_l-ret"),

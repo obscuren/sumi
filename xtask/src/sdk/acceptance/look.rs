@@ -4,13 +4,10 @@
 //!
 //! The first terminal is at (100, 108), and each window that opens after it is 32 pixels further
 //! right and down, on every size of the screen.
-use crate::{
-    desktop::launcher_listed,
-    qemu::{
-        PixelMatch,
-        PixelSource::Solid,
-        Step::{self, *},
-    },
+use crate::qemu::{
+    PixelMatch,
+    PixelSource::Solid,
+    Step::{self, *},
 };
 use std::path::Path;
 
@@ -74,16 +71,6 @@ pub(super) fn text(capture: &Path) -> Step<'_> {
 pub(super) fn name(capture: &Path) -> Step<'_> {
     pixel(capture, FACE, (600, 233), None)
 }
-/// The first row of the launcher is chosen. Before the launcher has its list it has no rows, and
-/// Return only closes it. For the screen of 1280x800.
-pub(super) fn row(capture: &Path) -> Step<'_> {
-    pixel(capture, DARK, (600, 204), None)
-}
-/// The launcher shows all of this word: its caret is behind the last letter, and each is 10 wide. For
-/// the screen of 1280x800.
-pub(super) fn searched<'a>(capture: &'a Path, word: &str) -> Step<'a> {
-    pixel(capture, INK, (421 + 10 * word.len(), 166), None)
-}
 /// Closes the window in front with the menu of its frame. No line tells of the menu, and a key that
 /// comes before it would go into the window.
 ///
@@ -117,22 +104,6 @@ pub(super) const BACK: Step<'static> = Expect {
     tag: "windowd",
     text: "desk presented",
 };
-/// Opens a terminal. While the launcher looks for programs, it drops this shortcut without a word.
-/// It shows its window before that, so wait for its list.
-pub(super) fn terminal(capture: &Path, large: bool) -> [Step<'_>; 7] {
-    // The pause after the list is for letters.
-    let [open, within, window, within_list, list, _] = launcher_listed(capture, large);
-    [
-        open,
-        within,
-        window,
-        within_list,
-        list,
-        Monitor("sendkey esc"),
-        Monitor("sendkey meta_l-ret"),
-    ]
-}
-
 /// Whether the steps after this one wait for it. [`Seen`] can come at any time, so it has only the
 /// limit of the whole boot.
 fn waits(step: &Step<'_>) -> bool {
@@ -173,6 +144,28 @@ pub(super) fn count_waits(steps: &[Step<'_>]) -> usize {
     count
 }
 
+/// In each session Kokoro has Super+Space and Super+Enter before the first of them is pressed. Before
+/// that they do nothing, and the check would wait for a window that never comes. Returns how many there
+/// are.
+#[cfg(test)]
+pub(super) fn count_openings(steps: &[Step<'_>]) -> usize {
+    let (mut ready, mut count) = (false, 0);
+    for step in steps {
+        match step {
+            Expect { text, .. } if text.ends_with(" verified") => ready = false,
+            Expect { text, .. } | Await { text, .. } if *text == crate::desktop::RUNNER_READY => {
+                ready = true;
+            }
+            Monitor("sendkey meta_l-ret" | "sendkey meta_l-spc") => {
+                assert!(ready, "press {count}");
+                count += 1;
+            }
+            _ => (),
+        }
+    }
+    count
+}
+
 #[test]
 fn a_step_keeps_its_own_limit() {
     let line = Expect {
@@ -197,15 +190,15 @@ fn a_step_keeps_its_own_limit() {
 
 #[test]
 fn the_way_to_the_first_terminal_has_limits() {
-    let steps = super::signed_in(
-        crate::desktop_memory::Memory::EightGiB,
-        "now".as_ref(),
-        false,
-    );
-    let steps = limited(steps);
-    assert!(count_waits(&steps) > 5);
-    let kernel = steps.iter().position(|s| matches!(s, ExpectAtLeast { .. }));
-    assert_eq!(steps[kernel.unwrap() - 1], Within(STEP));
+    let memory = crate::desktop_memory::Memory::EightGiB;
+    let launcher = super::signed_in_with_launcher(memory, "now".as_ref());
+    assert_eq!(count_openings(&super::signed_in(memory)), 1);
+    for steps in [super::signed_in(memory), launcher] {
+        let steps = limited(steps);
+        assert!(count_waits(&steps) > 5);
+        let kernel = steps.iter().position(|s| matches!(s, ExpectAtLeast { .. }));
+        assert_eq!(steps[kernel.unwrap() - 1], Within(STEP));
+    }
 }
 
 #[test]

@@ -68,10 +68,7 @@ pub(crate) fn launch(
     timeout: Option<u64>,
     cmdline: &str,
 ) -> Result<ExitCode, String> {
-    let mut image = image::compile_graphical(root, headless)?;
-    if headless {
-        image = image.with_launcher()?;
-    }
+    let image = image::compile_graphical(root, headless)?;
     let name = match (headless, large) {
         (true, false) => "graphical",
         (true, true) => "graphical-hd",
@@ -162,10 +159,12 @@ pub(crate) fn check_machine(
     } else {
         "desk ready 1280x800 stride 1280 quota 2000 pages slots=2"
     };
+    // Without the number of the size: this window was open while Kokoro's panel came and went, and each time
+    // the desktop gets lower the window gets one or two more sizes.
     let resized = if large {
-        "size=952x1138 serial=2"
+        "size=952x1138 "
     } else {
-        "size=632x738 serial=2"
+        "size=632x738 "
     };
     let initial = if cmdline == "sumi.boot=graphical" {
         "desktop waiting desk-splash"
@@ -186,12 +185,9 @@ pub(crate) fn check_machine(
     );
     let pass = Secret(qemu::Protected("sumi-test-password\n"));
     let sumi_menu = shot("sumi-menu");
-    let path_result = shot("path-result");
-    let path_draft = shot("path-draft");
     let network_tools = shot("network-tools");
     let dvorak = shot("dvorak");
     let terminal = shot("suzuri");
-    let launcher = dir.join("login-launcher.ppm");
     let original = dir.join("original.ppm");
     let copied = dir.join("copied.ppm");
     let second = shot("second");
@@ -372,26 +368,18 @@ pub(crate) fn check_machine(
         Pause(360),
         Monitor(&active),
         snapshot(&pixels),
-        // A PATH result supplies editable text only. If the launcher already
-        // executed the line, the suffix is not a valid command by itself.
         Await {
             tag: "windowd",
-            text: "launcher shortcuts registered",
+            text: RUNNER_READY,
         },
-    ]);
-    steps.extend(launcher_listed(&launcher, large));
-    steps.extend([
-        Type("fude"),
-        Pause(450),
-        Monitor(&path_result),
-        Monitor("sendkey ret"),
+        Monitor("sendkey meta_l-ret"),
         Expect {
             tag: "windowd",
             text: "size=720x440 serial=1",
         },
         Pause(750),
-        Monitor(&path_draft),
-        Type(" -c 'echo reviewed > pathcheck'\n"),
+        // A shell in the shell, and what it writes is still there for the line that ends the terminal.
+        Type("fude -c 'echo inner > innercheck'\n"),
         Pause(500),
         // Phase 11 milestone 4, Tasks 12 and 15: Suzuri's view has `netd` and `dnsd` but no
         // `/boot` (`appd::terminal::VIEW`), and Fude's `only` narrows it all the same. Nothing
@@ -418,7 +406,7 @@ pub(crate) fn check_machine(
         Type("ask hello 2>&1 | grep '^ask: there is no default model; ' && touch askcheck\n"),
         Pause(1500),
         Type(
-            "grep '^reviewed$' pathcheck && ls netcheck lscheck askcheck \
+            "grep '^inner$' innercheck && ls netcheck lscheck askcheck \
              && uptime | grep ' 20[2-9][0-9] ' && exit\n",
         ),
         Expect {
@@ -463,14 +451,12 @@ pub(crate) fn check_machine(
         Monitor("sendkey meta_l-c"),
         Pause(300),
     ]);
-    steps.extend(launcher_listed(&launcher, large));
+    steps.extend(run("suz\n"));
     steps.extend([
-        Type("suz"),
-        Pause(900),
-        Monitor("sendkey ret"),
         // A repaint of the first Suzuri has the same size. Wait for
-        // both mappings before accepting a terminal frame.
-        Within(12),
+        // both mappings before accepting a terminal frame. Kokoro draws, reads the list and
+        // starts the program in this time.
+        Within(30),
         Await {
             tag: "windowd",
             text: "capacity peak Usage { roots: 2, children: 0, mapped: 2,",
@@ -615,7 +601,7 @@ pub(crate) fn check_machine(
         (&target, active_title((4, 7))),
         (&leaving, active_title((132, 119))),
     ));
-    // Open a third terminal from the panel after the search result has exited.
+    // Open a third terminal from the panel after the one that Kokoro opened has exited.
     steps.extend(std::iter::repeat_n("mouse_move -110 110", 18).map(Monitor));
     steps.extend([
         Monitor("mouse_move 25 -14"),
@@ -773,6 +759,11 @@ pub(crate) fn check_machine(
             tag: "logind",
             text: "desktop session 7 verified",
         },
+        // Its own Kokoro, and not that of the user before.
+        Expect {
+            tag: "windowd",
+            text: RUNNER_READY,
+        },
         Pause(460),
     ]);
     // On the first post-login present the compositor may relocate the
@@ -782,10 +773,6 @@ pub(crate) fn check_machine(
     steps.extend([
         Pause(240),
         snapshot(&clean),
-        Await {
-            tag: "windowd",
-            text: "launcher shortcuts registered",
-        },
         Monitor("mouse_move 25 -14"),
         Pause(150),
         Monitor("mouse_button 1"),

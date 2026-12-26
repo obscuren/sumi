@@ -84,6 +84,9 @@ const PARTS: [Part; 4] = [
     },
 ];
 
+/// Opens a terminal.
+const TERMINAL: Step = Monitor("sendkey meta_l-ret");
+
 /// One every 50 ms.
 const RETURNS: &str = "\n\n\n\n\n\n\n\n\n\n\n\n\n\n";
 /// The caret behind the `x` of `NOTHING`, in the first line. Or in the second, if the Return counted.
@@ -106,9 +109,9 @@ fn steps<'a>(shots: &'a Shots, saves: &'a [String]) -> Vec<Step<'a>> {
         Type("shelltest\n"),
         Secret(qemu::Protected("sumi-test-password\n")),
         Expect { tag: "logind", text: "desktop session 1 verified" },
-        Await { tag: "windowd", text: "launcher shortcuts registered" },
+        Await { tag: "windowd", text: crate::desktop::RUNNER_READY },
     ]);
-    steps.extend(look::terminal(shot, false));
+    steps.push(TERMINAL);
     steps.extend([
         Part("a paste of nothing in the terminal, then at once Return and x"),
         front(shot, 0),
@@ -138,7 +141,7 @@ fn steps<'a>(shots: &'a Shots, saves: &'a [String]) -> Vec<Step<'a>> {
         Part("a second terminal over all of the first one, and Detach"),
         front(shot, 0),
     ]);
-    steps.extend(look::terminal(shot, false));
+    steps.push(TERMINAL);
     steps.extend([
         front(shot, 1),
         Monitor("sendkey meta_l-up"),
@@ -300,6 +303,7 @@ fn each_wait_has_a_limit() {
         question: "question".into(),
     };
     let saves = PARTS.map(|part| format!("{}\n", part.file));
+    assert_eq!(look::count_openings(&steps(&shots, &saves)), 2);
     let waits = look::count_waits(&steps(&shots, &saves));
     assert!(waits > 15, "{waits}");
 }

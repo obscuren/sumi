@@ -2397,7 +2397,7 @@ else. (What reading windows means is D7u.) `Kokoro.app` is in the graphical imag
   right `programs`. The launcher starts only when Kokoro is missing, ends or hangs, and it goes
   when a new Kokoro is ready and the launcher is closed. Only one of the two has the list at a time: `appd` reads
   nothing from Kokoro's channel before the launcher has gone. What the bar shows as favourites goes with the one
-  that said it. No boot has run this with a Kokoro that works.
+  that said it. `cargo xtask starter-check` boots all three: a Kokoro that works, none, and one that hangs.
 - **Only a key or a click opens an app in Kokoro** (`kokoro::apps`). An answer of a model, the text of a window
   and the name of an app never do. A key or a click says a row, a row has the number that `appd` gave the app in
   its last list, and `appd` takes a number from that list only. If the list changes between the look and Enter so that

@@ -36,8 +36,9 @@ and D7t, and that of `appd` in D7j.
 
 **In a guest Kami's side has opened the runner, moved it to a window, and closed that window. It has also gone from the
 runner to the conversation at a question, was closed by its edge, and opened at the height for an unseen answer**
-(`kokoro-check` on x86 and aarch64, 25 December 2026). Not run in a guest yet: a lock while an answer runs, and a
-request while the person holds the edge, and Kokoro as the one that opens apps. A test program that speaks to `windowd` itself has gone
+(`kokoro-check` on x86 and aarch64, 25 December 2026). It has opened apps, there and in the checks of the login, of
+Edit and of opening files (26 December 2026). Not run in a guest yet: a lock while an answer runs, and a
+request while the person holds the edge. A test program that speaks to `windowd` itself has gone
 through the places in a guest.
 
 ## The four places
@@ -73,7 +74,7 @@ Then the program waits. If somebody opens the app, Kami asks for the runner.
 `sheet.takes_key(terminal)` binds Super+Space for the program. From then on `windowd` opens and closes the sheet by that key
 itself, and calls `terminal` at Super+Enter. Kami asks for the key again at each turn until it has it, as the launcher can still
 have it. Kokoro calls this at the first word on its channel to `appd` for programs (`App::line`), so the key is
-the launcher's until Kokoro can open apps.
+the launcher's, if that runs, until Kokoro can open apps.
 
 When the person has opened another app in the sheet, the program calls `sheet.started()`. The sheet closes, and what the
 person types next is for the window that comes ([D7e](../../invariants.md)). An ordinary window stays open. `windowd`

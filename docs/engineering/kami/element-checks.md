@@ -105,17 +105,15 @@ the same for the large one.
 
 **Limits.** 480 s for each boot, which only stop a whole run that hangs on a busy Mac, 30 s for each
 point or part that a picture is checked for, and 60 s for each line of the log that a step waits
-for. The launcher has 20 s to show, and before the first terminal 20 s more for its list. After it
-shows its field the walk waits 1.2 s more before it types, as letters that come before the launcher
-asks for them are lost. The picture is taken again until it is right. Most of the time of a boot is
+for. Before the first terminal the check waits until Kokoro has the keys, which the log says with `sheet shortcuts registered`. Then it
+types an app's name right after Super+Space, as `windowd` keeps those letters. The picture is taken again until it is right. Most of the time of a boot is
 pauses and the gaps between keys and moves of the mouse, about 130 s on the large screen before
 there was the page "Conversation". A slow guest does not make those longer.
 
 **Failure criteria.** A picture that does not come in its time, a line that does not come, a `FAIL`
 or a crash in the log, or files in `/sys` that changed. If a step fails, look at the last picture
 before you repeat the run: it shows what the window had instead. It is the only `.ppm` file left in
-`elements-shots-PID/`. The picture of the launcher before the first terminal is `launcher.ppm` in
-`elements-PID/`, and stays there after every run. If QEMU still runs when a step fails, the check
+`elements-shots-PID/`. If QEMU still runs when a step fails, the check
 also takes a picture of the whole screen at that moment. The error names that file, `failed.png` in
 `elements-PID/`, and the load of the computer with its number of processors. If the load is higher
 than that number, repeat the run when the computer is quiet. The log is what the command printed, so
@@ -136,7 +134,7 @@ the check passes. In a boot of less than 5 s only the rate is given. How the ker
 [rule X12](../../invariants.md#9-hardware).
 
 **Clean up.** The PNG pictures are in `target/sumi/boots/elements-shots-PID/` (on ARM in
-`target/arm-boots/`), 123 for a whole run. Keep them with the record of the run. The disk of the
+`target/arm-boots/`), 115 for a whole run. Keep them with the record of the run. The disk of the
 last boot stays beside them, in `elements-PID/`, also after a run that failed. Remove both. Check
 with `ls target/sumi/boots` (on ARM `ls target/arm-boots`) that no `elements-` is left. `git status`
 does not show them, because Git ignores `target/`.
@@ -166,7 +164,7 @@ down what you see for each picture, also when nothing is wrong.
 
 ## What it does not show
 
-- Letters typed right after a click into a field, or right after the launcher or a new terminal
+- Letters typed right after a click into a field, or right after a new terminal
   opens. The check waits there.
 - The commands "Mark as paid" and "Rename", which do nothing in this app, and a menu on a row or a
   tab.

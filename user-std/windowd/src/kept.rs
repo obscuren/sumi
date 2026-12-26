@@ -253,6 +253,7 @@ impl Desk {
     pub fn take_kept(&mut self, now: u64) -> Option<(u64, Routing)> {
         self.follow();
         self.sheet_drew();
+        self.launcher_drew();
         let s = self.sight();
         let (id, events) = self.controls.keys.take(now, &s, &mut self.held)?;
         let mut route = Routing::default();

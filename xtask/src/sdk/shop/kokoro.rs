@@ -62,7 +62,7 @@ const AFTER: &str = "/sys/share/test/signal 350 250\n";
 ///
 /// If Kokoro cannot read a window at the first try, it tries again by itself, and the shell sees only that
 /// all is well. So `llmfake` counts those tries in the log. On a slow machine one can fail. But Kokoro comes
-/// to the front six times before anything is asked in it, and three times after. With six such lines most
+/// to the front six times before anything is asked in it, and four times after. With six such lines most
 /// first tries failed, and a machine that is too slow for that fails too.
 const FAIL_ON: [(&str, &str); 3] = [
     ("llmfake", "llmfake: FAIL "),
@@ -146,6 +146,9 @@ const SEAL: [u8; 3] = [0xb8, 0x43, 0x2e];
 /// In the title of Kokoro in front, between the words and the buttons.
 const TITLE: Look = Colour((428, -12), DARK);
 
+/// In the row next to the field, which is the marked one, in the window of 640x480.
+const MARKED: Look = Colour((306, 419), DARK);
+
 /// From the key to the first picture, in milliseconds. After three seconds `windowd` takes the program for
 /// hung. The picture needs new memory, as a closed sheet has none.
 const SHOWN: Act = Do(Step::ExpectAtMost {
@@ -220,6 +223,13 @@ fn walk() -> Vec<Act> {
     acts.extend([
         See("open", vec![TITLE]),
         pause(REST),
+        key("sendkey t"),
+        key("sendkey e"),
+        See("open-rows", vec![MARKED]),
+    ]);
+    acts.extend(keys("sendkey backspace", 2));
+    acts.extend([
+        pause(REST),
         key("sendkey meta_l-tab"),
         See("terminal-again", vec![place.terminal()]),
     ]);
@@ -270,13 +280,30 @@ fn question() -> Vec<Act> {
     let gone = |name| See(name, vec![As("asked", at((10, 60)), (60, 100))]);
     let mut acts = vec![
         See("asked", vec![place.terminal()]),
+        // The rows as a person sees them who types slowly. With one app it is 139 lines high, and higher if
+        // more have the first letter. The lowest ten are its shadow. After the question there would be a
+        // conversation too.
+        key("sendkey meta_l-spc"),
+        log(RUNNER),
+        key("sendkey t"),
+        pause(REST),
+        key("sendkey e"),
+        pause(REST),
+        See("runner-rows", vec![Colour(at((10, 120)), SHEET)]),
+    ];
+    acts.extend(keys("sendkey backspace", 2));
+    acts.extend([
+        pause(REST),
+        key("sendkey esc"),
+        gone("rows-gone"),
+        pause(REST),
         // The letters come before the first picture. `llmfake` knows the word only if they are all there and
         // in order.
         Do(Step::Batch(&["meta_l-spc", "s", "i", "l", "e", "n", "t"])),
         log(RUNNER),
         // It looks, and the labels have to be there for half a second.
         pause(2 * REST),
-    ];
+    ]);
     acts.extend([
         key("sendkey ret"),
         log(TALK),
@@ -385,7 +412,7 @@ mod tests {
             ),
             (
                 include_str!("../../../../user-std/windowd/src/program.rs"),
-                "\"sheet shown after {} ms\"",
+                "\"{what} shown after {took} ms\"",
             ),
             (
                 include_str!("../../../../user-std/llmfake/src/lib.rs"),
@@ -462,6 +489,7 @@ mod tests {
             frame("360x260"),
             gone(),
             gone(),
+            frame("1280x65"),
             frame("1280x65"),
             frame("1280x222"),
             frame("1280x222"),

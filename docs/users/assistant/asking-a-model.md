@@ -302,8 +302,8 @@ All messages are in [the reference of
 
 Kokoro is on the desktop too, as a panel at the top of the screen. **It is new.** In Sumi it came down as
 one line, looked at a terminal, was moved to a window and was closed again, on x86 and on aarch64. It was asked a question,
-closed by its edge while the answer ran, and showed that answer when it was opened again. A locked screen while an
-answer runs, and opening apps, were tried only in tests on the computer of its developers. If something does not work as this section says, use `ask`.
+closed by its edge while the answer ran, and showed that answer when it was opened again. It also opened apps. A locked screen while an
+answer runs was tried only in tests on the computer of its developers. If something does not work as this section says, use `ask`.
 
 **To open it,** press **Super+Space**. Or pull it down with the mouse from the
 upper edge of the screen. Your windows move down to make room. Opening it asks nothing.

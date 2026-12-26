@@ -160,7 +160,7 @@ always work at once. The same holds if one program is too busy to take what you 
 for a text console that falls behind.
 
 What you type also goes nowhere if no window has the keyboard, or if you have called the
-launcher and it does not show yet. There too, nothing counts before you have typed nothing for
+[launcher](#the-launcher) and it does not show yet. There too, nothing counts before you have typed nothing for
 half a second. So wait until you see a window before you type into it. If no launcher comes, press
 Escape. Then you can type into the window in front again. Without that it takes 10 seconds if there
 is no launcher, and 2 minutes if there is one that does not show.
@@ -493,7 +493,7 @@ one. Then remove the old copy with `rm -r` and copy the new one. To remove an
 app, use `rm -r` alone.
 
 An application whose `app.toml` names an icon does not start while that
-file is missing. The launcher then shows `Check code, libraries and icon`.
+file is missing. Kokoro does not list it then, and the launcher shows `Check code, libraries and icon`.
 A copy that runs already is not affected.
 
 If the same app is in both folders, name one by its path, as in
@@ -640,8 +640,8 @@ Only then replace the copy. `rm` does not ask and cannot be undone, so check
 the path. Do not leave out `rm -r`. Without it, `cp` puts the new files
 between the old ones. The new copy has to ask again for any permission that
 you gave the old one. Edit also loses its place among the favourites in the
-Sumi menu. To put the new copy back, right-click it in the launcher and
-press F2.
+Sumi menu. To put the new copy back, press Super+Space, type its name and
+press F2 while it is marked.
 
 Type the three lines as one command, with Enter after each `&&`. If `ls` does
 not find the new copy, nothing is removed. If `rm` or `cp` fails, put right
@@ -840,7 +840,8 @@ The time counts from the first frame to the end of the last. The numbers are the
 `windowd` took to paint, without the time that the display needs.
 
 It also writes `sheet shown after 120 ms` each time that the panel at the top opens. That is the time from the key,
-or from the pull at the edge, until the first picture that the program made after it is on the screen.
+or from the pull at the edge, until the first picture that the program made after it is on the screen. `launcher shown after 120 ms` is the same for
+the launcher.
 
 Five other lines of `windowd` say what became of a window. The first three come at
 most once for a launch. In them, `launch 7` is the number of the launch.
@@ -876,8 +877,9 @@ page](users/assistant/asking-a-model.md#the-window-of-kokoro) says how to use it
 
 **This is new.** On 25 December 2026 `kokoro-check` passed on x86 and aarch64, in QEMU: it came down as one line, was
 moved to a window, and went back to the top when that was closed. A question was asked in the panel, its edge was dragged up while the
-answer ran, and the next opening showed that answer. `starter-check` passed too. Not run in Sumi yet: a lock while an
-answer runs, and that Kokoro opens apps, which is newer than these checks. If Kokoro is
+answer ran, and the next opening showed that answer. On 26 December 2026 the checks of the login, of opening files and of
+Edit passed on both, with Kokoro in the launcher's place: they open their apps with it. `starter-check` passed on both days. Not run in Sumi yet: a lock while an
+answer runs, and F2 in Kokoro. No check in Sumi opens the details of an app in the launcher any more, with F2 there. If Kokoro is
 missing, ends or hangs, [the launcher](#the-launcher) opens your apps. The rule is in
 [invariants](invariants.md) D7j, and `cargo xtask starter-check` is its check. [The sheet in
 Kami](internals/kami/sheet.md) has the program's side.
@@ -949,7 +951,7 @@ They use separate disks and never load `conf/accounts.local`.
 | `cargo xtask applications-check --arch aarch64` | Eight boots at 8 GiB covering installation, exchange, consent, two accounts, catalogue overflow, replacement, policy write failure, a window that gets no memory for a bigger picture (the test app `Full`), and logout under a desktop volume quota. Repeat with `x86_64` |
 | `cargo xtask elements-check` | Print Shop, a test app of Kami, used by keys alone and by mouse alone at 1280x800 and 1920x1200. [How it works and what it shows](engineering/kami/element-checks.md) |
 | `cargo xtask kokoro-check` | Kokoro, the assistant, with a fake model that keeps each question. It opens Kokoro, which reads the terminal's window, also when it comes back to the front, and shows that this asks nothing. Then it asks a question in the panel, closes the panel while the answer runs, and finds the answer when it opens again. It also types `te` and Enter at once after Super+Space, which has to open a terminal. [The fake model and what the check has](engineering/assistant/model-checks.md#kokoro-check) |
-| `cargo xtask starter-check` | Three boots with a login: with Kokoro, which waits closed, opens with Super+Space, starts a terminal, is ended with `tell` so that the launcher comes, and does not hold up a log-out; without `Kokoro.app`; and with a Kokoro that hangs, so that the launcher has to come in its place. The first boot leaves `processes.png` with the output of `ps -a`, which has the memory of Kokoro. All three passed on x86 and aarch64 on 25 December 2026, before Kokoro opened programs |
+| `cargo xtask starter-check` | Three boots with a login: with Kokoro, which waits closed, opens with Super+Space, starts a terminal, and is ended with `tell` so that the launcher comes. Closing the launcher starts a new Kokoro, and that one, which nobody opened, does not hold up the log-out. Then without `Kokoro.app`, where a command from the launcher has to be a line in a terminal that has not run; and with a Kokoro that hangs, so that the launcher has to come in its place. The first boot leaves `processes.png` with the output of `ps -a`, which has the memory of Kokoro. All three passed on x86 and aarch64 on 26 December 2026 |
 | `cargo xtask open-check --arch aarch64` | Two boots of one disposable disk. They type the commands of [the install guide](users/applications/install-apps.md) that install and replace an app, for everybody and for the user alone, and the one that removes it for everybody. They also cover `open` with a choice between two apps, an older home, what `open`, `tell` and `security` refuse, and a lock during a permission question. Repeat with `x86_64` |
 | `cargo xtask desktop --login --headless` | Authentication, real shell, two users, five text logins, console link, reboot and restore |
 | `cargo xtask desktop --terminal --headless` | Terminal internals, shell jobs, borrowing, C and Rust lifecycle traces |

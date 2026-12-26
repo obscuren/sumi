@@ -1,7 +1,9 @@
 //! Exercise post-assembly application installation on a fresh graphical test disk.
 use crate::{
-    MONITOR_SOCKET, boot_files, desktop::launcher_listed, guest::Guest, image, kura, qemu,
-    std_toolchain,
+    MONITOR_SOCKET, boot_files,
+    desktop::{RUNNER_READY, launcher_terminal, run},
+    guest::Guest,
+    image, kura, qemu, std_toolchain,
 };
 use std::{fs, path::Path, time::Duration};
 
@@ -12,7 +14,7 @@ mod paste;
 mod policy;
 mod profile;
 use look::{
-    BACK, FACE, INK, LETTER, RED, RING, SELECTED, behind, front, name, pixel, row, searched, text,
+    BACK, INK, LETTER, RED, RING, SELECTED, behind, front, name, pixel, text,
 };
 pub(crate) use look::limited;
 use profile::boot_checks;
@@ -131,26 +133,23 @@ pub(crate) fn build_with(
     Ok(out.join(format!("{}-unknown-sumi/release/{name}", guest.name())))
 }
 
-/// The checks of every boot, the sign-in of `shelltest` and a first terminal, in front. `capture` is
-/// for the pictures that a step waits for, and `large` is the screen of 1920x1200.
-pub(crate) fn signed_in(
+/// The checks of every boot, the sign-in of `shelltest` and a first terminal, in front.
+pub(crate) fn signed_in(memory: crate::desktop_memory::Memory) -> Vec<qemu::Step<'static>> {
+    let terminal = vec![qemu::Step::Monitor("sendkey meta_l-ret")];
+    signed_in_by(memory, RUNNER_READY, terminal)
+}
+
+/// The same where the old launcher opens the programs, on the screen of 1280x800. `capture` is for the
+/// picture that a step waits for.
+pub(crate) fn signed_in_with_launcher(
     memory: crate::desktop_memory::Memory,
     capture: &Path,
-    large: bool,
 ) -> Vec<qemu::Step<'_>> {
     signed_in_by(
         memory,
         "launcher shortcuts registered",
-        look::terminal(capture, large).into(),
+        launcher_terminal(capture).into(),
     )
-}
-
-/// The same on a desktop where Kokoro opens the programs. It has taken Super+Enter by then.
-pub(crate) fn signed_in_with_runner(
-    memory: crate::desktop_memory::Memory,
-) -> Vec<qemu::Step<'static>> {
-    let terminal = vec![qemu::Step::Monitor("sendkey meta_l-ret")];
-    signed_in_by(memory, "sheet shortcuts registered", terminal)
 }
 
 fn signed_in_by<'a>(
@@ -187,6 +186,13 @@ fn signed_in_by<'a>(
     ]);
     steps
 }
+
+/// Kokoro on the screen of 1280x800 when the letters in its field find one app: a row for the question, one
+/// for the app, and a line that says that this disk has no model.
+const FOUND_ONE: qemu::Step<'static> = qemu::Step::Expect {
+    tag: "windowd",
+    text: "size=1280x161 serial=",
+};
 
 /// Boot the disk in `files` without a window and run `steps` on it. A desktop that ends fails the
 /// boot, and so does a line of `also`.
@@ -292,7 +298,7 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
     ENABLED
         .set(())
         .map_err(|_| "duplicate applications-check")?;
-    let image = image::test_image(root, guest, image::Ramdisk::Graphical)?.with_launcher()?;
+    let image = image::test_image(root, guest, image::Ramdisk::Graphical)?;
     let files = boot_files(root, &format!("apps-{}", std::process::id()), &image)?;
     image::assemble(root, &image, "sumi.boot=graphical", None, &files)?;
     let dir = root.join(files.esp.parent().unwrap());
@@ -321,7 +327,6 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
             dir.join(format!("{label}.png")).display()
         )
     };
-    let launcher = dir.join("launcher.ppm");
     // For the pictures that a step waits for.
     let now = &dir.join("now.ppm");
     let small = (1280, 800);
@@ -332,8 +337,8 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
     let system = shot("system");
     let filled = shot("filled");
     let filled_second = shot("filled-second");
-    let captures = ["rust-fude", "c-fude", "rust-launcher", "c-launcher"].map(shot);
-    let mut steps = signed_in(memory, &launcher, false);
+    let captures = ["rust-fude", "c-fude", "rust-runner", "c-runner"].map(shot);
+    let mut steps = signed_in(memory);
     let before = shot("before-watch");
     let after = shot("after-watch");
     let maximized = shot("maximized");
@@ -356,7 +361,6 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
     let context = shot("open-context");
     let click = shot("click");
     let external = shot("external");
-    let details = shot("details");
     let picked = shot("picked");
     // Either restored process can finish mapping last. Click Edit right of
     // Suzuri at (835, 550), then move to the document end with Ctrl+End.
@@ -421,19 +425,16 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
             Type(" && sleep 4 && mv incoming Edit.app &\n"),
             Pause(450),
         ]);
-        steps.extend(launcher_listed(&launcher, false));
         steps.extend([
-            Type("edit"),
+            Monitor("sendkey meta_l-spc"),
+            // The panel never gets lower while it is open, so none of these letters may find Suzuri, which
+            // `terminal` finds too.
+            Type("dit"),
             Pause(450),
             Monitor(&before),
-            // The program comes while the launcher is open.
-            row(now),
+            // The program comes while Kokoro is open. Return before that would be a question.
+            FOUND_ONE,
             Monitor(&after),
-            Monitor("sendkey shift-f10"),
-            pixel(now, FACE, (600, 204), None),
-            Monitor(&details),
-            Monitor("sendkey shift-f10"),
-            row(now),
             Monitor("sendkey ret"),
             Expect {
                 tag: "windowd",
@@ -588,8 +589,8 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
             front(now, 0),
             // Mapping alone does not establish that the issuer got Handled.
             // Only a successful cold New lets the shell send the quit.
-            // Each `open` reads the folders itself, so none waits for the
-            // launcher. Fail a pin without removing the installation. Recovery must
+            // Each `open` reads the folders itself, so none waits for
+            // Kokoro. Fail a pin without removing the installation. Recovery must
             // keep both saves in the same private directory on remount.
             Type("mv Edit.app/bin/Edit held && ! open -a Edit 2> why && grep 'missing its executable' why && mv held Edit.app/bin/Edit && open -a Edit && sleep 1 && tell Edit activate && tell Edit quit\n"),
             Expect {
@@ -800,15 +801,7 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
                     "open -a Glaze\n"
                 }));
             } else {
-                steps.extend(launcher_listed(&launcher, false));
-                let word = if rust { "sketch" } else { "glaze" };
-                steps.extend([
-                    Type(word),
-                    // The rows are those for the whole word by then, and not all programs.
-                    searched(now, word),
-                    row(now),
-                    Monitor("sendkey ret"),
-                ]);
+                steps.extend(run(if rust { "sketch\n" } else { "glaze\n" }));
             }
             steps.extend([
                 Expect {
@@ -921,7 +914,7 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
                 steps.extend([
                     // Mapping precedes the first acknowledged frame. Sending
                     // another shortcut before that acknowledgement can race
-                    // the outstanding request on the launcher connection.
+                    // the outstanding request on the connection of Kokoro.
                     Expect {
                         tag: "windowd",
                         text: "client frame 1 pid ",
@@ -1109,11 +1102,9 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
                 },
                 Expect {
                     tag: "windowd",
-                    text: "launcher shortcuts registered",
+                    text: RUNNER_READY,
                 },
-            ]);
-            resume.extend(look::terminal(&launcher, true));
-            resume.extend([
+                Monitor("sendkey meta_l-ret"),
                     Expect {
                         tag: "windowd",
                         text: "size=720x440 serial=1",
@@ -1259,7 +1250,6 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
         let reply = shot("plain-received");
         let verified = shot("rich-verified");
         let dropped = shot("drag-confirmed");
-        let copied = shot("launcher-copied");
         let mut relay = vec![
             Await {
                 tag: "dispd",
@@ -1275,7 +1265,7 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
             Pause(700),
             Await {
                 tag: "windowd",
-                text: "launcher shortcuts registered",
+                text: RUNNER_READY,
             },
             Monitor("sendkey meta_l-ret"),
             Expect {
@@ -1295,19 +1285,8 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
             Pause(600),
         ];
         // This list comes late, as it is the first to read all of a bundle that `cp` filled.
-        relay.extend(launcher_listed(&launcher, false));
+        relay.extend(run("paper\n"));
         relay.extend([
-            Type("paper"),
-            searched(now, "paper"),
-            row(now),
-            Monitor(&copied),
-            Monitor("sendkey shift-f10"),
-            Pause(400),
-            Monitor("sendkey f2"),
-            Pause(400),
-            Monitor("sendkey shift-f10"),
-            Pause(400),
-            Monitor("sendkey ret"),
             Expect {
                 tag: "windowd",
                 text: "size=600x360 serial=1",
@@ -1506,4 +1485,16 @@ fn find_saved(disk: &Path, user: u32, name: &[u8]) -> Result<Option<(Vec<u8>, Ve
         }
     }
     Ok(None)
+}
+
+/// A test of Kokoro holds this height.
+#[test]
+fn one_app_has_the_height_that_the_editor_check_waits_for() {
+    let kokoro = include_str!("../../../user-std/kokoro/src/tests/apps.rs");
+    let qemu::Step::Expect { text, .. } = FOUND_ONE else {
+        panic!()
+    };
+    let high = text.strip_prefix("size=1280x").unwrap();
+    let high = high.strip_suffix(" serial=").unwrap();
+    assert!(kokoro.contains(&format!("assert_eq!(shelf.rig.high(), {high});")));
 }

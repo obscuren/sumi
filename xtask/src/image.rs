@@ -1169,7 +1169,7 @@ fn with_file(initrd: &[u8], path: &str, data: &[u8]) -> Result<Vec<u8>, String> 
 }
 
 /// The same without the folder of Kokoro.
-pub(crate) fn without_kokoro(initrd: &[u8]) -> Result<Vec<u8>, String> {
+fn without_kokoro(initrd: &[u8]) -> Result<Vec<u8>, String> {
     changed(initrd, "applications/Kokoro.app", None)
 }
 
@@ -1492,14 +1492,8 @@ impl Image {
         Ok(())
     }
 
-    /// For the checks that open programs in the old launcher, which comes if there is no Kokoro. Each of
-    /// them goes to the runner in Task 13b of the assistant's third round, and then this goes.
-    pub(crate) fn with_launcher(mut self) -> Result<Self, String> {
-        self.leave_kokoro_out()?;
-        Ok(self)
-    }
-
-    /// A boot image without Kokoro.
+    /// A boot image without Kokoro, where the old launcher opens the programs. Only `starter-check` boots
+    /// this one.
     pub(crate) fn leave_kokoro_out(&mut self) -> Result<(), String> {
         self.initrd = without_kokoro(&self.initrd)?;
         Ok(())

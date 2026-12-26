@@ -1,7 +1,7 @@
 # Kokoro, the assistant
 
 Kokoro is Sumi's assistant. `ask` is its command for the terminal. On the desktop,
-`user-std/kokoro` starts unseen and comes down as a panel from the top of the screen, from the launcher or by the
+`user-std/kokoro` starts unseen and comes down as a panel from the top of the screen, with Super+Space or by the
 upper edge. The panel is new. In a guest it came down as one line, looked into a terminal window, was moved to a window and was
 closed. It was asked a question, closed by its edge, and showed the answer at the next opening (`kokoro-check` on x86 and
 aarch64, 25 December 2026). Not run in a guest yet: a lock while an answer runs.

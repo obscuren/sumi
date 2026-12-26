@@ -668,13 +668,15 @@ fn run(
             hub.route(vec![route]);
             hub.step(&mut desk, layout, &seat);
         }
-        if let Some(took) = desk.take_sheet_shown()
-            && frames.is_some()
-        {
-            let _ = debug_format(
-                log,
-                format_args!("sheet shown after {} ms", took / 1_000_000),
-            );
+        let shown = [
+            ("sheet", desk.take_sheet_shown()),
+            ("launcher", desk.take_launcher_shown()),
+        ];
+        for (what, took) in shown {
+            if let Some(took) = took.filter(|_| frames.is_some()) {
+                let took = took / 1_000_000;
+                let _ = debug_format(log, format_args!("{what} shown after {took} ms"));
+            }
         }
         #[cfg(feature = "desktop-tests")]
         diagnostics.stream.next(log, &mut desk, layout)?;

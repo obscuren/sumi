@@ -29,8 +29,8 @@ sources:
   - user-std/appd/src/programs.rs
   - user-std/appd/src/system.rs
   - user-std/appd/src/files.rs
-  - user-std/sumi-shell/src/launcher.rs
-  - user-std/sumi-shell/src/paint.rs
+  - user-std/kokoro/src/apps.rs
+  - user-std/kokoro/src/view.rs
   - apps/Edit/src/main.rs
   - apps/Edit/src/workspace.rs
   - user-std/sumi-bundle/src/code.rs
@@ -48,7 +48,7 @@ to one of two places:
 | `~/applications` | only you | you |
 | `/applications` | everybody on this machine | an administrator, with `sudo` |
 
-There is nothing else to run. The launcher and `open` find the app by
+There is nothing else to run. Kokoro, which **Super+Space** opens, and `open` find the app by
 themselves. Only install apps that you trust.
 
 **Two names are taken.** `Suzuri.app` and `Kokoro.app` are for apps that come with Sumi.
@@ -85,15 +85,15 @@ cp -r ~/downloads/Sketch.app ~/applications
 open ~/applications/Sketch.app
 ```
 
-You can also press **Super+Space**, type the app's name and press **Enter**. While
-the launcher says `Looking for programs`, wait until it shows the apps. If your app
-is not among them, close the launcher and open it again.
+You can also press **Super+Space**, type the app's name and press **Enter**. The app
+is listed above the line that you type in. `Your own app` at its right means that this copy
+is in `~/applications`. If your app is not there, press **Escape** and then **Super+Space** again.
 
-![The launcher over a Suzuri window. Sketch is at the top of its list and selected, with Home Sketch.app on the right. Sumi Edit, Suzuri and commands such as cat follow.](assets/install-launcher.png)
+![Kokoro's panel at the top of the screen, above a terminal. The letters dit are typed in its field. Above the field, Sumi Edit is marked, with Your own app, press Enter at its right. The row above it is Ask Kokoro dit, with no model at its right.](assets/install-kokoro.png)
 
-**Figure 1. The new app in the launcher, on an ARM64 test build.** The command in
-the terminal has just copied Sketch. `Home` means that this copy is in
-`~/applications`. Your list will differ.
+**Figure 1. A new app in Kokoro, on an x86 test build.** A copy of Sumi Edit has just come to
+`~/applications`. Part of the name is enough to find it. This test build has no model to ask, which the
+line at the top says. You can open apps without one.
 
 Every account has `~/applications`. An older account without it gets it when it
 next starts a desktop session. If you delete the folder, make it again with
@@ -192,7 +192,7 @@ After a restart it could install what somebody else has put in `/tmp`.
 
 ## If an app does not start
 
-`open` says what is wrong, and the launcher shows a short reason.
+`open` says what is wrong, and Kokoro does not list an app that cannot start.
 
 - **The copy is not complete.** An app does not start while its icon file is
   missing. `open` then says that the app `is missing its executable, its icon
@@ -206,9 +206,9 @@ After a restart it could install what somebody else has put in `/tmp`.
 - **`This app is in both folders`** means that you have it in `/applications`
   and in `~/applications`. Name the one you want by its path, for example
   `open ~/applications/Edit.app`.
-- **The launcher shows only `No matching programs`,** before you type anything. Run
-  `ls -l ~`. A plain file called `applications` there, instead of a folder, leaves the
-  launcher without any program until you rename or remove that file.
+- **Kokoro finds no app at all,** and takes every name for a question. Run
+  `ls -l ~`. A plain file called `applications` there, instead of a folder, leaves
+  Kokoro without any app until you rename or remove that file.
 
 ## Replace an app
 
@@ -239,8 +239,8 @@ So do these steps in this order:
    behind.
 
 If the app is one of your favourites in the Sumi menu, it loses that place. To put
-it back afterwards, find the new copy in the launcher, right-click it and press
-**F2**.
+it back afterwards, press **Super+Space**, type its name and press
+**F2** while it is marked.
 
 ### Replace your own copy
 

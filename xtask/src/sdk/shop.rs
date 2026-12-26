@@ -17,8 +17,8 @@ pub(crate) mod kokoro;
 /// Installs Print Shop from a terminal. The only place that knows how an app is installed.
 const INSTALL: &str =
     "cp -r /sys/share/test/Shop.app applications/ && /sys/share/test/signal 310 210\n";
-/// The word for it in the launcher, and what the log says of its window.
-const PRINT_SHOP: (&str, &str) = ("print", "size=800x600 serial=1");
+/// What to type for it in Kokoro, and what the log says of its window.
+const PRINT_SHOP: (&str, &str) = ("print\n", "size=800x600 serial=1");
 /// Seconds for the boot and the walk on one screen. Each step has its own limit, and this one is only for
 /// the whole run on a busy computer. The large screen took up to 362 s on one.
 const LIMIT: u64 = 480;
@@ -183,34 +183,16 @@ fn drag(from: Point, to: Point) -> [Act; 5] {
     ]
 }
 
-/// Opens an app with the launcher, and fills a large screen with it. `app` is what to look for and what
-/// the log says of its window, and the names are those of the pictures before that: the terminal, and
-/// the launcher when it shows its field and when it shows the app.
+/// Opens an app from Kokoro, and fills a large screen with it. The pair is what to type and what the log says
+/// of its window, and `terminal` is the name of the picture before that.
 fn open(
     place: &Place,
-    (word, opened): (&'static str, &'static str),
+    (line, opened): (&'static str, &'static str),
     terminal: &'static str,
-    [empty, found]: [&'static str; 2],
 ) -> Vec<Act> {
     let mut acts = vec![See(terminal, vec![place.terminal()])];
-    acts.extend(desktop::LAUNCHER.map(Do));
-    // The launcher is in the middle, and at 11 of 60 parts of the height. Its first row is chosen.
-    // It shows before it has its list. Until then it keeps the letters, has no row, and Return only
-    // closes it.
-    let (width, height) = place.screen.unwrap_or((1280, 800));
-    let (x, y) = (width as i32 / 2 - 40, height as i32 * 11 / 60);
-    let (field, row) = (place.point((x, y + 23)), place.point((x, y + 57)));
-    acts.extend([
-        // It asks for letters only after its first picture, and nothing says when it has. Those
-        // before that are lost.
-        See(empty, vec![Colour(field, PAPER)]),
-        pause(1200),
-        Do(Step::Type(word)),
-        See(found, vec![Colour(row, DARK)]),
-        key("sendkey ret"),
-        log(opened),
-        pause(300),
-    ]);
+    acts.extend(desktop::run(line).map(Do));
+    acts.extend([log(opened), pause(300)]);
     if place.screen.is_some() {
         acts.extend([key("sendkey meta_l-up"), log("size=1912x1138 serial=2")]);
     }
@@ -744,20 +726,10 @@ fn walk(place: &Place) -> Vec<Act> {
         log("size=310x210 serial=1"),
         log("retired launch"),
     ];
-    acts.extend(open(
-        place,
-        PRINT_SHOP,
-        "terminal-first",
-        ["field-first", "launcher-first"],
-    ));
+    acts.extend(open(place, PRINT_SHOP, "terminal-first"));
     acts.extend(by_keys(place));
     acts.extend(close(place, "keys-menu"));
-    acts.extend(open(
-        place,
-        PRINT_SHOP,
-        "terminal-second",
-        ["field-second", "launcher-second"],
-    ));
+    acts.extend(open(place, PRINT_SHOP, "terminal-second"));
     acts.extend(by_mouse(place));
     acts.extend(close(place, "mouse-menu"));
     // The desktop still opens a window. The one that closed covered all of the terminal on the large
@@ -959,10 +931,8 @@ fn boot(
     more.push(signal(root, guest)?);
     let mut image =
         image::test_image(root, guest, image::Ramdisk::Graphical)?.with_etc_files(added.etc);
-    let runner = added.kokoro.is_some();
-    match &added.kokoro {
-        Some(program) => image.use_checked_kokoro(program)?,
-        None => image = image.with_launcher()?,
+    if let Some(program) = &added.kokoro {
+        image.use_checked_kokoro(program)?;
     }
     let sys = image.sys().ok_or("missing test sys volume")?;
     let sys = sys_with(sys, more, added.services)?;
@@ -971,12 +941,7 @@ fn boot(
     image::assemble(root, &image, "sumi.boot=graphical", screen, &files)?;
     let disk = root.join(&files.disk);
     kura::sync_sys(&disk, &sys, kura::now_ns())?;
-    let launcher = root.join(files.esp.parent().unwrap()).join("launcher.ppm");
-    let memory = desktop_memory::selected();
-    let mut script = match runner {
-        true => acceptance::signed_in_with_runner(memory),
-        false => acceptance::signed_in(memory, &launcher, screen.is_some()),
-    };
+    let mut script = acceptance::signed_in(desktop_memory::selected());
     script.extend_from_slice(steps);
     let script = acceptance::limited(script);
     let started = std::time::Instant::now();
@@ -1070,7 +1035,7 @@ mod tests {
             )
         };
         let gone = || "27.100  windowd  retired launch 3 (closed its window)".to_string();
-        let mut open = vec![frame("500x320", 1), frame("800x600", 1)];
+        let mut open = vec![frame("800x600", 1)];
         if place.screen.is_some() {
             open.push(frame("1912x1138", 2));
         }

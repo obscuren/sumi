@@ -587,6 +587,30 @@ fn no_key_reaches_the_window_below() {
     }
     assert_eq!((s.heard(), s.failed), (vec![], 1));
 }
+/// To set beside the time of the sheet.
+#[test]
+fn how_long_the_launcher_took_is_told_once() {
+    let mut s = Stage::bare();
+    s.bind_launcher().unwrap();
+    s.turn();
+    let pressed = s.now;
+    s.super_space();
+    s.wait(250);
+    // It has drawn, but no frame has shown it yet.
+    let screen = (s.w.l.width, s.w.l.height);
+    let g = budget::initial(Component::Launcher, screen, (448, 304)).unwrap();
+    s.w.publish(LAUNCHER, g);
+    s.w.d.launcher_drew();
+    assert_eq!(s.w.d.take_launcher_shown(), None);
+    s.launcher_shows();
+    s.turn();
+    let took = s.w.d.take_launcher_shown().unwrap();
+    assert!((250 * MS..=s.now - pressed).contains(&took), "{took}");
+    s.letters(&[A]);
+    s.turn();
+    assert_eq!(s.w.d.take_launcher_shown(), None);
+    assert_eq!(s.w.d.take_sheet_shown(), None);
+}
 #[test]
 fn how_long_the_first_picture_took_is_told_once() {
     let mut s = Stage::new();

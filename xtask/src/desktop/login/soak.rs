@@ -63,7 +63,7 @@ pub(super) fn account_changes(sessions: &[(String, String)], large: bool) -> Vec
                 tag: "logind",
                 text: verified,
             },
-            frame("launcher shortcuts registered"),
+            frame(RUNNER_READY),
             Pause(460),
             // Drain fresh serial evidence through a seat round trip. A
             // pause by itself does not consume output under the guard.
@@ -258,6 +258,20 @@ fn overflow(steps: &mut Vec<qemu::Step<'static>>) {
 }
 
 #[test]
+fn kokoro_has_the_keys_first() {
+    let client = include_str!("../../../../user-std/windowd/src/client.rs");
+    assert!(client.contains(&format!("{RUNNER_READY:?}")));
+    let [open, line] = run("suz\n");
+    assert_eq!((open, line), (Monitor("sendkey meta_l-spc"), Type("suz\n")));
+    for wrong in ["", "\n", "suz", "s\nz\n"] {
+        assert!(
+            std::panic::catch_unwind(|| run(wrong)).is_err(),
+            "{wrong:?}"
+        );
+    }
+}
+
+#[test]
 fn overflow_guards_stay_active_until_a_surviving_terminal_answers() {
     let mut steps = Vec::new();
     overflow(&mut steps);
@@ -301,7 +315,7 @@ fn alternating_accounts_require_fresh_frames_and_a_full_drain_each_time() {
                 "logind desktop session {n} verified (uid {})",
                 if n % 2 == 0 { 1001 } else { 1002 }
             ),
-            "windowd launcher shortcuts registered".into(),
+            format!("windowd {RUNNER_READY}"),
             "dispd front 12 matches its buffer".into(),
             "windowd desk presented".into(),
             "windowd capacity peak Usage { roots: 1, children: 0, mapped: 1,".into(),

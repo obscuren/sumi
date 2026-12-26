@@ -5,7 +5,7 @@
 use super::{Fixture, boot, boot_checks, bundle, limited, policy};
 use crate::{
     boot_files,
-    desktop::LAUNCHER,
+    desktop::run,
     guest::Guest,
     image, kura,
     qemu::{Protected, Step, Step::*},
@@ -249,7 +249,7 @@ fn choose() -> Vec<Step<'static>> {
     steps
 }
 
-/// An older home, the launcher, what is refused, and a lock during a permission question.
+/// An older home, Kokoro, what is refused, and a lock during a permission question.
 fn refuse() -> Vec<Step<'static>> {
     let mut steps = policy::login("shelltest\n").to_vec();
     // The choice counts again once its app is back.
@@ -262,21 +262,11 @@ fn refuse() -> Vec<Step<'static>> {
         SECOND,
     ));
     steps.extend([
-        // The name does not wait for the list, and Enter follows later. Whether the list was
-        // there first is not known here. sumi-shell's host test
-        // `text_typed_before_the_list_picks_from_the_list_that_comes` covers that.
         Type("mv applications/Sketch.app . && mv Sketch.app applications\n"),
         Pause(700),
     ]);
-    steps.extend(LAUNCHER);
-    steps.extend([
-        // For the letters, see `LAUNCHER`.
-        Pause(700),
-        Type("sketch"),
-        Pause(3000),
-        Monitor("sendkey ret"),
-        SECOND,
-    ]);
+    steps.extend(run("sketch\n"));
+    steps.push(SECOND);
     steps.extend(policy::close());
     // Sketch runs during the refusals. One that wrongly works can end it, so the end of Sketch
     // proves nothing alone. Edit comes only if the whole line worked.
@@ -335,7 +325,7 @@ fn refuse() -> Vec<Step<'static>> {
 }
 
 pub(crate) fn check(root: &Path, guest: Guest) -> Result<(), String> {
-    let mut image = image::test_image(root, guest, image::Ramdisk::Graphical)?.with_launcher()?;
+    let mut image = image::test_image(root, guest, image::Ramdisk::Graphical)?;
     image.use_shipped_policy(root)?;
     let files = boot_files(root, &format!("open-{}", std::process::id()), &image)?;
     image::assemble(root, &image, "sumi.boot=graphical", None, &files)?;
@@ -374,4 +364,14 @@ fn types_the_commands_of_the_guide() {
         .filter(|s| matches!(s, Expect { tag: "privd", .. }))
         .count();
     assert_eq!(boxes, 4);
+}
+
+/// The lock in the middle takes nothing from Kokoro.
+#[test]
+fn kokoro_has_the_keys_before_each_press() {
+    use super::look::count_openings;
+    assert_eq!(
+        (count_openings(&choose()), count_openings(&refuse())),
+        (1, 2)
+    );
 }
