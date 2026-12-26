@@ -5,7 +5,7 @@ audience: developers
 subsystem: kami
 topic: table
 status: current
-verified_at: "6c5852337340d6c2672585e664e4750476802dd0"
+verified_at: "72c06d98600b8e70e88f9f47e1fe89d4dc8943d1"
 order: 28
 sources:
   - user-std/kami/src/tables.rs

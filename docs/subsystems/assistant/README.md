@@ -29,8 +29,8 @@ model runs on a server, and an administrator says which servers may be asked.
   question. It can list the windows the person left in the label, look inside one and search its tables,
   including rows outside the view. It can also offer a new CSV file from the results. The person checks
   the preview, presses **Save…** and confirms in Sumi's own box to write the file.
-  Kokoro shows each step. The three reading tools have run in a guest with `llmfake`
-  only (`kokoro-check` on x86 and aarch64, 26 December 2026). The list of models on a new disk has
+  Kokoro shows each step. All four tools ran in guests with `llmfake`
+  (`kokoro-check` on x86 and aarch64, 26 December 2026). The list of models on a new disk has
   such a line, and an older disk needs it added. The page for
   users says [how it works](../../users/assistant/asking-a-model.md#the-window-of-kokoro).
 

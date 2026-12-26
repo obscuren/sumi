@@ -6,7 +6,7 @@ subsystem: kurafs
 topic: independent-recovery
 status: current
 order: 50
-verified_at: "6c5852337340d6c2672585e664e4750476802dd0"
+verified_at: "72c06d98600b8e70e88f9f47e1fe89d4dc8943d1"
 sources:
   - xtask/src/accounts.rs
   - xtask/src/kura/recipe_tests.rs

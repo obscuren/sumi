@@ -5,7 +5,7 @@ audience: users
 subsystem: assistant
 topic: asking-a-model
 status: current
-verified_at: "3066bec45927e33dc5da187db9a98cf1bce7c7c1"
+verified_at: "72c06d98600b8e70e88f9f47e1fe89d4dc8943d1"
 order: 10
 sources:
   - user-std/tools/src/ask.rs
@@ -403,7 +403,7 @@ see each step:
 | "Print Shop: all orders by Total, largest first", "3 of 5,000" | The first three rows. The app looked at all 5,000 orders. This text says what the app was asked, and does not come from the model. |
 | "Print Shop: orders by Customer, with the sum of Total", "6 groups" | One line for each customer. |
 | "Print Shop: all orders", "10 of 5,000" | The first ten rows. A model gets 10 rows or groups at a time if it does not ask for another number, and 50 at most. If their texts are long, fewer have room, and the step says how many went. |
-| "Print Shop: orders", "only the first 1,200 of 5,000 were searched" | The rows found so far. If the model asked for an order or for groups, it gets no rows, as nothing was sorted or added up. The app had no more time, and the model is told so. Asking for less does not help. This step stays in view above the answer. |
+| "Print Shop: orders", "only the first 1,200 of 5,000 were searched" | The app ran out of time or needed too much memory to sort text. The model gets the rows found so far, or no rows if it asked for sorting or groups. There are no totals. The step stays above the answer. An earlier page can help with a long text sort. |
 | "Print Shop: nothing was searched" | Nothing. The model asked for something that the table does not have or cannot do. It is told what there is, and can try again. |
 | "Print Shop: the table changed during the search" | Nothing. The model can ask once more. |
 | "Print Shop: it cannot search this table" | Nothing. The app does not know how. |
@@ -461,8 +461,8 @@ The model chooses which ones to include and suggests a name.
 Sumi needs your `documents` folder before it can ask for confirmation. If the folder is missing, open a
 terminal and run `mkdir -p ~/documents`. Leave an existing file named `documents` alone.
 
-1. Check the name, row and column counts, source window and app on the slip. In the panel it is on the
-   right. In a window it is below the answer. It lists the column titles and previews up to five rows
+1. Check the name, row and column counts, source window and app on the slip. It appears on the right
+   in a wide panel and below the answer in a narrow panel or a window. It lists the column titles and previews up to five rows
    of the first three columns. Long titles and values may be shortened here. If the search stopped
    early, Kokoro cannot offer that result as a file.
 2. If you want the file, click **Save…**, or go there with **Tab** and press **Enter**. **Space** does not count. If you do
