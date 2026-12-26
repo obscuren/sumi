@@ -36,6 +36,9 @@ pub const ORDINARY: &[&str] = &[];
 pub enum Role {
     Panel,
     Launcher,
+    /// Kokoro. It gets the list and opens what is in it, as the launcher does. It also reads what other
+    /// programs show, so it can never propose text for a shell.
+    Sheet,
 }
 pub struct Route {
     owner: Owner,
@@ -43,8 +46,13 @@ pub struct Route {
     last: u64,
 }
 impl Route {
+    /// Whether this is the one that has the list, whichever program that is.
     pub fn launcher_owner(&self, owner: Owner) -> bool {
-        self.owner == owner && self.role == Role::Launcher
+        self.owner == owner && self.role != Role::Panel
+    }
+    /// Whether it is Kokoro's.
+    pub fn sheet(&self) -> bool {
+        self.role == Role::Sheet
     }
     pub fn new(owner: Owner, role: Role) -> Result<Self> {
         if owner.pid == 0 || owner.app == 0 {
@@ -72,6 +80,7 @@ impl Route {
                 ))
             || (self.role != Role::Panel
                 && matches!(request, Message::Shortcut(_) | Message::Session(..)))
+            || (self.role == Role::Sheet && matches!(request, Message::Terminal(_, Some(_))))
         {
             return Err(Error::Invalid);
         }
@@ -170,8 +179,8 @@ impl<T> crate::Session<T> {
         };
         let terminal = sealed().any(|(app, ..)| app.rights.shell);
         match request {
-            Message::Scan(_) if route.role == Role::Launcher => Ok(Selection::Scan),
-            Message::Open(_, id) if route.role == Role::Launcher => {
+            Message::Scan(_) if route.role != Role::Panel => Ok(Selection::Scan),
+            Message::Open(_, id) if route.role != Role::Panel => {
                 let choice = book.select(id).ok_or(Code::Stale)?;
                 let place = &choice.location;
                 if let Some((app, e, r)) = sealed().find(|(_, e, _)| e.location == *place) {
@@ -445,6 +454,34 @@ mod tests {
         assert_eq!(panel.receive(owner, &wire), Ok(msg));
         assert!(panel.receive(owner, &wire).is_err());
         assert!(panel.receive(owner, &b).is_err());
+    }
+    /// It reads what other programs show, and an answer of the model is text like any other.
+    #[test]
+    fn kokoro_opens_what_is_in_the_list_and_proposes_no_command() {
+        let owner = Owner {
+            uid: 7,
+            app: 2,
+            pid: 3,
+        };
+        let mut sheet = Route::new(owner, Role::Sheet).unwrap();
+        assert!(sheet.sheet() && sheet.launcher_owner(owner));
+        for m in [
+            Message::Terminal(9, Some("ls".into())),
+            Message::Shortcut(9),
+            Message::Session(9, sumi_exchange::program::SessionAction::Lock),
+        ] {
+            assert!(sheet.receive(owner, &m.encode().unwrap()).is_err());
+        }
+        for m in [
+            Message::Scan(1),
+            Message::Open(2, 7),
+            Message::Terminal(3, None),
+        ] {
+            let b = m.encode().unwrap();
+            assert!(sheet.receive(Owner { app: 4, ..owner }, &b).is_err());
+            assert_eq!(sheet.receive(owner, &b), Ok(m));
+            assert!(sheet.receive(owner, &b).is_err());
+        }
     }
     #[test]
     fn a_home_copy_or_changed_manifest_cannot_receive_a_shell() {

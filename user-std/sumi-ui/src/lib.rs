@@ -198,6 +198,7 @@ pub struct Node {
     selects: bool,
     quiet: bool,
     arrow: bool,
+    beside: Option<Rc<str>>,
     hint: Rc<str>,
     ground: Option<Ground>,
     tone: Tone,
@@ -266,6 +267,7 @@ impl Node {
             selects: true,
             quiet: false,
             arrow: false,
+            beside: None,
             hint: "".into(),
             ground: None,
             tone: Tone::Plain,
@@ -330,6 +332,13 @@ impl Node {
     /// A button that opens a menu has a small arrow behind its name.
     pub fn arrow(mut self, yes: bool) -> Self {
         self.arrow = yes;
+        self
+    }
+    /// A button that is one of several rows below or above a field: its name at the start and this at the
+    /// end. The name is cut before this is. The one that is [`pressed`](Self::pressed) is the one that
+    /// Return in the field is for. The keys stay in the field, also after a click.
+    pub fn beside(mut self, text: Option<&str>) -> Self {
+        self.beside = text.map(|text| one_line(text).into());
         self
     }
     /// What a container has behind its elements. Give it no padding then, as that would stay outside.
@@ -472,6 +481,7 @@ impl Node {
             && self.quiet == old.quiet
             && (!self.quiet || self.highlighted == old.highlighted)
             && self.arrow == old.arrow
+            && self.beside == old.beside
             && self.rows == old.rows
             && match (&self.table, &old.table) {
                 (Some(new), Some(old)) => new.same(old),
@@ -971,8 +981,8 @@ impl Tree {
         }
         // The row counts all the same, and what the person types next goes on where it went.
         let n = &self.nodes[&id];
-        let keeps =
-            n.kind == Kind::List && n.quiet && self.focus.is_some_and(|had| self.can_have(had));
+        let keeps = n.kind == Kind::List && n.quiet || n.beside.is_some();
+        let keeps = keeps && self.focus.is_some_and(|had| self.can_have(had));
         if keeps || self.focus(takes).is_ok() {
             self.pressed = Some(self.press_of(id, x, y))
         }

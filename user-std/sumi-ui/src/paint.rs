@@ -376,6 +376,37 @@ impl Tree {
                         let x = r.x + r.w.saturating_sub(w) as i32 / 2;
                         draw(c, &n.label, x, y, ink)?
                     }
+                    Kind::Button if n.beside.is_some() => {
+                        let beside = n.beside.as_deref().unwrap_or_default();
+                        let marked = n.latched || self.is_pressed(id) && active;
+                        let (color, dim) = match marked {
+                            true => (theme.title_text, theme.title_text),
+                            false => (theme.ink, theme.inactive_text),
+                        };
+                        if marked {
+                            c.fill(r, rgb(theme.title))
+                        }
+                        let (gap, wide) = (2 * gap, u32::from(scale));
+                        let mut texts = self.texts.borrow_mut();
+                        let mut room = r.w.saturating_sub(2 * gap as u32) * wide;
+                        let mut end = r.x + r.w as i32 - gap;
+                        // This one first: the name can come from outside, and has what is left.
+                        for (label, color, last) in [(beside, dim, true), (&*n.label, color, false)]
+                        {
+                            let Some(label) = texts.fitting(Face::Ui, label, room)? else {
+                                break;
+                            };
+                            let line = texts.draw(Face::Ui, &label)?;
+                            let (w, h) =
+                                (line.width().div_ceil(wide), line.height().div_ceil(wide));
+                            end -= if last { w as i32 } else { 0 };
+                            let x = if last { end } else { r.x + gap };
+                            let y = r.y + r.h.saturating_sub(h) as i32 / 2;
+                            text.draw(c, (x, y), &line, rgb(color))
+                                .map_err(|_| Error::Text)?;
+                            room = room.saturating_sub((w + 2 * gap as u32) * wide)
+                        }
+                    }
                     Kind::Button | Kind::MenuItem | Kind::Label => {
                         let w = width(&n.label)? as u32;
                         let mut x = n.text_x(w, s.locale.rtl());

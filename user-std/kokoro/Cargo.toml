@@ -28,6 +28,9 @@ sumi = { path = "../sumi" }
 kami = { path = "../kami" }
 # The question, and the windows in it as text.
 sumi-ai = { path = "../../frameworks/ai" }
+# The list of apps and its order, as in the launcher, and the messages by which the desktop opens one.
+sumi-shell = { path = "../sumi-shell" }
+sumi-exchange = { path = "../sumi-exchange" }
 # Which characters a person cannot see, and how many windows there are at most.
 sumi-proto = { path = "../../crates/sumi-proto" }
 

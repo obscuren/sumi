@@ -41,26 +41,44 @@ fn starts_terminal(capture: &Path) -> Vec<qemu::Step<'_>> {
     ]);
     steps
 }
+/// The same from the runner, before it can have drawn.
+fn runs_terminal() -> [qemu::Step<'static>; 6] {
+    [
+        qemu::Step::Batch(&["meta_l-spc", "s", "u", "z", "ret"]),
+        told("size=720x440 serial=1"),
+        Pause(REST),
+        Type("exit\n"),
+        told("retired launch"),
+        Pause(REST),
+    ]
+}
+/// Kokoro ends, and the launcher comes in its place. `tell` finds only a Kokoro that `appd` knows was opened.
+fn ends_kokoro() -> [qemu::Step<'static>; 6] {
+    [
+        qemu::Step::Batch(&["meta_l-spc", "s", "u", "z", "ret"]),
+        told("size=720x440 serial=1"),
+        Pause(REST),
+        Type("tell Kokoro quit\n"),
+        told("launcher shortcuts registered"),
+        Pause(REST),
+    ]
+}
 /// Kokoro at the top. There is no `models.toml` on this disk, so a line above the field says that there is no
 /// model. One that opens for the first time has 65 lines at first, as it learns of that only then.
 const PANEL: &str = "size=1280x87 serial=";
-/// Kokoro comes down from the top at the launcher's word, and Escape closes it.
-fn opens_kokoro(capture: &Path) -> Vec<qemu::Step<'_>> {
-    let mut steps = launcher_listed(capture, false).to_vec();
-    steps.extend([
-        Type("kokoro"),
-        Pause(900),
-        Monitor("sendkey ret"),
+/// Kokoro comes down from the top, and Escape closes it.
+fn opens_kokoro() -> [qemu::Step<'static>; 5] {
+    [
+        Monitor("sendkey meta_l-spc"),
         told(PANEL),
         Pause(REST),
         Monitor("sendkey esc"),
         Pause(REST),
-    ]);
-    steps
+    ]
 }
 /// Kokoro is closed until the person opens it, the lock leaves it alone, and it does not hold up a
 /// log-out.
-fn with_kokoro<'a>(capture: &'a Path, processes: &'a str) -> Vec<qemu::Step<'a>> {
+fn with_kokoro(processes: &str) -> Vec<qemu::Step<'_>> {
     let mut steps = vec![
         // It is no window, and it was not ended for that.
         Forbid {
@@ -70,6 +88,11 @@ fn with_kokoro<'a>(capture: &'a Path, processes: &'a str) -> Vec<qemu::Step<'a>>
         Forbid {
             tag: "windowd",
             text: LATE,
+        },
+        // The launcher stands in for it, and does not come here.
+        Forbid {
+            tag: "windowd",
+            text: "size=500x320",
         },
         Pause(10_000),
         // For the memory of `kokoro`, by eye. Without `-a` there is only what the shell started.
@@ -100,14 +123,15 @@ fn with_kokoro<'a>(capture: &'a Path, processes: &'a str) -> Vec<qemu::Step<'a>>
         told("desk presented"),
         Pause(REST),
     ];
-    steps.extend(starts_terminal(capture));
-    steps.extend(opens_kokoro(capture));
+    steps.extend(opens_kokoro());
     // The same one opens again, and no new one. Pictures of a closed one are not in the log.
     steps.push(Forbid {
         tag: "windowd",
         text: "size=1280x65 serial=",
     });
-    steps.extend(opens_kokoro(capture));
+    steps.extend(opens_kokoro());
+    steps.extend(runs_terminal());
+    steps.extend(ends_kokoro());
     steps.extend([
         Monitor("sendkey ctrl-alt-q"),
         Expect {
@@ -172,7 +196,7 @@ pub(crate) fn check(root: &Path, guest: Guest) -> Result<(), String> {
             "without" => image.leave_kokoro_out()?,
             "hangs" => {
                 let kokoro = program("kokoro", "guest-hang")?;
-                image.use_hanging_kokoro(&kokoro, &program("appd", "kokoro-starts")?)?;
+                image.use_hanging_kokoro(&kokoro)?;
             }
             _ => {}
         }
@@ -181,9 +205,13 @@ pub(crate) fn check(root: &Path, guest: Guest) -> Result<(), String> {
         let dir = root.join(files.esp.parent().unwrap());
         let capture = dir.join("starter.ppm");
         let processes = format!("screendump {} -f png", dir.join("processes.png").display());
-        let mut steps = acceptance::signed_in(desktop_memory::selected(), &capture, false);
+        let memory = desktop_memory::selected();
+        let mut steps = match name {
+            "with" => acceptance::signed_in_with_runner(memory),
+            _ => acceptance::signed_in(memory, &capture, false),
+        };
         steps.extend(match name {
-            "with" => with_kokoro(&capture, &processes),
+            "with" => with_kokoro(&processes),
             "without" => without_kokoro(&capture),
             _ => with_one_that_hangs(&capture),
         });
@@ -237,22 +265,20 @@ mod tests {
     }
 
     #[test]
-    fn a_closed_kokoro_shows_nothing_and_opens_from_the_launcher() {
-        let capture = Path::new("a.ppm");
-        let steps = || with_kokoro(capture, "screendump processes");
+    fn a_closed_kokoro_shows_nothing_and_then_opens_programs() {
+        let steps = || with_kokoro("screendump processes");
         let lines = [
             PROMPT,
             GRANTED,
             ENTRY,
             VERIFIED,
             PRESENTED,
-            LAUNCHER_FRAME,
+            OPENED,
+            OPENED,
             TERMINAL,
             GONE,
-            LAUNCHER_FRAME,
-            OPENED,
-            LAUNCHER_FRAME,
-            OPENED,
+            TERMINAL,
+            REGISTERED,
             "20.0  dispd  protected form Confirm",
             "20.5  logind  desktop session 1 logout committed",
             "20.6  logind  desktop session 1 ended, job empty",
@@ -262,10 +288,11 @@ mod tests {
         steps.retain(|step| !matches!(step, Within(_)));
         // It was a window before, it was ended, or it is a new one.
         assert!(qemu::replay(&steps, &[], &[WINDOW]).is_err());
+        assert!(qemu::replay(&steps, &[], &[LAUNCHER_FRAME]).is_err());
         assert!(qemu::replay(&steps, &[], &[HUNG]).is_err());
         assert!(qemu::replay(&steps, &[], &[SILENT]).is_err());
         let mut new = lines;
-        new[11] = "14.0  windowd  client frame 1 pid 40 size=1280x65 serial=3";
+        new[6] = "14.0  windowd  client frame 1 pid 40 size=1280x65 serial=3";
         assert!(qemu::replay(&steps, &[], &new).is_err());
     }
 
@@ -336,17 +363,7 @@ mod tests {
         assert!(
             HUNG.contains(NO_HELLO) && HUNG_AGAIN.contains(NO_HELLO) && SILENT.contains(NO_ANSWER)
         );
-        for (manifest, feature) in [
-            (
-                include_str!("../../../../user-std/kokoro/Cargo.toml"),
-                "\nguest-hang = []\n",
-            ),
-            (
-                include_str!("../../../../user-std/appd/Cargo.toml"),
-                "\nkokoro-starts = []\n",
-            ),
-        ] {
-            assert!(manifest.contains(feature) && !manifest.contains("default ="));
-        }
+        let manifest = include_str!("../../../../user-std/kokoro/Cargo.toml");
+        assert!(manifest.contains("\nguest-hang = []\n") && !manifest.contains("default ="));
     }
 }

@@ -234,3 +234,67 @@ fn a_hint_is_there_until_something_is_typed() {
     // It is no text of the field.
     assert_eq!(text.get(), "");
 }
+
+#[test]
+fn a_match_shows_its_name_and_what_it_is_and_leaves_the_keys_in_the_field() {
+    let (words, opened) = (State::new(String::new()), State::new(0));
+    let (typed, opens) = (words.clone(), opened.clone());
+    let mut shown = Shown::new(move || {
+        let row = |key, name: &str, marked| {
+            let opens = opens.clone();
+            let row = Match::new(name, "App", marked, move || opens.set(key));
+            row.key(key).least(0, 32)
+        };
+        let field = TextEditor::new(typed.binding()).autofocus(true).key(1);
+        let long = "A name that is much longer than there is room for in this window ".repeat(3);
+        let rows = (field, row(2, &long, false), row(3, "Terminal", true));
+        Column::new(rows).ground(Ground::Sheet).grow(0)
+    });
+    let (sheet, mark) = (colour(|t| t.sheet), colour(|t| t.title));
+    let (long, marked) = (shown.place(2), shown.place(3));
+    assert_eq!((long.h, marked.h, marked.w), (32, 32, SIZE.0));
+    assert_eq!(shown.at(marked.x + 200, marked.y + 1), mark);
+    assert_eq!(shown.at(long.x + 1, long.y + 1), sheet);
+    // Whatever a name says, what it is stands behind it, with some room between them.
+    let end = |r: Rect, wide| Rect::new(r.x + r.w as i32 - wide, r.y + 1, wide as u32, r.h - 2);
+    assert!(shown.dots(end(long, 40), sheet) > 20 && shown.dots(end(marked, 40), mark) > 20);
+    assert_eq!(
+        shown.dots(
+            Rect {
+                w: 6,
+                ..end(long, 46)
+            },
+            sheet
+        ),
+        0
+    );
+    // A click opens it, and Tab does not stop there.
+    let field = shown.scene.id(1);
+    shown.click(long.x + 50, long.y + 16);
+    assert_eq!((opened.get(), shown.scene.focused()), (2, field));
+    for modifiers in [0, keys::SHIFT] {
+        shown.scene.key(keys::TAB, modifiers, false);
+        assert_eq!(shown.scene.focused(), field);
+    }
+    shown.scene.commit_text("te");
+    assert_eq!(words.get(), "te");
+}
+
+#[test]
+fn a_field_can_have_all_its_words_selected_for_the_next_ones() {
+    let (words, times) = (State::new("How many?".to_owned()), State::new(0));
+    let (typed, asked) = (words.clone(), times.clone());
+    let mut shown = Shown::new(move || {
+        let field = TextEditor::new(typed.binding()).autofocus(true);
+        field.selected_anew(asked.get())
+    });
+    shown.scene.commit_text(" ");
+    times.set(1);
+    shown.draw();
+    shown.draw();
+    for letter in ["t", "e"] {
+        shown.scene.commit_text(letter);
+        shown.draw();
+    }
+    assert_eq!(words.get(), "te");
+}

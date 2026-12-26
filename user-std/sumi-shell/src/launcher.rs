@@ -1,4 +1,40 @@
 use sumi_exchange::program::Program;
+
+const TERMINAL: &str = "org.sumi.suzuri";
+
+/// Whether `p` is an app that comes sealed with Sumi. In `/applications` no other app can have these folder names.
+fn is_sealed(p: &Program) -> bool {
+    let is = |id, folder| p.bundle == id && p.directory == folder;
+    !p.home && (is(TERMINAL, "Suzuri.app") || is("org.sumi.kokoro", "Kokoro.app"))
+}
+/// No match.
+const NONE: usize = 6;
+/// How well the app `p` fits the words `s`, 0 at best. A title says what an app is, and any match in it goes
+/// before one in the name of its folder or in its id, which can be anything.
+fn rank(p: &Program, s: &str) -> usize {
+    let fits = |name: &str| {
+        let key = name.to_lowercase();
+        if s.is_empty() || key == s {
+            Some(0)
+        } else if key.starts_with(s) {
+            Some(1)
+        } else {
+            key.contains(s).then_some(2)
+        }
+    };
+    // The name of the terminal does not say what it is.
+    let words = (is_sealed(p) && p.bundle == TERMINAL).then_some("terminal");
+    let says = [Some(&*p.title), words].into_iter().flatten();
+    if let Some(best) = says.filter_map(fits).min() {
+        return best;
+    }
+    let from = [&*p.directory, &p.bundle];
+    from.into_iter()
+        .filter_map(fits)
+        .min()
+        .map_or(NONE, |at| at + 3)
+}
+
 /// Only entries returned by the session broker can be selected. A label
 /// cannot be treated as an executable path or as text for a shell.
 #[derive(Default)]
@@ -84,17 +120,61 @@ impl Launcher {
         let Some(id) = self.details().filter(|p| p.available).map(|p| p.id) else {
             return;
         };
+        self.turn_pin(id);
+        // Keep the details and the prior launch eligibility on this same
+        // installation even though its position in the results changed.
+        if self.keep(id) {
+            self.details = Some(id);
+        }
+    }
+    fn turn_pin(&mut self, id: u64) {
         if !self.pins.remove(&id) {
             self.pins.insert(id);
         }
-        // Keep the details and the prior launch eligibility on this same
-        // installation even though its position in the results changed.
+    }
+    /// The order is new, and this one stays selected.
+    fn keep(&mut self, id: u64) -> bool {
         let explicit = self.explicit;
         self.filter();
-        if let Some(i) = self.matches.iter().position(|&i| self.all[i].id == id) {
+        let at = self.matches.iter().position(|&i| self.all[i].id == id);
+        if let Some(i) = at {
             self.selected = i;
             self.explicit = explicit;
-            self.details = Some(id);
+        }
+        at.is_some()
+    }
+    /// The selected one becomes a favourite, or is none any more.
+    pub fn toggle_favourite(&mut self) {
+        if let Some(id) = self.current().filter(|p| p.available).map(|p| p.id) {
+            self.turn_pin(id);
+            self.keep(id);
+        }
+    }
+    /// What is looked for, as a field has it. Too long words find nothing.
+    pub fn search(&mut self, words: &str) {
+        if self.query != words {
+            self.query = words.into();
+            self.filter()
+        }
+    }
+    /// Whether the list that an opening asked for is still to come.
+    pub fn is_reading(&self) -> bool {
+        self.reading
+    }
+    /// All that is found, the best one first.
+    pub fn found(&self) -> impl ExactSizeIterator<Item = &Program> {
+        self.matches.iter().map(|&i| &self.all[i])
+    }
+    /// The place of the selected one in that.
+    pub fn at(&self) -> usize {
+        self.selected
+    }
+    /// The person picks this one, by its place.
+    pub fn pick(&mut self, at: usize) {
+        if at < self.matches.len() {
+            self.selected = at;
+            self.explicit = true;
+            self.stale = false;
         }
     }
     pub fn point(&mut self, x: i32, y: i32, secondary: bool) {
@@ -120,6 +200,9 @@ impl Launcher {
             self.details = (secondary && !command).then_some(id);
         }
     }
+    fn words(&self) -> String {
+        self.query.trim().to_lowercase()
+    }
     fn filter(&mut self) {
         self.details = None;
         self.selected = 0;
@@ -129,33 +212,17 @@ impl Launcher {
             self.matches.clear();
             return;
         }
-        let s = self.query.trim().to_lowercase();
-        let rank = |p: &Program| {
-            [&p.title, &p.directory, &p.bundle]
-                .into_iter()
-                .map(|name| {
-                    let key = name.to_lowercase();
-                    if s.is_empty() || key == s {
-                        0
-                    } else if key.starts_with(&s) {
-                        1
-                    } else if key.contains(&s) {
-                        2
-                    } else {
-                        3
-                    }
-                })
-                .min()
-                .unwrap()
-        };
+        let s = self.words();
         self.matches = (0..self.all.len())
-            .filter(|&i| rank(&self.all[i]) < 3)
+            .filter(|&i| rank(&self.all[i], &s) < NONE)
             .collect();
         self.matches.sort_by_cached_key(|&i| {
             let p = &self.all[i];
             (
-                rank(p),
+                rank(p, &s),
                 p.is_command(),
+                // Without words nothing fits better than another, and the favourites are first.
+                s.is_empty() || !is_sealed(p),
                 !self.pins.contains(&p.id),
                 p.title.to_lowercase(),
                 p.directory.clone(),
@@ -181,16 +248,14 @@ impl Launcher {
         }
         Some(Message::Open(serial, row.id))
     }
-    #[cfg(any(test, target_os = "sumi"))]
-    pub(crate) fn favourites(&self) -> Vec<(u64, String)> {
+    pub fn favourites(&self) -> Vec<(u64, String)> {
         self.all
             .iter()
             .filter(|p| p.available && self.pinned(p.id))
             .map(|p| (p.id, p.title.clone()))
             .collect()
     }
-    #[cfg(any(test, target_os = "sumi"))]
-    pub(crate) fn unpin(&mut self, id: u64) {
+    pub fn unpin(&mut self, id: u64) {
         if self.pins.remove(&id) {
             self.filter();
         }
@@ -202,22 +267,19 @@ impl Launcher {
     }
     /// Start afresh, without the rows of the old list. They come with
     /// [`Self::listed`]. Text typed until then picks from the new ones.
-    #[cfg(any(test, target_os = "sumi"))]
-    pub(crate) fn open(&mut self) {
+    pub fn open(&mut self) {
         self.reading = true;
         self.reset();
     }
     /// The last [`Self::refresh`] had the list that this opening asked for.
-    #[cfg(any(test, target_os = "sumi"))]
-    pub(crate) fn listed(&mut self) {
+    pub fn listed(&mut self) {
         if std::mem::take(&mut self.reading) {
             self.filter();
         }
     }
     /// The broker drops publications while invalidating the old book.
     /// Even an unchanged empty list needs publication after a new scan.
-    #[cfg(any(test, target_os = "sumi"))]
-    pub(crate) fn pin_update(
+    pub fn pin_update(
         &mut self,
         scanning: bool,
         previous: &[(u64, String)],
@@ -311,17 +373,16 @@ impl Launcher {
     pub fn chosen(&self) -> Option<u64> {
         self.eligible().filter(|p| !p.is_command()).map(|p| p.id)
     }
-    pub(crate) fn eligible(&self) -> Option<&Program> {
+    pub fn eligible(&self) -> Option<&Program> {
         let p = self.current()?;
+        // One with the same title that fits less well is not what was meant.
+        let s = self.words();
+        let same = |other: &Program| {
+            other.title.eq_ignore_ascii_case(&p.title) && rank(other, &s) == rank(p, &s)
+        };
         if self.stale
             || !p.available
-            || (!self.explicit
-                && self
-                    .matches
-                    .iter()
-                    .filter(|&&i| self.all[i].title.eq_ignore_ascii_case(&p.title))
-                    .count()
-                    > 1)
+            || (!self.explicit && self.matches.iter().filter(|&&i| same(&self.all[i])).count() > 1)
         {
             return None;
         }

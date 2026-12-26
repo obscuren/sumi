@@ -597,6 +597,105 @@ fn tray_confirmation_covers_other_icons_until_dismissed() {
     assert_eq!(t.confirm, None);
 }
 
+/// The title and the words for it say what an app is. Its folder and its id say only who put it there.
+#[test]
+fn the_best_match_is_first_whoever_made_it() {
+    use sumi_exchange::program::Program;
+    let row = |id, title: &str, bundle: &str, directory: &str, home| Program {
+        id,
+        title: title.into(),
+        bundle: bundle.into(),
+        directory: directory.into(),
+        available: true,
+        home,
+        problem: String::new(),
+    };
+    let suzuri = row(1, "Suzuri", "org.sumi.suzuri", "Suzuri.app", false);
+    let first = |words: &str, others: &[Program]| {
+        let mut l = Launcher::default();
+        l.refresh([std::slice::from_ref(&suzuri), others].concat());
+        l.search(words);
+        l.chosen()
+    };
+    // Weaker ones, also one with the same title as the terminal.
+    for title in ["Notes", "Suzuri"] {
+        let folder = row(2, title, "org.a", "te.app", true);
+        let id = row(3, title, "te.a", "A.app", false);
+        assert_eq!(first("te", &[folder, id]), Some(1), "{title}");
+    }
+    // The beginning of a title goes before its middle, and all of it before the beginning.
+    let middle = row(4, "A te", "org.b", "B.app", true);
+    assert_eq!(first("te", &[middle]), Some(1));
+    let whole = row(5, "te", "org.c", "C.app", true);
+    assert_eq!(first("te", &[whole]), Some(5));
+    // Among equal matches the terminal of the system is first. One that only says so is not.
+    let equal = row(6, "Ant te", "org.d", "D.app", true);
+    let prefix = row(7, "Team", "org.e", "E.app", true);
+    assert_eq!(first("te", &[equal, prefix.clone()]), Some(1));
+    assert_eq!(
+        first("su", &[row(12, "Sub", "org.g", "G.app", false)]),
+        Some(1)
+    );
+    let mut l = Launcher::default();
+    l.refresh(vec![suzuri.clone(), prefix.clone()]);
+    l.search("team");
+    l.pick(0);
+    l.toggle_favourite();
+    l.search("te");
+    assert!(l.pinned(7) && l.chosen() == Some(1));
+    let false_ones = [
+        row(8, "Ink", "org.sumi.suzuri", "Suzuri.app", true),
+        row(9, "Ink", "org.sumi.suzuri", "Other.app", false),
+    ];
+    for other in false_ones {
+        let mut l = Launcher::default();
+        l.refresh(vec![other, prefix.clone()]);
+        l.search("te");
+        assert_eq!((l.chosen(), l.found().len()), (Some(7), 1));
+    }
+    // Others go by their title.
+    let ink = |id, title| row(id, title, "org.f", &format!("F{id}.app"), true);
+    assert_eq!(
+        first("ink", &[ink(10, "Ink b"), ink(11, "Ink a")]),
+        Some(11)
+    );
+}
+
+#[test]
+fn a_favourite_goes_first_only_among_equal_matches() {
+    use sumi_exchange::program::Program;
+    let row = |id, title: &str, directory: &str| Program {
+        id,
+        title: title.into(),
+        bundle: "org.a".into(),
+        directory: directory.into(),
+        available: true,
+        home: true,
+        problem: String::new(),
+    };
+    let mut l = Launcher::default();
+    l.refresh(vec![
+        row(1, "Notes", "ink.app"),
+        row(2, "An ink", "A.app"),
+        row(3, "Ink b", "B.app"),
+        row(4, "Ink c", "C.app"),
+    ]);
+    let order = |l: &Launcher| l.found().map(|app| app.id).collect::<Vec<_>>();
+    l.search("ink");
+    assert_eq!(order(&l), [3, 4, 2, 1]);
+    for (favourite, then) in [(1, [3, 4, 2, 1]), (2, [3, 4, 2, 1]), (4, [4, 3, 2, 1])] {
+        let at = order(&l).iter().position(|id| *id == favourite).unwrap();
+        l.pick(at);
+        l.toggle_favourite();
+        l.search("in");
+        l.search("ink");
+        assert_eq!(order(&l), then, "{favourite}");
+        l.unpin(favourite);
+        l.search("in");
+        l.search("ink");
+    }
+}
+
 #[test]
 fn favourites_follow_broker_keys_and_never_promote_a_reinstall() {
     use sumi_exchange::program::Program;

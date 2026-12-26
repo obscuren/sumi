@@ -10,7 +10,7 @@ use sumi_proto::{
     screen::Rect,
     window::desktop::{
         Role, SHEET,
-        sheet::{CLOSED, LEAST, RUNNER, WINDOW},
+        sheet::{CLOSED, LEAST, RUNNER, STARTED, WINDOW},
     },
 };
 
@@ -382,7 +382,8 @@ impl Desk {
         if new && !drawn && g.mode != NORMAL && by.saved.is_none() {
             return Err(UNAVAILABLE);
         }
-        if self.controls.locked && is_open(q.x) {
+        let started = q.x == STARTED;
+        if self.controls.locked && !started && is_open(q.x) {
             return Err(UNAVAILABLE);
         }
         let sheet = self.spaces.sheet.get_or_insert_with(|| Sheet::new(&by));
@@ -397,10 +398,20 @@ impl Desk {
         if matches!(q.x, CLOSED | RUNNER) && q.y >= LEAST {
             sheet.runner = Some(q.y);
         }
+        let late = self.spaces.picture_is_late(self.controls.now);
         let gives_up = self.gives_up(by.id, q.x);
-        let stays = q.x == CLOSED && !gives_up && !self.may_close(by.id);
-        let position = if stays { sheet_position } else { q.x };
-        let moved = if self.pulling() && !gives_up {
+        let stays = matches!(q.x, CLOSED | STARTED) && !gives_up && !self.may_close(by.id);
+        let position = match q.x {
+            _ if stays => sheet_position,
+            STARTED if sheet_position == WINDOW => WINDOW,
+            STARTED => CLOSED,
+            x => x,
+        };
+        let pulling = self.pulling();
+        let press = (started && !stays && !pulling)
+            .then(|| self.controls.keys.take_press(by.id))
+            .flatten();
+        let moved = if pulling && !gives_up {
             // The edge is in the person's hand.
             let shown = self
                 .scene
@@ -413,7 +424,9 @@ impl Desk {
         if new && moved.is_err() {
             self.spaces.sheet = None;
         }
-        if q.x == CLOSED && moved.is_ok() && (gives_up || sheet_position == CLOSED) {
+        let closed = self.spaces.sheet_position() == Some(CLOSED);
+        let asked = moved.is_ok() && matches!(q.x, CLOSED | STARTED);
+        if asked && closed && (late || sheet_position == CLOSED) {
             // It lives, so the next opening has all its time.
             if let Some(sheet) = &mut self.spaces.sheet {
                 sheet.picture = Picture::default();
@@ -422,7 +435,7 @@ impl Desk {
         if gives_up && moved.is_ok() {
             self.sheet_gave_up(by.id);
         } else {
-            self.sheet_moved(by.id);
+            self.sheet_moved(by.id, press);
         }
         moved
     }

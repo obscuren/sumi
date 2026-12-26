@@ -303,12 +303,17 @@ All messages are in [the reference of
 Kokoro is on the desktop too, as a panel at the top of the screen. **It is new.** In Sumi it came down as
 one line, looked at a terminal, was moved to a window and was closed again, on x86 and on aarch64. It was asked a question,
 closed by its edge while the answer ran, and showed that answer when it was opened again. A locked screen while an
-answer runs was tried only in tests on the computer of its developers. If something does not work as this section says, use `ask`.
+answer runs, and opening apps, were tried only in tests on the computer of its developers. If something does not work as this section says, use `ask`.
 
-**To open it,** press **Super+Space**, type `kokoro`, and press **Enter**. Or pull it down with the mouse from the
+**To open it,** press **Super+Space**. Or pull it down with the mouse from the
 upper edge of the screen. Your windows move down to make room. Opening it asks nothing.
 
-**To ask,** type your question and press **Enter** or **Ask**. Nothing is sent before that. Look at these first:
+**To open an app,** type a part of its name and press **Enter**. While apps fit your words, they are listed above the
+line, the best one next to it, the button says **Open**, and nothing goes to a model. If you want to ask with these words, mark the top
+row, `Ask Kokoro “…”`, with **Down** or a click. Then look at what goes along, and press **Enter**.
+[The desktop guide](../../desktop.md#open-an-app) has more on apps.
+
+**To ask,** type a question that is no app's name, and press **Enter** or **Ask**. Nothing is sent before that. Look at these first:
 
 - **What goes along**, as labels before your words, such as `Print Shop – Orders, 2 selected`. The **×** takes a
   label away. Press the label itself to see the whole text that goes along, and what else you can add. `CODE` in it
@@ -323,7 +328,7 @@ A new question shows its own answer. You can drag the lower edge of the panel to
 **To close it,** press **Escape**. If an answer is running, the first **Escape** stops it, and the next one closes the
 panel. You can also drag the lower edge to the top. An answer that runs then goes on. When
 you open Kokoro again, the panel comes down to that answer, or says why there is none. If you have seen it all, it
-comes as one line, and gets higher with your next question. Words that you have not sent are still in the field then. They are gone when you log out.
+comes as one line, and gets higher with your next question. A question that you have not sent is still in the field then, and selected, so that the first letter you type takes its place. An arrow key keeps it. It is gone when you log out.
 
 **The menu of the name** `Kokoro` has **New conversation**, **What goes along** and **Move to a window**. In an
 ordinary window the labels, **Show** and where the question goes are above the field, and a press on a label takes it
@@ -365,6 +370,12 @@ field. **Enter** goes back to the field too and sends nothing yet. Press it once
 | **Enter** does nothing just after the panel has moved | Nothing is asked while the edge moves, and in the half second after that. Press again. |
 | **Ask** does nothing, and the window says nothing about it | **Ask** has only just come back, after an answer or because the window has room again. It waits half a second, as your click could still be for **Stop**. Click once more. |
 | **Enter** or **Ask** does nothing just when something in the window changes | It counts only once you can see the change. What is new in what goes along has to be there for half a second, also if the labels read the same: **2 selected** can be two others, and if you take a window away, there can be room for more of another. Look at it, and press again. |
+| "Another app is still starting." | Wait until its window is there, and press **Enter** again. A question does not have to wait. |
+| "The list of apps cannot be read now." | Sumi was too busy for ten seconds. You can ask all the same. The apps come by themselves later, or when you open Kokoro again. |
+| **Space** on **Open** does nothing | Press **Enter** there, or click. |
+| "More than one app has this name. …" | Mark the one that you mean with the arrow keys. `Your own app` is from your own folder. |
+| "The list of apps has changed. …" | An app was added or removed just now. Look at what is marked, and press **Enter**. |
+| "The app could not be started." and the like | This is about the last app that you opened here. |
 | "3 things go along." instead of all labels | Kokoro is a window, and they have no room. Scroll in them to see each one. You can ask all the same. |
 
 ## What was tried

@@ -271,6 +271,10 @@ impl Tree {
             };
             size.w = size.w.max(w + extra + 4 * padding).min(MAX_SIZE);
             size.h = size.h.max(h + 2 * above).min(MAX_SIZE);
+            if n.beside.is_some() {
+                // A long name is cut, so it does not push away what is next to it.
+                size.w = n.min.w.max(size.w.min(4 * size.h))
+            }
             if matches!(n.kind, Kind::Menu | Kind::List) {
                 // Every text of a face is equally high.
                 n.line_height = h + 2 * n.above_row(gap);

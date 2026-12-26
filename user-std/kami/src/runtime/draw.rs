@@ -21,6 +21,8 @@ pub(super) trait Screen {
     /// Gives the memory of the last picture back. The desktop has its own copy of it, and the next
     /// `prepare_single` gets new memory. If the desktop is busy, nothing happens.
     fn give_back(&mut self);
+    /// Binds Super+Space for the sheet.
+    fn sheet_key(&mut self) -> Result<bool>;
 }
 /// What a window has of the memory for its pictures.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -33,6 +35,12 @@ pub(super) enum Memory {
     Sent,
     Idle,
 }
+
+#[cfg(target_os = "sumi")]
+use sumi_proto::{
+    screen::mods,
+    window::desktop::chooser::{BEGIN, SPACE},
+};
 
 #[cfg(target_os = "sumi")]
 impl Screen for sumi_window::Window {
@@ -76,6 +84,10 @@ impl Screen for sumi_window::Window {
         // Nobody needs this, so no error of it ends the app. If the connection is lost, the loop hears it
         // from its next `poll`.
         let _ = self.unregister_idle();
+    }
+    fn sheet_key(&mut self) -> Result<bool> {
+        let r = self.hotkey(SPACE, mods::SUPER, BEGIN);
+        Ok(self.tried(r)?)
     }
 }
 
@@ -220,6 +232,9 @@ mod tests {
             unreachable!()
         }
         fn give_back(&mut self) {
+            unreachable!()
+        }
+        fn sheet_key(&mut self) -> Result<bool> {
             unreachable!()
         }
     }

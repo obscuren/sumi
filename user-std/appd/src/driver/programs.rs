@@ -15,12 +15,20 @@ pub(super) struct Launcher {
     invalidated: bool,
 }
 impl Launcher {
+    pub(super) fn new(owner: Owner, role: Role, h: OwnedHandle) -> Result<Self, Error> {
+        Ok(Self {
+            route: Route::new(owner, role).map_err(|_| Error::Invalid)?,
+            h,
+            book: Book::default(),
+            invalidated: false,
+        })
+    }
     pub(super) fn send_menu(&self, m: Menu) {
         if let Ok(b) = m.encode() {
             let _ = channel_write(raw(&self.h), &b, &[]);
         }
     }
-    fn arm(&self, port: Handle) -> Result<(), Error> {
+    pub(super) fn arm(&self, port: Handle) -> Result<(), Error> {
         wait_async(raw(&self.h), SIG_READABLE | SIG_PEER_CLOSED, port, KEY)
     }
     fn result(&self, serial: u64, instance: u64, result: Code) -> Result<(), Error> {
@@ -79,12 +87,7 @@ impl Driver {
         self.answer(serial, 0, Code::Reset)
     }
     pub(super) fn install_launcher(&mut self, owner: Owner, h: OwnedHandle) -> Result<(), Error> {
-        let launcher = Launcher {
-            route: Route::new(owner, Role::Launcher).map_err(|_| Error::Invalid)?,
-            h,
-            book: Book::default(),
-            invalidated: false,
-        };
+        let launcher = Launcher::new(owner, Role::Launcher, h)?;
         if self.program_ticket.is_none() {
             launcher.arm(raw(&self.port))?;
         }
@@ -94,7 +97,14 @@ impl Driver {
     pub(super) fn launch_packet(&mut self) -> Result<(), Error> {
         let mut l = self.launcher.take().ok_or(Error::PeerClosed)?;
         let mut buf = vec![0; MAX];
-        let (stamp, n, transfer) = read(raw(&l.h), &mut buf)?;
+        let (stamp, n, transfer) = match read(raw(&l.h), &mut buf) {
+            // The signal was for the one before it. This one has its own.
+            Err(Error::ShouldWait) => {
+                self.launcher = Some(l);
+                return Ok(());
+            }
+            r => r?,
+        };
         if transfer.is_some() || self.program_ticket.is_some() {
             return Err(Error::AccessDenied);
         }
@@ -107,7 +117,9 @@ impl Driver {
                 (Menu::Pins(rev, names), Some(d)) if !l.invalidated => {
                     d.publish_pins(rev, names)?
                 }
-                (Menu::Shown(open), Some(d)) => d.launcher_shown(open),
+                (Menu::Shown(open), Some(d)) if !l.route.sheet() => d.launcher_shown(open),
+                // Kokoro says only once that it was opened.
+                (Menu::Shown(true), Some(d)) if l.route.sheet() => d.kokoro_opened(),
                 (Menu::Pins(..) | Menu::Shown(_), _) => {}
                 _ => return Err(Error::AccessDenied),
             }

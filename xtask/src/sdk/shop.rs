@@ -959,8 +959,10 @@ fn boot(
     more.push(signal(root, guest)?);
     let mut image =
         image::test_image(root, guest, image::Ramdisk::Graphical)?.with_etc_files(added.etc);
-    if let Some(program) = &added.kokoro {
-        image.use_checked_kokoro(program)?;
+    let runner = added.kokoro.is_some();
+    match &added.kokoro {
+        Some(program) => image.use_checked_kokoro(program)?,
+        None => image = image.with_launcher()?,
     }
     let sys = image.sys().ok_or("missing test sys volume")?;
     let sys = sys_with(sys, more, added.services)?;
@@ -970,7 +972,11 @@ fn boot(
     let disk = root.join(&files.disk);
     kura::sync_sys(&disk, &sys, kura::now_ns())?;
     let launcher = root.join(files.esp.parent().unwrap()).join("launcher.ppm");
-    let mut script = acceptance::signed_in(desktop_memory::selected(), &launcher, screen.is_some());
+    let memory = desktop_memory::selected();
+    let mut script = match runner {
+        true => acceptance::signed_in_with_runner(memory),
+        false => acceptance::signed_in(memory, &launcher, screen.is_some()),
+    };
     script.extend_from_slice(steps);
     let script = acceptance::limited(script);
     let started = std::time::Instant::now();

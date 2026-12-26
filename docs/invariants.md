@@ -1403,8 +1403,8 @@ A launcher that goes by itself is no choice of the person: its program ends, its
 over, or another program's window takes the keys. If it never shows, nobody has the keys for those
 120 seconds, or until Escape. A sheet that has the keys and goes by itself is no choice either.
 
-**What a person starts** needs no pause either, from the first frame on: an app from the launcher,
-the terminal of Super+Enter, and what Enter or a click starts in a menu of the bar or a click in
+**What a person starts** needs no pause either, from the first frame on: an app from the launcher
+or the sheet, the terminal of Super+Enter, and what Enter or a click starts in a menu of the bar or a click in
 the tray. A click counts from when the button is let go, whatever is typed while it is down. From
 then on nobody has the keys, as `windowd` does not know which window will be the new one. It takes
 the next one that opens or comes forward and shows in front, also if that is of another program.
@@ -1412,6 +1412,11 @@ What the person types before that is lost, and the pause follows. As soon as the
 nothing for 500 ms, counted from the start or from the last key, the keys are for the window in
 front again, and a window that comes later is one that opens by itself. Another choice ends all
 this at once.
+
+The sheet can also be open to ask something, so its program says when an app was started
+(`sheet::STARTED`). `windowd` believes that only once for each Return or click that it gave to the sheet,
+and only as long as the person has done nothing else since. A program that lies gains nothing: its sheet closes, and the
+keys are for nobody or for the window in front.
 
 `windowd` cannot see what a row of the menu does. If the bar then does something with a window, the
 row started nothing. If it brings one, the keys wait for that. If it moves or closes one, they do not
@@ -1531,7 +1536,9 @@ one, and brings the sheet forward if it is an ordinary window.
   from before has the keys again after a pause or a choice, also if nothing had been typed yet. After a
   loss only a pause helps. The next opening
   has the full 3 seconds. It has them too if the person closed the sheet and its program then asked for
-  `CLOSED` once more, as Kami does when it is short of memory: a program that hangs cannot do that. All
+  `CLOSED` once more, as Kami does when it is short of memory: a program that hangs cannot do that. A
+  `STARTED` that closes a late sheet, or comes when the sheet is closed, gives them too. One that is
+  ignored does not. All
   this holds once the sheet has drawn. Before its first picture its program does not hear that it was
   opened, so one that gets no memory for that picture is still taken for hung after 3 seconds. If the
   person has chosen another window since, or something else that the
@@ -1541,6 +1548,7 @@ one, and brings the sheet forward if it is an ordinary window.
   shows then, and what is typed goes to it.
   *Checked by:* host tests `a_program_that_gets_no_picture_done_closes_the_sheet_and_stays`,
   `only_a_later_request_closes_a_sheet_that_waits`,
+  `after_a_start_the_next_opening_has_all_its_time`,
   `a_sheet_that_gives_up_takes_no_keys_from_a_window_chosen_since`,
   `a_sheet_that_gives_up_leaves_the_switcher_its_letters`,
   `a_sheet_that_gives_up_leaves_the_bar_its_letters`,
@@ -2268,7 +2276,8 @@ removes it. Whoever has another place is told `UNAVAILABLE`, whatever it asks,
 and before anything else is looked at. The place does not give the roles of
 the components, and a component never gets the sheet. With the place its program
 can bind Super+Space, if the launcher has not, and the broker can say that the
-screen is locked. Both go with the place (D7e).
+screen is locked. Both go with the place (D7e). Kokoro binds the key at the first word on its
+channel to `appd` for programs, so the key never leads to a Kokoro that cannot open any.
 
 No key and no click answers a review before it can have been read (D7x).
 A protected review can enable one scoped operation on an exact pair
@@ -2369,20 +2378,35 @@ else. (What reading windows means is D7u.) `Kokoro.app` is in the graphical imag
   left that they could cost anybody, and their own rights are not from there.) `appd` writes a line with
   the reason to its standard error, which `logind` drops for a desktop today (A4).
 - **Kokoro starts with the desktop, closed, and costs nobody anything.** `appd` starts one copy in
-  the place of the sheet (D7i), after the launcher first has its list. No login waits for it. It draws one
+  the place of the sheet (D7i). No login waits for it. It draws one
   picture that nobody sees, and then waits. While it is closed and draws nothing, Kami gives the memory of its picture back, and `windowd`
-  keeps its own copy for the next opening. The launcher starts programs. The person opens Kokoro from it, or by the
+  keeps its own copy for the next opening. The person opens Kokoro with Super+Space, or by the
   upper edge of the screen, and it comes as a panel at the top. While the screen is locked, `appd` tells `windowd` that the
   sheet has to stay shut. If the person closes Kokoro's window, it goes back to the top, closed, and does not
   end. If it is missing, ends or hangs, only
   Kokoro is gone. It hangs if it is not ready in 8 seconds, if it does not answer the launcher's first request
   to open it, or if `windowd` takes the place from it while it still runs. After an end, a new one starts when the person next closes the launcher. After two hangs, or
   three ends within a minute, none starts by itself in this session. One that nobody has opened is ended at a
-  log-out without a question. Its view is made at that start, so if `/svc/llm` is not bound by then, this Kokoro
+  log-out without a question, also if it hangs, and is not among the running apps that `tell` lists. That it starts the programs changes neither, and is no
+  reason to end it before. Kokoro says itself that it was opened, and while an app starts `appd` cannot read
+  that, so at a log-out just then it is asked. If the log-out is called off, a new one starts. *Checked by*
+  `the_starter_is_asked_at_a_logout_only_if_it_was_opened` and
+  `only_a_logout_puts_kokoro_away_and_only_its_own_word_ends_the_wait` (`appd`). Its view is made at that start, so if `/svc/llm` is not bound by then, this Kokoro
   has no model until it ends and the next one starts.
-- **There is always one that starts programs** (`appd::starter`). The table can give this to Kokoro with the
-  right `programs`, which no shipped image does. Then the launcher starts only when Kokoro ends or hangs, and it goes
-  when a new Kokoro is ready and the launcher is closed.
+- **There is always one that starts programs** (`appd::starter`). The table gives this to Kokoro with the
+  right `programs`. The launcher starts only when Kokoro is missing, ends or hangs, and it goes
+  when a new Kokoro is ready and the launcher is closed. Only one of the two has the list at a time: `appd` reads
+  nothing from Kokoro's channel before the launcher has gone. What the bar shows as favourites goes with the one
+  that said it. No boot has run this with a Kokoro that works.
+- **Only a key or a click opens an app in Kokoro** (`kokoro::apps`). An answer of a model, the text of a window
+  and the name of an app never do. A key or a click says a row, a row has the number that `appd` gave the app in
+  its last list, and `appd` takes a number from that list only. If the list changes between the look and Enter so that
+  another app would be marked, nothing opens. While an app starts, `appd` reads nothing from Kokoro. Another app is refused
+  then, and a question goes out at once. A match in the title goes before one in the name of the folder or in the id,
+  and among equal ones the sealed apps are first, so no app takes "te" and Enter from the terminal by the name of its folder. Names come from bundles: what cannot be seen in them is shown as `�`,
+  and the right side of the row, which no app can write, says that it is an app. *Checked by*
+  `an_answer_never_opens_an_app`, `a_new_list_never_puts_another_app_under_enter` and
+  `a_title_cannot_pass_for_the_question` (`kokoro`), and `only_the_right_gives_the_list` (`appd`).
 - **Full folders leave room for them** in the registry (`SYSTEM_APPS` in `MAX_INSTALLATIONS`).
 - **An app that had the place before leaves nothing behind.** What a user had allowed it
   goes with its installation.
@@ -6443,6 +6467,10 @@ along and where to as it is now, and had all of this whole in view:
 
 In the panel nothing can be asked while its edge moves, and the half second below begins when the edge
 stands still.
+
+While the words find apps, Enter is for the marked app, and no label shows, as nothing goes along. To ask with such
+words the person marks the top row. Then the labels show, and all of the above counts from there, the half second
+too. The same goes for a letter that makes a question of words that found an app.
 
 "In view" is within Kokoro's own window. What another window covers, or the edge of the screen, Kokoro
 does not know. If the window has no room for all this, nothing can be asked, and it says so if no

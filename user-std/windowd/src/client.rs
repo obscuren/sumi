@@ -1031,6 +1031,12 @@ impl Client {
                             if s.timing.is_some() && self.component == Some(Component::Launcher) {
                                 let _ =
                                     sumi_rt::debug_write(self.log, "launcher shortcuts registered");
+                            } else if s.timing.is_some()
+                                && self.observer.grants.role(SHEET)
+                                && q.action != 0
+                            {
+                                let _ =
+                                    sumi_rt::debug_write(self.log, "sheet shortcuts registered");
                             }
                             Ok(None)
                         })

@@ -191,6 +191,7 @@ impl Shell {
         let (name, profile) = match role {
             Role::Launcher => ("launcher", Component::Launcher),
             Role::Panel => ("bar", Component::Panel),
+            Role::Sheet => return Err("this check has no Kokoro".into()),
         };
         let task = Task::spawn(view, parent, None, name, true)?;
         let lease =

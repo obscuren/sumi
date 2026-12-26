@@ -305,6 +305,17 @@ struct Closed {
     /// How often a window had come forward until then, as far as the person saw.
     raises: u64,
 }
+/// A Return or a click that a window got. Its program can say later that this has started
+/// another one.
+#[derive(Clone, Copy, Debug)]
+pub struct Press {
+    root: u64,
+    at: u64,
+    /// The count of raises that the person knew of.
+    knew: u64,
+    /// And the whole count then.
+    pub raises: u64,
+}
 #[cfg_attr(test, derive(Clone))]
 #[derive(Debug)]
 pub struct Keys {
@@ -322,6 +333,8 @@ pub struct Keys {
     closed: Option<Closed>,
     /// The count of raises when the person last brought a window forward.
     raises: u64,
+    /// What the person did last, if a window can start a program for it.
+    press: Option<Press>,
     /// Keys were lost, and the log does not know of it yet.
     lost: bool,
 }
@@ -339,6 +352,7 @@ impl Default for Keys {
             due: Vec::new(),
             closed: None,
             raises: 0,
+            press: None,
             lost: false,
         }
     }
@@ -489,6 +503,7 @@ impl Keys {
         if let State::Waits { queue, .. } = &mut self.state
             && std::mem::take(queue).events.iter().any(typed)
         {
+            self.press = None;
             self.lose(now);
         }
     }
@@ -634,6 +649,9 @@ impl Keys {
             return Verdict::Drop("nothing waits");
         };
         if queue.push(e) {
+            if let (Goal::Sheet(id), RETURN, 1) = (*goal, e.code, e.value) {
+                self.pressed(id, e.time_ns, s);
+            }
             return Verdict::Keep;
         }
         // So none after it waits either: text with a hole in it is worse than no text.
@@ -648,10 +666,27 @@ impl Keys {
         if typed(e) && e.value == 1 {
             self.given = self.given.max(e.time_ns);
         }
-        if menu.is_some() && (e.code, e.value) == (RETURN, 1) {
-            self.start(menu, e.time_ns, s);
+        if (e.code, e.value) == (RETURN, 1) {
+            match s.owner {
+                Some(_) if menu.is_some() => self.start(menu, e.time_ns, s),
+                Some(owner) => self.pressed(owner.root, e.time_ns, s),
+                None => {}
+            }
         }
         Verdict::Give
+    }
+    fn pressed(&mut self, root: u64, at: u64, s: &Sight) {
+        self.press = Some(Press {
+            root,
+            at,
+            knew: self.raises.max(s.raises_shown),
+            raises: s.raises,
+        });
+    }
+    /// The last Return or click that this window got, if the person has chosen nothing since.
+    /// It is good for one start.
+    pub fn take_press(&mut self, root: u64) -> Option<Press> {
+        self.press.take_if(|p| p.root == root)
     }
 
     /// Whether keys wait that the person typed after what they did at `at`.
@@ -665,6 +700,10 @@ impl Keys {
         let owed = matches!(c, Choice::OwedSheet(_));
         if owed && self.awaits_answer() {
             return;
+        }
+        self.press = None;
+        if let (Choice::Click, Some(owner)) = (c, s.owner) {
+            self.pressed(owner.root, at, s);
         }
         // The window that came by itself is chosen only now.
         let came = self.line == Line::Moved;
@@ -786,11 +825,19 @@ impl Keys {
     }
     /// A key or a click of the person starts a program. `menu`: in this menu of the bar.
     pub fn start(&mut self, menu: Option<u64>, at: u64, s: &Sight) {
+        self.start_since(menu, at, self.raises.max(s.raises_shown), s);
+    }
+    /// A program says that it has started another one for this press.
+    pub fn started(&mut self, press: Press, s: &Sight) {
+        self.start_since(None, press.at, press.knew, s);
+    }
+    fn start_since(&mut self, menu: Option<u64>, at: u64, knew: u64, s: &Sight) {
+        self.press = None;
         self.owner = s.owner;
         self.chosen();
         self.overrule();
         let late = self.typed_since(at);
-        self.nobody(Why::Started(menu, self.raises.max(s.raises_shown)), at);
+        self.nobody(Why::Started(menu, knew), at);
         self.read_late(at);
         if late {
             self.lose(s.now);
@@ -994,6 +1041,7 @@ impl Keys {
     pub fn epoch(&mut self) {
         self.nobody(Why::Unseen, 0);
         (self.owner, self.line, self.given) = (None, Line::Whole, 0);
+        self.press = None;
         self.typing = Typing::default();
     }
     /// An open menu of windowd takes the releases from now on.

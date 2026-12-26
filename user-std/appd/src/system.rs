@@ -69,8 +69,7 @@ pub static APPS: [SystemApp; SYSTEM_APPS] = [
             shell: false,
             reads_windows: true,
             sheet: true,
-            // Not before it can: `cargo xtask starter-check` alone turns it on.
-            programs: cfg!(feature = "kokoro-starts"),
+            programs: true,
             view: &["/svc/llm"],
         },
     },
@@ -655,9 +654,6 @@ pub(crate) mod tests {
         let with: Vec<_> = APPS.iter().filter(|app| app.rights.sheet).collect();
         let [app] = with[..] else { panic!("{with:?}") };
         assert!(std::ptr::eq(app, kokoro()) && std::ptr::eq(app, sheet().unwrap()));
-        // It is not the one that starts programs before the checks say so.
-        assert_eq!(app.rights.programs, cfg!(feature = "kokoro-starts"));
-        assert!(!terminal().rights.programs);
         let code = guest_code();
         let desktop = "driver/desktop/sheet.rs";
         assert_eq!(places(&code, "Lease::sheet"), once("guest.rs"));
@@ -671,6 +667,38 @@ pub(crate) mod tests {
         assert_eq!(guest.matches("sheet:").count(), 2);
         assert!(!code["driver/access.rs"].contains("sheet"));
         assert_eq!(places(&code, "self.broker.sheet=Some("), once(desktop));
+    }
+    /// The list of apps, and with it every start, goes over a channel that only one app gets, and only
+    /// the instance that comes with the desktop. `Route` then takes it from no other process.
+    #[test]
+    fn only_the_right_gives_the_list() {
+        let with: Vec<_> = APPS.iter().filter(|app| app.rights.programs).collect();
+        let [app] = with[..] else { panic!("{with:?}") };
+        assert!(std::ptr::eq(app, kokoro()) && app.rights.sheet);
+        let code = guest_code();
+        assert_eq!(places(&code, "\"programs\""), once("guest.rs"));
+        let guest = &code["guest.rs"];
+        assert!(guest.contains("ifletSome(end)=extras.programs{cmd.handle(\"programs\",end)"));
+        assert!(guest.contains("programs.is_none()||sheet&&app.rights.programs"));
+        assert_eq!(
+            places(&code, "Role::Sheet"),
+            once("driver/desktop/sheet.rs")
+        );
+        let sheet = &code["driver/desktop/sheet.rs"];
+        assert!(sheet.contains("Launcher::new(child.owner,Role::Sheet,"));
+    }
+    /// The bar shows them and knows no app. So whoever has the list says which there are, and hears of a
+    /// click on one.
+    #[test]
+    fn favourites_still_reach_the_bar() {
+        let code = guest_code();
+        let programs = &code["driver/programs.rs"];
+        let all = "(Menu::Pins(rev,names),Some(d))if!l.invalidated=>{d.publish_pins(rev,names)";
+        assert!(programs.contains(all));
+        // Kokoro's channel stands in the launcher's place, so all that goes for that one goes for this.
+        let sheet = &code["driver/desktop/sheet.rs"];
+        assert!(sheet.contains("self.launcher=Some(programs)"));
+        assert_eq!(places(&code, "l.send_menu(m)"), once("driver/desktop.rs"));
     }
     /// It starts without any network in round 2. That is where it starts, not a rule for
     /// ever (assistant design §4.8).
@@ -987,9 +1015,9 @@ pub(crate) mod tests {
             "ready.into_parts()",
             ".system=Some(app)",
             "Some((window_view,EXTRAS))",
-            "Interactive{clipboard:Some(clipboard),sheet,..Default::default()}",
+            "Interactive{clipboard:Some(clipboard),sheet,programs,..Default::default()}",
             "ifapp.rights.shell=>",
-            "if!app.rights.shell&&(app.rights.sheet||!sheet)=>",
+            "if!app.rights.shell&&(app.rights.sheet||!sheet)&&(programs.is_none()||sheet&&app.rights.programs)=>",
         ] {
             assert_eq!(start.matches(part).count(), 1, "{part}");
         }

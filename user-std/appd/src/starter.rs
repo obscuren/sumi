@@ -1,8 +1,8 @@
 //! Who starts programs: Kokoro, in the sheet at the top of the desktop, or the old launcher. Kokoro can
 //! be missing, end or hang at any time. Then the launcher stands in for it, and nothing else notices.
 //!
-//! Until the table gives Kokoro the right `programs`, the launcher starts them always. Kokoro is there
-//! all the same, closed, and the sheet stays shut.
+//! The table gives Kokoro the right `programs`. Without it the launcher would start them always, and Kokoro
+//! would be there all the same, closed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Starter {
     Sheet,
@@ -114,18 +114,24 @@ impl Handover {
         self.starter = Starter::Launcher;
         self.wanted = false;
     }
+    /// The person has opened it, as it says itself.
+    pub fn used(&mut self) {
+        self.opened = Opened::Yes;
+    }
     /// The session wants to end. True: nobody has used this Kokoro, and it is to be ended without a
-    /// question. That is no failure.
+    /// question. That is no failure. Never ask this in the middle of a session: it may start the programs.
     pub fn put_away(&mut self) -> bool {
         let idle = self.idle();
         if idle {
             self.kokoro = Kokoro::Off;
+            // If the session stays, somebody has to start them.
+            self.wanted |= self.starter == Starter::Sheet;
         }
         idle
     }
     /// Kokoro runs, and nobody has asked for it.
     pub fn idle(&self) -> bool {
-        self.kokoro != Kokoro::Off && self.starter == Starter::Launcher && self.opened == Opened::No
+        self.kokoro != Kokoro::Off && self.opened == Opened::No
     }
     /// The launcher says whether it is open: once when it has its list, and then at each change.
     pub fn launcher(&mut self, open: bool) {

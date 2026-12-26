@@ -354,16 +354,82 @@ fn only_a_kokoro_that_was_opened_can_hold_up_a_logout() {
         rule.started();
         assert!(rule.put_away());
     }
-    // It starts programs, so it stays until the session ends.
-    let mut rule = Handover::new(true);
-    rule.started();
-    rule.ready();
-    assert!(!rule.put_away());
     // Before any program is asked.
     let ending = &crate::system::tests::guest_code()["driver/ending.rs"];
     let request = crate::system::tests::body(ending, "fnend_request(");
     let (before, _) = request.split_once("letdecision").unwrap();
     assert!(before.contains("Kind::Logout|Kind::Shutdown){self.put_sheet_away();}"));
+}
+
+/// That it starts the programs is no reason to be asked. Only what the person has in it is.
+#[test]
+fn the_starter_is_asked_at_a_logout_only_if_it_was_opened() {
+    // One that waits, one that has not answered yet, and one that hung after it did.
+    for ready in [true, false] {
+        let mut l = Login::new(true);
+        let i = l.start_kokoro();
+        if ready {
+            l.answers(i);
+        }
+        assert!(l.rule.idle() && l.rule.put_away(), "{ready}");
+        // The log-out was cancelled. A new one comes, and no launcher in between.
+        assert_eq!(l.rule.starter(), Starter::Sheet);
+        l.session.sheet = None;
+        l.session.retire(i);
+        let i = l.start_kokoro();
+        l.answers(i);
+        assert_eq!(l.rule.starter(), Starter::Sheet);
+        l.rule.used();
+        assert!(!l.rule.idle() && !l.rule.put_away());
+        // What is in it counts, also if it hangs later. `windowd` finds out when it is opened again.
+        assert!(!l.rule.late(true));
+        l.crash();
+        used(&mut l.rule);
+        l.start_kokoro();
+        assert!(l.rule.idle());
+    }
+    // As often as they like: it is no failure.
+    let mut rule = Handover::new(true);
+    for _ in 0..5 {
+        assert!(rule.due());
+        rule.started();
+        rule.ready();
+        assert!(rule.put_away());
+    }
+    // While the launcher stands in for it, as before.
+    rule.started();
+    rule.ended(SECOND);
+    used(&mut rule);
+    rule.started();
+    assert!(rule.put_away());
+    assert!(!rule.due());
+    assert_eq!(rule.starter(), Starter::Launcher);
+}
+
+/// Between log-outs nothing ends it for that, however long it waits, and the person's list of running apps
+/// leaves out only what nobody has opened.
+#[test]
+fn only_a_logout_puts_kokoro_away_and_only_its_own_word_ends_the_wait() {
+    let code = crate::system::tests::guest_code();
+    let calls = |what: &str| {
+        code.values()
+            .map(|its| its.matches(what).count())
+            .sum::<usize>()
+    };
+    assert_eq!(calls("self.put_sheet_away()"), 1);
+    assert_eq!(calls(".rule.put_away()"), 1);
+    let list = crate::system::tests::body(&code["driver/actions.rs"], "fnlist_running(");
+    assert!(list.contains("self.copies().filter(|c|!self.sheet_waits(c.0))"));
+    let waits = crate::system::tests::body(&code["driver/desktop/sheet.rs"], "fnsheet_waits(");
+    assert!(waits.contains("d.sheet.rule.idle()"));
+    let packet = crate::system::tests::body(&code["driver/programs.rs"], "fnlaunch_packet(");
+    let (before, _) = packet
+        .split_once("(Menu::Shown(true),Some(d))ifl.route.sheet()=>d.kokoro_opened()")
+        .unwrap();
+    assert!(before.contains("if!l.route.launcher_owner(Owner::from(&stamp)){returnErr"));
+    // What it said is not read while an app starts, so then it is asked.
+    let away = crate::system::tests::body(&code["driver/desktop/sheet.rs"], "fnput_sheet_away(");
+    assert!(away.contains("ifself.program_ticket.is_none()&&"));
 }
 
 /// Nobody sees a closed Kokoro hang. The person who asks for it finds out.

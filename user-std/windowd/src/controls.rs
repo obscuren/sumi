@@ -23,6 +23,7 @@ pub(super) struct Controls {
     pub now: u64,
     /// Super+Space, while it is the person's last choice.
     pub hold: Option<crate::start::Hold>,
+    pub shown_after: Option<u64>,
     /// Since `keep_hold` looked last: a button went down, and the launcher was
     /// told of this key.
     pub clicked: bool,

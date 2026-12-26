@@ -12,12 +12,13 @@
 
 use std::time::Duration;
 
-use kami::keys::{ESCAPE, RETURN, SPACE};
+use kami::keys::{DOWN, ESCAPE, F2, RETURN, SPACE, UP};
 use kami::prelude::*;
 use sumi_ai::RULES;
 
 use crate::Window;
-use crate::window::{Face, Text as Its};
+use crate::apps::What;
+use crate::window::{Face, Found, Text as Its};
 
 // Kami finds an element by its key wherever it is, so no two of them have the same one.
 pub(crate) const FIELD: u64 = 1;
@@ -36,6 +37,10 @@ pub(crate) const COUNT: u64 = 11;
 /// All of a small window but the field.
 pub(crate) const SMALL: u64 = 12;
 pub(crate) const TOO_SMALL: u64 = 13;
+/// Stands where **Ask** is while Enter opens an app.
+pub(crate) const OPEN: u64 = 16;
+/// The row that stands for the question.
+pub(crate) const ASK_ROW: u64 = 17;
 /// Rows and areas that nobody presses.
 pub(crate) const PARTS: u64 = 20;
 /// The labels with the buttons, if all of them have room.
@@ -47,12 +52,18 @@ pub(crate) const TEXTS: u64 = 1 << 32;
 /// The first of the boxes. The desktop counts its windows from 1.
 pub(crate) const BOXES: u64 = 1 << 33;
 
+/// The first of the apps. The low half of the number of an app is its own in the list.
+pub(crate) const APPS: u64 = 1 << 34;
+
 /// Around everything.
 const EDGE: u16 = 6;
 /// A label is no wider, however much room there is.
 const LABEL: u32 = 360;
 /// The bar of an area takes 14 of these.
 const BAR: u32 = 20;
+
+/// How high one row of the apps is, with the gap to the next.
+pub(crate) const ROW: u32 = 32;
 
 /// So long a notice is on the screen before Enter or **Ask** can agree to it, and labels that say
 /// something new before their windows can go. The second click of a double click comes within this time,
@@ -74,6 +85,13 @@ pub fn view(window: &Window, env: &kami::Environment) -> View {
         width: width.saturating_sub(2 * u32::from(EDGE)),
     };
     window.laid_out([width, height, size.text, size.mono, size.gap]);
+    // It can go to the top of the desktop, by the menu of its name.
+    let who = (window.sheet().has_place()).then(|| crate::panel::who(window));
+    let frame = 2 * u32::from(EDGE) + size.button_rows(who.iter().len() as u32) + size.field();
+    // The rows leave a little of the conversation in view. The first one is no app.
+    let most = (height.saturating_sub(frame) / ROW).saturating_sub(3);
+    let found = window.found(most as usize);
+    let listed = found.rows.len() as u32 * ROW;
     let mut waits = window.waiting();
     let to = (!face.to.is_empty()).then(|| format!("to {}", face.to));
     let labels = labels(window, &face, size);
@@ -96,11 +114,8 @@ pub fn view(window: &Window, env: &kami::Environment) -> View {
         .max();
     let lines = lines.unwrap_or(1);
     let stop_row = size.button_rows(1).max(lines * (size.line() + size.gap));
-    // It can go to the top of the desktop, by the menu of its name.
-    let who = (window.sheet().has_place()).then(|| crate::panel::who(window));
-    let least = 2 * u32::from(EDGE)
-        + size.button_rows(who.iter().len() as u32)
-        + size.field()
+    let least = frame
+        + listed
         + stop_row
         + size.lines(&face.notice)
         + to.as_ref().map_or(0, |to| size.lines(to));
@@ -173,15 +188,23 @@ pub fn view(window: &Window, env: &kami::Environment) -> View {
     };
 
     let mut all = Vec::new();
-    if let Fits::Nothing = fits {
+    if found.opens {
+        // Nothing goes along, so that has no place here, and the notice only if it has room.
+        let stop = if face.runs { stop_row } else { 0 };
+        let room = frame + listed + stop + size.lines(&face.notice) + size.line() <= height;
+        let (above, inside) = if room { (notice, None) } else { (None, notice) };
+        let page: Vec<View> = inside.into_iter().chain([talk(window, &face)]).collect();
+        all.push(scroll(Column::new(page).grow(0), TALK, window).follow_end(true));
+        all.extend(doing.filter(|_| face.runs));
+        all.extend(above);
+    } else if let Fits::Nothing = fits {
         let say = "Make the window larger to ask.";
         let (high, doing) = match doing {
             Some(doing) if face.runs => (stop_row, Some(doing)),
             _ => (size.lines(say), Some(paragraph(say, window).key(TOO_SMALL))),
         };
         // It is always in view, but not at the cost of the field.
-        let who_high = size.button_rows(who.iter().len() as u32);
-        let room = who_high + 2 * u32::from(EDGE) + size.field() + size.lines(" ") + high <= height;
+        let room = frame + listed + size.lines(" ") + high <= height;
         let (inside, below) = if room { (None, doing) } else { (doing, None) };
         let mut page: Vec<View> = inside.into_iter().chain(notice).collect();
         page.push(talk(window, &face));
@@ -203,7 +226,14 @@ pub fn view(window: &Window, env: &kami::Environment) -> View {
         all.extend(to);
     }
     let seen = (!matches!(fits, Fits::Nothing)).then_some(Seen { all: seen, tells });
-    all.push(input(window, &face, size, seen, Extra::default()));
+    let to = format!("to {}", face.to);
+    all.extend(matches(window, &face, size, &found, seen.as_ref(), &to));
+    let extra = Extra {
+        opens: found.opens,
+        waits: found.waits,
+        ..Extra::default()
+    };
+    all.push(input(window, &face, size, seen, extra));
     if let Some(who) = who {
         all.insert(0, Row::new((who, Text::new("").grow(1))).grow(0));
     }
@@ -457,9 +487,77 @@ pub(crate) struct Seen {
     pub tells: u64,
 }
 
+impl Seen {
+    /// This view asks the question, so a press only counts for what the person has read.
+    fn guards(&self, view: View, window: &Window, face: &Face) -> View {
+        // Without labels nothing goes that somebody has to read before.
+        let labels = (!face.labels.is_empty()).then_some(self.tells);
+        let notice = face.consent.then_some(NOTICE);
+        let view = view
+            .only_as_shown(window.version())
+            .only_with_in_view(self.all.iter().copied());
+        let all = labels.into_iter().chain(notice);
+        all.fold(view, |view, key| view.only_after_seeing(key, TO_READ))
+    }
+}
+
+/// What the words find, as in mockup 23: the question, and the apps. The keys stay in the field.
+pub(crate) fn matches(
+    window: &Window,
+    face: &Face,
+    size: Size,
+    found: &Found,
+    seen: Option<&Seen>,
+    to: &str,
+) -> Option<View> {
+    if found.rows.is_empty() {
+        return None;
+    }
+    let to = if face.to.is_empty() { "no model" } else { to };
+    let to = size.cut(to, "", size.width / 2);
+    let rows = found.rows.iter().map(|row| {
+        let what = row.what;
+        let mut beside = match what {
+            What::Ask => &*to,
+            What::App(_) => row.beside,
+        }
+        .to_owned();
+        if row.marked {
+            beside.push_str(", press Enter");
+        }
+        // The first click only marks the question, and shows with that what goes along.
+        let does = what != What::Ask || !row.marked || seen.is_some() && !face.runs;
+        let its = window.clone();
+        let view = Match::new(&*row.name, beside, row.marked, move || {
+            if does {
+                its.press_row(what);
+            }
+        });
+        let view = view.least(0, ROW.saturating_sub(size.gap));
+        match what {
+            What::App(id) => view.key_in_window(APPS + (id & u64::from(u32::MAX))),
+            What::Ask => {
+                let view = view.key_in_window(ASK_ROW);
+                match seen.filter(|_| row.marked) {
+                    Some(seen) => seen.guards(view, window, face),
+                    None => view,
+                }
+            }
+        }
+    });
+    Some(
+        Column::new(rows.collect::<Vec<_>>())
+            .grow(0)
+            .key(PARTS + 12),
+    )
+}
+
 /// What the panel has in the row of the field.
 #[derive(Default)]
 pub(crate) struct Extra {
+    /// Enter opens an app, or waits to see whether it does.
+    pub opens: bool,
+    pub waits: bool,
     /// They are in the field, and it has no box of its own then.
     pub labels: Option<Vec<Chip>>,
     /// Between the field and **Ask**.
@@ -482,15 +580,8 @@ pub(crate) fn input(
 ) -> View {
     let version = window.version();
     let may = seen.is_some();
-    let Seen { all: seen, tells } = seen.unwrap_or_default();
+    let seen = seen.unwrap_or_default();
     let [its, points, second, comes] = [(); 4].map(|()| window.clone());
-    let after_reading = |view: View| {
-        // Without labels nothing goes that somebody has to read before.
-        let labels = (!face.labels.is_empty()).then_some(tells);
-        let notice = face.consent.then_some(NOTICE);
-        let all = labels.into_iter().chain(notice);
-        all.fold(view, |view, key| view.only_after_seeing(key, TO_READ))
-    };
     // It takes the focus when nothing else has it, as when Stop is gone. So the keys always have a
     // place to go to. Kami tells when that is, and `Window::enter` takes no first Enter for it then.
     let field = TextEditor::new(window.field().binding())
@@ -499,26 +590,37 @@ pub(crate) fn input(
         .grow(1)
         .paste_as_one_line()
         .autofocus(true)
-        .only_as_shown(version)
-        .only_with_in_view(seen.iter().copied())
+        .selected_anew(window.selects())
         .on_unasked_focus(move |how| comes.came(how))
         .on_point(move |_, _| points.field_clicked())
         .on_context_point(move |_, _| second.field_clicked())
-        .on_key(move |key, _, repeat| {
+        .on_key(move |key, modifiers, repeat| {
+            if key != RETURN {
+                its.other_key();
+            }
             match key {
-                RETURN if !repeat && may => its.enter(),
+                RETURN if !repeat && !its.enter_app() && may => its.enter(),
                 ESCAPE if !repeat => its.escape(),
+                UP | DOWN if modifiers == 0 => return its.step(key == UP),
+                F2 if modifiers == 0 && !repeat => return its.favourite(),
                 _ => {}
             }
             matches!(key, RETURN | ESCAPE)
         });
-    let mut field = after_reading(field);
+    // An app opens for the letters typed so far, whether they have been on the screen or not.
+    let mut field = match extra.opens || extra.waits {
+        true => field,
+        false => seen.guards(field, window, face),
+    };
     if window.sheet().at() == At::Closed {
         // Words can wait here that the person sees no more, and nobody else is told of them.
         field = field.private();
     }
     if let Some(labels) = extra.labels {
-        field = field.chips(labels).quiet().hint("Ask about your windows");
+        field = field.chips(labels).quiet().hint(match window.has_apps() {
+            true => "Open an app, or ask about your windows",
+            false => "Ask about your windows",
+        });
     }
     let row = |ask: Option<View>, asks: bool| {
         let after = extra
@@ -538,6 +640,27 @@ pub(crate) fn input(
     if !size.ask_fits() {
         return row(None, false);
     }
+    if extra.opens {
+        let [its, clicks, comes] = [(); 3].map(|()| window.clone());
+        let open = Button::new("Open", move || {
+            clicks.enter_app();
+        });
+        let open = open.key(OPEN).only_as_shown(version);
+        let open = open.on_unasked_focus(move |how| comes.came(how));
+        let open = open.on_key(move |key, _, repeat| {
+            match key {
+                // Not Space: `windowd` lets no key but Return start an app, and what the person types next would
+                // reach no window.
+                RETURN if !repeat => {
+                    its.enter_app();
+                }
+                ESCAPE if !repeat => its.escape(),
+                _ => {}
+            }
+            matches!(key, RETURN | SPACE | ESCAPE)
+        });
+        return row(Some(open), true);
+    }
     if face.runs || !may {
         // Kami has no button that is off.
         return row(Some(Text::new("Ask").dim().key(ASK)), false);
@@ -546,8 +669,6 @@ pub(crate) fn input(
     // Until a moment ago Stop was the next one for Tab, and a press can still be meant for that.
     let ask = Button::new("Ask", move || clicks.ask())
         .key(ASK)
-        .only_as_shown(version)
-        .only_with_in_view(seen)
         .only_after_seeing(PARTS + 10, TO_READ)
         .on_unasked_focus(move |how| comes.came(how))
         .on_key(move |key, _, repeat| {
@@ -558,7 +679,7 @@ pub(crate) fn input(
             }
             matches!(key, RETURN | SPACE | ESCAPE)
         });
-    row(Some(after_reading(ask)), true)
+    row(Some(seen.guards(ask, window, face)), true)
 }
 
 /// How large the letters are, and how wide the window. A window is made before anything is measured, so

@@ -100,7 +100,7 @@ pub(super) fn desktop_run(
     } else {
         (
             "desktop-power",
-            image::test_image(root, guest, image::Ramdisk::Graphical)?,
+            image::test_image(root, guest, image::Ramdisk::Graphical)?.with_launcher()?,
         )
     };
     let place = Place {

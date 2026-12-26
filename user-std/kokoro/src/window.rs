@@ -14,6 +14,7 @@ use kami::{At, ReadError, Sheet, State, Unasked, WindowRow};
 use sumi::lifecycle::Event;
 use sumi_ai::{Context, Error, Listing, Model, Piece};
 
+use crate::apps::{Apps, Did, NO_LIST, Row, What as Means};
 use crate::state::{AGAIN, Missing};
 use crate::text::is_blank;
 use crate::view::ASK;
@@ -29,6 +30,8 @@ const READING: u32 = 222;
 
 /// [`AGAIN`] where the notice says that already, so that the window answers each Enter with something.
 const HERE: &str = "The keys are for the question now. Press Enter again to ask.";
+/// The same for an app.
+const HERE_APP: &str = "The keys are for the field now. One more Enter opens the app.";
 const NOT_YET: &str = "The windows can be read again when the answer is over.";
 
 /// A text on the screen. It is not copied for each picture.
@@ -98,6 +101,18 @@ struct Tick {
     known: bool,
 }
 
+/// What the words in the field find. Without apps this is always empty.
+#[derive(Clone, Default, PartialEq)]
+pub(crate) struct Found {
+    pub rows: Vec<Row>,
+    /// Enter opens the marked app.
+    pub opens: bool,
+    /// Enter waits for the list, whatever it will be for.
+    pub waits: bool,
+    /// The panel keeps room for so many rows.
+    pub high: usize,
+}
+
 type Look = Box<dyn Fn(&Window, Act)>;
 
 /// Kokoro's window. All clones are the same one.
@@ -122,6 +137,17 @@ enum Second {
 struct Inner {
     kokoro: RefCell<Kokoro>,
     look: Look,
+    /// If the desktop lets Kokoro open apps.
+    apps: RefCell<Option<Apps>>,
+    found: RefCell<Found>,
+    /// Goes up when they are others for the same words.
+    finds: State<u64>,
+    /// Goes up when all words are to be selected.
+    selects: State<u64>,
+    /// Why an app did not start. The panel has closed by then, so it is there at the next opening.
+    failed: Cell<&'static str>,
+    /// The panel closes as an app was opened from it.
+    leaves: Cell<bool>,
     /// Where the window is, and how high it was when it had room to read.
     sheet: Sheet,
     reading: Cell<u32>,
@@ -191,6 +217,12 @@ impl Window {
         let window = Window(Rc::new(Inner {
             kokoro: RefCell::new(kokoro),
             look: Box::new(look),
+            apps: RefCell::default(),
+            found: RefCell::default(),
+            finds: State::new(0),
+            selects: State::new(0),
+            failed: Cell::default(),
+            leaves: Cell::new(false),
             sheet,
             reading: Cell::new(READING),
             unseen: State::new(false),
@@ -217,23 +249,61 @@ impl Window {
             size: State::new((640, 480)),
         }));
         let its = Rc::downgrade(&window.0);
+        let was = Cell::new(window.0.sheet.at());
         window.0.sheet.on_moved(move |at| {
+            let was = was.replace(at);
             if let Some(its) = its.upgrade() {
-                Window(its).moved(at);
+                Window(its).moved(was, at);
             }
         });
         window
     }
 
+    /// The same, and it opens apps too. `send` takes each message for the desktop, and says whether that is
+    /// on its way. Give [`apps_say`](Window::apps_say) what comes back.
+    #[must_use]
+    pub fn with_apps(self, send: impl Fn(&[u8]) -> bool + 'static) -> Window {
+        self.0.apps.replace(Some(Apps::new(Box::new(send))));
+        self
+    }
+
+    /// What the desktop says of the apps. `None` is that it says no more.
+    pub fn apps_say(&self, message: Option<&[u8]>) {
+        if message.is_some() && self.0.apps.borrow().is_some() {
+            // With the first word the desktop listens. So Super+Space never leads to a Kokoro that can open
+            // nothing.
+            let its = Rc::downgrade(&self.0);
+            self.0.sheet.takes_key(move || {
+                if let Some(its) = its.upgrade() {
+                    Window(its).terminal();
+                }
+            });
+        }
+        self.with_words(|apps, _| apps.hears(message));
+    }
+
     /// The person or the desktop has moved the edge, or what Kokoro asked for is done.
-    fn moved(&self, at: At) {
+    fn moved(&self, was: At, at: At) {
         match at {
+            // The desktop says it again after each word on the height of the runner.
+            At::Closed if was == At::Closed => {}
             At::Closed => {
+                self.put_words_away();
+                let failed = self.0.failed.get();
                 let unseen = self.0.unseen.get();
                 self.act(|kokoro| {
                     kokoro.put_away(unseen);
                     Vec::new()
-                })
+                });
+                if self.0.leaves.take() && !failed.is_empty() {
+                    self.fails(failed);
+                }
+            }
+            At::Conversation(_) | At::Runner(_) if was == At::Closed => {
+                if let Some(apps) = &mut *self.0.apps.borrow_mut() {
+                    apps.opens();
+                }
+                self.finds_anew();
             }
             // A height counts when it stands still, in `turn`.
             At::Conversation(_) | At::Runner(_) | At::Window => {}
@@ -248,6 +318,11 @@ impl Window {
         match event {
             Event::DidBecomeActive => {
                 self.looks_again(Second::Open);
+                if self.0.sheet.at() == At::Window
+                    && let Some(apps) = &mut *self.0.apps.borrow_mut()
+                {
+                    apps.looks_again();
+                }
                 self.call(Kokoro::front);
             }
             Event::DidResignActive => self.looks_again(Second::Over),
@@ -274,6 +349,16 @@ impl Window {
         if self.0.closed.get() {
             return None;
         }
+        let mut again = None;
+        self.with_words(|apps, _| {
+            let (wait, did) = apps.turn(now);
+            again = wait;
+            did
+        });
+        self.turn_question(now).into_iter().chain(again).min()
+    }
+
+    fn turn_question(&self, now: Instant) -> Option<Duration> {
         if self.clicked() {
             self.call(|_| Vec::new());
         }
@@ -383,6 +468,147 @@ impl Window {
 
 /// What the person does.
 impl Window {
+    /// Gives the words to the list of apps, does something with it, and does what comes of that.
+    fn with_words(&self, what: impl FnOnce(&mut Apps, &str) -> Did) {
+        let words = self.0.field.get();
+        let did = match &mut *self.0.apps.borrow_mut() {
+            Some(apps) => {
+                apps.search(&words);
+                let shows = |apps: &Apps| (apps.rows(usize::MAX), apps.waits_for_list());
+                let before = shows(apps);
+                let did = what(apps, &words);
+                if shows(apps) == before && did == Did::Nothing {
+                    return;
+                }
+                did
+            }
+            None => return,
+        };
+        self.finds_anew();
+        match did {
+            Did::Nothing | Did::Asks => {}
+            Did::IsQuestion => {
+                self.0.remark.set(AGAIN);
+                self.call(|_| Vec::new());
+            }
+            // Nobody waits for the list then, and it comes anew when they open the panel.
+            Did::Says(NO_LIST) if self.0.sheet.at() == At::Closed => {}
+            Did::Says(why) => self.fails(why),
+            Did::Over(what) => {
+                if self.0.failed.get() == what {
+                    self.fails("");
+                }
+            }
+            Did::Opens => {
+                // What the person types next is for the app, so the panel closes at once.
+                self.0.leaves.set(self.is_panel());
+                self.0.sheet.started();
+                self.0.field.set(String::new());
+                self.act(|_| Vec::new());
+            }
+        }
+    }
+
+    fn finds_anew(&self) {
+        self.0.finds.update(|finds| *finds += 1);
+    }
+
+    /// Nobody hears of it while the panel is closed, unless it is about what they have just done.
+    fn fails(&self, why: &'static str) {
+        self.0.failed.set(why);
+        self.call(|_| Vec::new());
+    }
+
+    /// Enter in the field, or on **Open**, does what the marked row says. Returns whether that is
+    /// something else than to ask.
+    pub(crate) fn enter_app(&self) -> bool {
+        // Kami makes the view anew before each key, so this is for the letters typed so far.
+        let opens = {
+            let found = self.0.found.borrow();
+            found.opens || found.waits
+        };
+        if opens && self.came_unasked() {
+            self.0.came.take();
+            self.0.remark.set(HERE_APP);
+            self.call(|_| Vec::new());
+        } else if opens {
+            self.act(|_| Vec::new());
+            self.with_words(Apps::enter);
+        }
+        opens
+    }
+
+    /// A click on a row.
+    pub(crate) fn press_row(&self, what: Means) {
+        self.act(|_| Vec::new());
+        let mut asks = false;
+        self.with_words(|apps, _| {
+            let did = apps.press(what);
+            asks = did == Did::Asks;
+            did
+        });
+        self.finds_anew();
+        if asks {
+            self.ask();
+        }
+    }
+
+    /// Up and Down. Returns whether there are rows.
+    pub(crate) fn step(&self, up: bool) -> bool {
+        let mut steps = false;
+        self.with_words(|apps, _| {
+            steps = apps.step(up);
+            Did::Nothing
+        });
+        steps
+    }
+
+    /// F2 on an app.
+    pub(crate) fn favourite(&self) -> bool {
+        let mut marks = false;
+        self.with_words(|apps, _| {
+            marks = apps.favourite();
+            Did::Nothing
+        });
+        marks
+    }
+
+    /// Any key but Enter ends an Enter that waits for the list.
+    pub(crate) fn other_key(&self) {
+        if let Some(apps) = &mut *self.0.apps.borrow_mut() {
+            apps.cancel();
+        }
+    }
+
+    /// Super+Enter, wherever the person is.
+    fn terminal(&self) {
+        self.act(|_| Vec::new());
+        self.with_words(|apps, _| apps.terminal());
+        if self.is_panel() {
+            self.0.leaves.set(true);
+            self.0.sheet.go(At::Closed);
+        }
+    }
+
+    /// The panel has closed. What was typed to find an app is over. A question stays, and is selected, so
+    /// that the first letter after the next opening begins a new line of words.
+    fn put_words_away(&self) {
+        let words = self.0.field.get();
+        let finds = match &mut *self.0.apps.borrow_mut() {
+            Some(apps) => {
+                apps.cancel();
+                apps.search(&words);
+                apps.opens_app() || apps.waits_for_list()
+            }
+            None => return,
+        };
+        if finds {
+            self.0.field.set(String::new());
+        } else {
+            self.0.selects.update(|selects| *selects += 1);
+        }
+    }
+
     /// A click on **Ask**.
     pub(crate) fn ask(&self) {
         if !self.moves() {
@@ -527,6 +753,7 @@ impl Window {
     /// The person does something else, so what the window said last is over.
     fn act(&self, what: impl FnOnce(&mut Kokoro) -> Vec<Act>) {
         self.0.remark.set("");
+        self.0.failed.set("");
         self.0.came.take();
         self.call(what);
     }
@@ -534,6 +761,39 @@ impl Window {
 
 /// For the picture.
 impl Window {
+    /// What the words in the field find, with at most so many apps. Ask for it before the
+    /// [`version`](Window::version).
+    pub(crate) fn found(&self, most: usize) -> Found {
+        let (words, _) = (self.0.field.get(), self.0.finds.get());
+        let mut old = self.0.found.borrow_mut();
+        let mut new = Found::default();
+        if let Some(apps) = &mut *self.0.apps.borrow_mut() {
+            apps.search(&words);
+            new.rows = apps.rows(most);
+            new.opens = apps.opens_app() && !new.rows.is_empty();
+            new.waits = apps.waits_for_list() && !is_blank(&words);
+        }
+        // The panel hangs from the top, so the field moves whenever the runner gets another height. It
+        // gets higher when there are more rows, and lower only when it closes. In the conversation
+        // the field stands still by itself, and the answer gets its room back.
+        let keeps = match self.0.sheet.at() {
+            At::Runner(_) => true,
+            At::Conversation(_) => !new.rows.is_empty(),
+            At::Closed | At::Window => false,
+        };
+        new.high = new.rows.len().max(if keeps { old.high } else { 0 });
+        old.clone_from(&new);
+        new
+    }
+
+    pub(crate) fn has_apps(&self) -> bool {
+        self.0.apps.borrow().as_ref().is_some_and(Apps::are_there)
+    }
+
+    pub(crate) fn selects(&self) -> u64 {
+        self.0.selects.get()
+    }
+
     pub(crate) fn face(&self) -> Rc<Face> {
         self.0.face.get()
     }
@@ -716,7 +976,8 @@ impl Window {
             part: *part,
             text: text.clone(),
         });
-        let face = Face::of(&kokoro, Some(&old), labels.collect(), self.0.remark.get());
+        let remark = [self.0.failed.get(), self.0.remark.get()].join(" ");
+        let face = Face::of(&kokoro, Some(&old), labels.collect(), remark.trim());
         self.retick(&face, doing);
         if face.notice != old.notice {
             self.0.notices.update(|notices| *notices += 1);

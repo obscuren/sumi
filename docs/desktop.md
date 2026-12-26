@@ -115,8 +115,7 @@ the log. Switch back to F6 to continue.
 | Action | Keys or control |
 |---|---|
 | Open a new Suzuri terminal | Super+Enter or Sumi → Terminal |
-| Search installed entries | Super+Space or Sumi → Launch…, type a name, Enter |
-| Review a shell command | Super+Space, Tab, type a draft, Enter. Fude waits for a separate Enter to run it. |
+| Open an app | Super+Space or Sumi → Launch…, type a part of its name, Enter. [More on this](#open-an-app) |
 | Switch windows | Hold Super, press Tab and release Super, or click on the window in the bar. What you type from then on waits for the new window, for up to 10 seconds. On a very busy computer it can be lost, and more than 64 keys are always lost. It is lost too if the desktop needs longer than 2 seconds to find out which window you chose. **After something was lost, nothing you type counts until you have let go of all keys and typed nothing for half a second**, so that Enter does not run half a line. If you see the old window for longer than 2 seconds, wait for the new one before you type on. |
 | Scroll | Turn the mouse wheel over a terminal, a list or a part of a window that has a scroll bar. In a menu of the panel it moves the choice. The launcher's list does not take the wheel yet: use the arrow keys. |
 | Go to a workspace | Super+1 through Super+4 |
@@ -177,7 +176,7 @@ click while you type, the last letter before the click can be lost, and then the
 second counts. So it does for a letter that you type after Escape while a menu of the bar still
 shows. A click on a window does not end the half second.
 
-When you start an app from the launcher or in the Sumi menu, or a terminal with Super+Enter,
+When you start an app with Super+Space or in the Sumi menu, or a terminal with Super+Enter,
 you can type as soon as the window shows. What you type before that goes nowhere. Then
 wait half a second before you go on. But if no window has come half a second after your last key or
 click, you type into the window in front again, also if the new one still comes. So wait until you
@@ -500,6 +499,29 @@ A copy that runs already is not affected.
 If the same app is in both folders, name one by its path, as in
 `open ~/applications/Edit.app`.
 
+### Open an app
+
+Press Super+Space. Kokoro, the assistant, comes down from the top of the screen. Type a part of the
+name. The apps that fit are listed above the line, with the best one next to it. That one is marked, and Enter opens the marked
+one. You can type all of that at once, without looking: `te` and Enter opens a terminal. **Up** and **Down**
+mark another row, and a click on an app opens it. F2 makes the marked app a favourite, or ends that. The
+Sumi menu shows the favourites, until you log out.
+
+The top row, `Ask Kokoro “…”`, asks the assistant instead. **Down** goes there at once from the best app. If no app fits, your words are a question too.
+[What goes along with a question](users/assistant/asking-a-model.md#the-window-of-kokoro) shows
+before you send it. The right side of a row says what it is. `Your own app` is one from `~/applications`.
+
+The panel closes as soon as you have chosen an app, and what you type next is for that app. If it could
+not start, Kokoro says why when you open it the next time. Super+Space or Escape closes the panel without
+opening anything.
+
+Kokoro lists apps only. For a command of the shell, open a terminal.
+
+### The launcher
+
+The launcher comes only if Kokoro is missing, ends or hangs. Super+Space then opens it, and it does
+all of the following.
+
 The launcher opens with `Looking for programs` and then shows its list. You
 can type a name at once. Press Enter only when the list is there. Before that,
 Enter closes the launcher and starts nothing.
@@ -525,6 +547,8 @@ If names collide, use the arrows to choose a row explicitly. The
 launcher scans one directory page per session PATH root with a shared
 limit of 128 candidate names and 250 ms. Results can be incomplete.
 Use Tab to enter a command directly for review.
+
+### See what apps may do
 
 In a Suzuri window, `security apps` shows what each app may do. `allowed`
 and `denied` list the answers that Sumi remembers. `live` lists what a
@@ -815,6 +839,9 @@ With `--frame-timings` each slide of the desktop writes one line, such as
 The time counts from the first frame to the end of the last. The numbers are the time
 `windowd` took to paint, without the time that the display needs.
 
+It also writes `sheet shown after 120 ms` each time that the panel at the top opens. That is the time from the key,
+or from the pull at the edge, until the first picture that the program made after it is on the screen.
+
 Five other lines of `windowd` say what became of a window. The first three come at
 most once for a launch. In them, `launch 7` is the number of the launch.
 
@@ -840,8 +867,8 @@ windows then make room below it, and get their places back when it goes. The pro
 a place of its own, which only the session's broker can take, so an ordinary app that asks
 is told `UNAVAILABLE`. The broker, `appd`, takes it for Kokoro, the assistant.
 
-Kokoro starts with the desktop and waits, closed. Open it from the launcher, or pull it down by the
-upper edge of the screen. It comes as one line, and gets higher when you ask something. Escape stops
+Kokoro starts with the desktop and waits, closed. Super+Space opens and closes it, and you can pull it down by the
+upper edge of the screen. It comes as one line, and gets higher when it finds apps or you ask something. The app whose title fits best is next to the field. Among equally good ones Sumi's own terminal is first, then your favourites. Escape stops
 an answer, and closes the sheet if none runs. If you have not seen what came of an answer, it opens with that. In the menu of its name, **Move to a window** makes an
 ordinary window of it. When you close that, Kokoro goes back to the top and runs on. `ps -a` shows
 it from the login on, and asks for your password first. [The user
@@ -850,9 +877,8 @@ page](users/assistant/asking-a-model.md#the-window-of-kokoro) says how to use it
 **This is new.** On 25 December 2026 `kokoro-check` passed on x86 and aarch64, in QEMU: it came down as one line, was
 moved to a window, and went back to the top when that was closed. A question was asked in the panel, its edge was dragged up while the
 answer ran, and the next opening showed that answer. `starter-check` passed too. Not run in Sumi yet: a lock while an
-answer runs. The launcher still starts your
-programs, and Super+Space is still for the launcher. If Kokoro is
-missing, ends or hangs, the desktop goes on without it. The rule is in
+answer runs, and that Kokoro opens apps, which is newer than these checks. If Kokoro is
+missing, ends or hangs, [the launcher](#the-launcher) opens your apps. The rule is in
 [invariants](invariants.md) D7j, and `cargo xtask starter-check` is its check. [The sheet in
 Kami](internals/kami/sheet.md) has the program's side.
 
@@ -861,7 +887,7 @@ Look for `sheet moved 10 times over 2 windows, places as before` in the output, 
 the pictures `sheet-*.ppm` beside the disk image. The rules are in
 [invariants](invariants.md) D7e, D7i, D7n and D7t.
 
-A program with that place can also take Super+Space from the launcher. The key then opens
+The program with that place can take Super+Space, if the launcher has not. The key then opens
 and closes the sheet, or brings it forward if it is an ordinary window. What you type right
 after it waits for the sheet, at most 64 keys, and goes to no other window. If the sheet draws
 nothing for 3 seconds after `windowd` has opened it, `windowd` ends its place. Then, and with a
@@ -889,9 +915,11 @@ A program hears of its new size once, when the slide begins. If it draws slowly,
 window that it has not drawn yet stays empty in the colour of a window, also for a moment after
 the slide.
 
-In today's desktop the launcher has the key. One thing does happen
-there too. If you press Super+Space while no launcher runs, at login or while it starts again,
-the press is kept for 10 seconds and the launcher opens when it is ready. What you type
+If the program says that the person has opened an app in it, the sheet closes, and what they type next is
+for the window of that app. `windowd` believes this only if a Return or a click went to the sheet just before.
+
+If you press Super+Space while neither Kokoro nor the launcher is ready, as at login,
+the press is kept for 10 seconds and the one that comes opens. What you type
 meanwhile goes to no window, until you press Escape or click on a window. Then pause for half
 a second before you type on.
 
@@ -920,8 +948,8 @@ They use separate disks and never load `conf/accounts.local`.
 |---|---|
 | `cargo xtask applications-check --arch aarch64` | Eight boots at 8 GiB covering installation, exchange, consent, two accounts, catalogue overflow, replacement, policy write failure, a window that gets no memory for a bigger picture (the test app `Full`), and logout under a desktop volume quota. Repeat with `x86_64` |
 | `cargo xtask elements-check` | Print Shop, a test app of Kami, used by keys alone and by mouse alone at 1280x800 and 1920x1200. [How it works and what it shows](engineering/kami/element-checks.md) |
-| `cargo xtask kokoro-check` | Kokoro, the assistant, with a fake model that keeps each question. It opens Kokoro, which reads the terminal's window, also when it comes back to the front, and shows that this asks nothing. Then it asks a question in the panel, closes the panel while the answer runs, and finds the answer when it opens again. [The fake model and what the check has](engineering/assistant/model-checks.md#kokoro-check) |
-| `cargo xtask starter-check` | Three boots with a login: with Kokoro, which waits closed, opens from the launcher and does not hold up a log-out; without `Kokoro.app`; and with a Kokoro that hangs, in a desktop where it is to start the programs, so that the launcher has to come in its place. The first boot leaves `processes.png` with the output of `ps -a`, which has the memory of Kokoro. All three passed on x86 and aarch64 on 25 December 2026 |
+| `cargo xtask kokoro-check` | Kokoro, the assistant, with a fake model that keeps each question. It opens Kokoro, which reads the terminal's window, also when it comes back to the front, and shows that this asks nothing. Then it asks a question in the panel, closes the panel while the answer runs, and finds the answer when it opens again. It also types `te` and Enter at once after Super+Space, which has to open a terminal. [The fake model and what the check has](engineering/assistant/model-checks.md#kokoro-check) |
+| `cargo xtask starter-check` | Three boots with a login: with Kokoro, which waits closed, opens with Super+Space, starts a terminal, is ended with `tell` so that the launcher comes, and does not hold up a log-out; without `Kokoro.app`; and with a Kokoro that hangs, so that the launcher has to come in its place. The first boot leaves `processes.png` with the output of `ps -a`, which has the memory of Kokoro. All three passed on x86 and aarch64 on 25 December 2026, before Kokoro opened programs |
 | `cargo xtask open-check --arch aarch64` | Two boots of one disposable disk. They type the commands of [the install guide](users/applications/install-apps.md) that install and replace an app, for everybody and for the user alone, and the one that removes it for everybody. They also cover `open` with a choice between two apps, an older home, what `open`, `tell` and `security` refuse, and a lock during a permission question. Repeat with `x86_64` |
 | `cargo xtask desktop --login --headless` | Authentication, real shell, two users, five text logins, console link, reboot and restore |
 | `cargo xtask desktop --terminal --headless` | Terminal internals, shell jobs, borrowing, C and Rust lifecycle traces |

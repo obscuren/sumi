@@ -109,6 +109,10 @@ pub struct View {
     pub(crate) large: bool,
     /// Without a box, see [`quiet`](Self::quiet).
     pub(crate) quiet: bool,
+    /// What stands at the end of a [`Match`].
+    pub(crate) beside: Option<String>,
+    /// See [`selected_anew`](Self::selected_anew).
+    pub(crate) select: u64,
     pub(crate) ground: Option<Ground>,
     pub(crate) tone: Tone,
     pub(crate) least: (u32, u32),
@@ -189,6 +193,8 @@ impl View {
             spans: None,
             large: false,
             quiet: false,
+            beside: None,
+            select: 0,
             ground: None,
             tone: Tone::Plain,
             least: (0, 0),
@@ -563,6 +569,12 @@ impl View {
     /// ```
     pub fn only_after_seeing(mut self, key: Id, time: Duration) -> Self {
         self.after.push((key, time));
+        self
+    }
+    /// When this is another number than in the last view, all the words in a [`TextEditor`] get selected, so
+    /// that the next letter takes their place, as in a field that somebody comes back to.
+    pub fn selected_anew(mut self, time: u64) -> Self {
+        self.select = time;
         self
     }
     pub fn read_only(mut self, yes: bool) -> Self {
@@ -1105,6 +1117,8 @@ pub struct TextEditor;
 pub struct Button;
 pub struct Drawing;
 pub struct FileTree;
+/// One of the things that the words in a field can mean, see [`Match::new`].
+pub struct Match;
 pub struct Tab;
 #[allow(clippy::new_ret_no_self)]
 impl Text {
@@ -1254,6 +1268,53 @@ impl Button {
         let mut v = View::new(Kind::Button);
         v.click = Some(Box::new(action));
         v.label(label)
+    }
+}
+#[allow(clippy::new_ret_no_self)]
+impl Match {
+    /// A row for a list below or above a [`TextEditor`]: `name` at the start, and at the end `beside`, which
+    /// says what that is. The name can come from outside. It is cut if there is no room for both, so it
+    /// never hides the other.
+    ///
+    /// The keys stay in the field. The `marked` one is the one that Return there is for, so let the arrows
+    /// move that in the field's [`on_key`](View::on_key). A click does `press`. Give each row the
+    /// [`key`](View::key) of what it stands for: then a click is for the one that the person saw, also if
+    /// the list has just changed.
+    ///
+    /// ```
+    /// use kami::{keys, prelude::*};
+    ///
+    /// let (words, marked) = (State::new(String::new()), State::new(0u64));
+    /// let now = marked.clone();
+    /// let mut scene = Scene::new(move |_| {
+    ///     let next = now.clone();
+    ///     let field = TextEditor::new(words.binding())
+    ///         .label("Find")
+    ///         .autofocus(true)
+    ///         .on_key(move |key, _, _| {
+    ///             let down = key == keys::DOWN;
+    ///             if down {
+    ///                 next.set((next.get() + 1) % 2)
+    ///             }
+    ///             down
+    ///         });
+    ///     let row = |at, name| Match::new(name, "App", now.get() == at, || ()).key(at + 1);
+    ///     Column::new((field, row(0, "Edit"), row(1, "Terminal")))
+    /// });
+    /// scene.update(300, 200, 1)?;
+    /// scene.key(keys::DOWN, 0, false);
+    /// assert_eq!(marked.get(), 1);
+    /// # Ok::<(), kami::Error>(())
+    /// ```
+    pub fn new(
+        name: impl Into<String>,
+        beside: impl Into<String>,
+        marked: bool,
+        press: impl Fn() + 'static,
+    ) -> View {
+        let mut v = Button::new(name, press).pressed(marked);
+        v.beside = Some(beside.into());
+        v
     }
 }
 #[allow(clippy::new_ret_no_self)]

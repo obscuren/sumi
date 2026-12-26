@@ -350,12 +350,13 @@ impl Tree {
     pub fn takes_focus(&self, id: Id) -> bool {
         self.nodes[&id].focusable() || self.is_selectable(id)
     }
-    /// Whether Tab stops here. A label is no stop, as the arrows go to it from its field. At a text it
+    /// Whether Tab stops here. A label is no stop, as the arrows go to it from its field, and a row beside
+    /// a field is none, as the keys stay there. At a text it
     /// does only if that is longer than its view. All of another one is there to be read, and a form of
     /// many would take too many keys.
     pub(super) fn is_stop(&self, id: Id) -> bool {
         let n = &self.nodes[&id];
-        n.focusable() && n.kind != Kind::Chip
+        n.focusable() && n.kind != Kind::Chip && n.beside.is_none()
             || n.rect.w > 0 && self.is_selectable(id) && {
                 let lines = self.flow(id, n.rect.w).len() as u64;
                 lines * u64::from(n.line_height) > self.view_around(id).into()

@@ -10,6 +10,7 @@ order: 35
 sources:
   - user-std/kami/src/runtime/background.rs
   - user-std/kami/src/runtime.rs
+  - user-std/kami/src/runtime/line.rs
   - user-std/kami/src/runtime/ticking.rs
   - user-std/appd/src/guest.rs
   - apps/Edit/src/main.rs
@@ -162,10 +163,44 @@ fn it_counts_only_while_the_job_runs() {
 - **Do not start threads in the work.** The desktop gives an app two, and the UI thread and this one are
   both.
 
+## Hear from a channel of the desktop
+
+This is only for a program that is part of the desktop, such as Kokoro. `appd` gives a few of them a channel with a name at their start.
+An ordinary app gets none. `App::line` takes it, and the loop of Kami waits for it, so you need no thread:
+
+```rust
+use kami::prelude::*;
+
+fn app(heard: State<Vec<Vec<u8>>>, gone: State<bool>) -> App {
+    let mut app = App::new("Apps");
+    let line = app.line("programs");
+    line.on_message(move |message| match message {
+        Some(message) => heard.update(|all| all.push(message.to_vec())),
+        None => gone.set(true),
+    });
+    app.window("Apps", move |_| {
+        let line = line.clone();
+        Button::new("Read again", move || {
+            line.send(b"again");
+        })
+    })
+}
+```
+
+- **Each message comes once, in order,** on the UI thread. So keep the handler short.
+- **`None` is the end.** The other end is gone, somebody else spoke there, or your program never had the
+  channel. It comes once, and nothing after it.
+- **`send` says whether the message is on its way.** `false` is that there is no channel, or no room now. A
+  message has at most 64 KiB.
+- An app has one line. A later call of `line` takes the place of the first.
+- Kami reads nothing in a message. Take it for what it is, bytes from another program.
+
 ## What has been tried
 
+
 Host tests run the work in real threads, with a copy of the loop that has no window. They hold the
-order, the end, the waiting and the close. For `on_tick` a host test holds how long the loop waits
+order, the end, the waiting and the close. Host tests of `App::line` hold its order and its end, with a
+channel that they play themselves. For `on_tick` a host test holds how long the loop waits
 (`the_loop_waits_as_long_as_the_app_says`). In a guest `kokoro-check` runs `on_tick`, and
 `Background::pieces` with a single piece, the list of models for Kokoro. Work that hands over several
 pieces has not been shown there yet. [Sumi Edit](../../../apps/Edit/README.md) uses `Background::new` to open and save.

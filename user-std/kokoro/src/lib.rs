@@ -85,6 +85,7 @@
 //! Nothing here is logged or kept on a disk, and `Debug` shows no word of a window, a question or an
 //! answer.
 
+mod apps;
 mod panel;
 mod shown;
 mod state;

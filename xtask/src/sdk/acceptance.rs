@@ -138,6 +138,26 @@ pub(crate) fn signed_in(
     capture: &Path,
     large: bool,
 ) -> Vec<qemu::Step<'_>> {
+    signed_in_by(
+        memory,
+        "launcher shortcuts registered",
+        look::terminal(capture, large).into(),
+    )
+}
+
+/// The same on a desktop where Kokoro opens the programs. It has taken Super+Enter by then.
+pub(crate) fn signed_in_with_runner(
+    memory: crate::desktop_memory::Memory,
+) -> Vec<qemu::Step<'static>> {
+    let terminal = vec![qemu::Step::Monitor("sendkey meta_l-ret")];
+    signed_in_by(memory, "sheet shortcuts registered", terminal)
+}
+
+fn signed_in_by<'a>(
+    memory: crate::desktop_memory::Memory,
+    ready: &'static str,
+    terminal: Vec<qemu::Step<'a>>,
+) -> Vec<qemu::Step<'a>> {
     use qemu::Step::*;
     let mut steps = boot_checks(memory, crate::gpu::enabled());
     steps.extend([
@@ -154,10 +174,10 @@ pub(crate) fn signed_in(
         },
         Await {
             tag: "windowd",
-            text: "launcher shortcuts registered",
+            text: ready,
         },
     ]);
-    steps.extend(look::terminal(capture, large));
+    steps.extend(terminal);
     steps.extend([
         Await {
             tag: "windowd",
@@ -272,7 +292,7 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
     ENABLED
         .set(())
         .map_err(|_| "duplicate applications-check")?;
-    let image = image::test_image(root, guest, image::Ramdisk::Graphical)?;
+    let image = image::test_image(root, guest, image::Ramdisk::Graphical)?.with_launcher()?;
     let files = boot_files(root, &format!("apps-{}", std::process::id()), &image)?;
     image::assemble(root, &image, "sumi.boot=graphical", None, &files)?;
     let dir = root.join(files.esp.parent().unwrap());

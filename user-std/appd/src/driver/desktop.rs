@@ -211,9 +211,22 @@ impl Driver {
         until: u64,
     ) -> Result<(), Error> {
         let (local, clipboard) = pair()?;
-        let with = With::Window { clipboard, sheet };
+        let list = if sheet && ready.app().rights.programs {
+            Some(pair()?)
+        } else {
+            None
+        };
+        let (list, programs) = list.unzip();
+        let with = With::Window {
+            clipboard,
+            sheet,
+            programs,
+        };
         let child = self.start_sealed(ready, ticket, with, until)?;
         let d = self.desktop.as_mut().ok_or(Error::Invalid)?;
+        if let Some(list) = list {
+            d.sheet.takes_list(&child, list)?;
+        }
         d.clients
             .attach_application(&child, raw(&self.port), local)?;
         self.children.insert(ticket.instance, child);
@@ -679,13 +692,19 @@ impl Driver {
             let _ = old._lease.release(deadline_after(1_000_000_000));
         }
         if c == Component::Launcher {
-            desktop.clear_pins(true);
             desktop.sheet.rule.launcher_gone();
-            self.launcher = None;
-            // Keep the ticket for settlement but never send its result to a replacement.
-            if let Some((_, serial, _)) = &mut self.program_ticket {
-                *serial = 0;
-            }
+            self.end_list();
+        }
+    }
+    /// Nobody has the list of apps now, or the next one gets it.
+    fn end_list(&mut self) {
+        if let Some(d) = &mut self.desktop {
+            d.clear_pins(true);
+        }
+        self.launcher = None;
+        // Keep the ticket for settlement but never send its result to a replacement.
+        if let Some((_, serial, _)) = &mut self.program_ticket {
+            *serial = 0;
         }
     }
     pub(super) fn login_request(&mut self) -> Result<(), Error> {
@@ -819,6 +838,9 @@ impl Desktop {
     }
     pub(super) fn launcher_shown(&mut self, open: bool) {
         self.sheet.rule.launcher(open);
+    }
+    pub(super) fn kokoro_opened(&mut self) {
+        self.sheet.rule.used();
     }
     pub(super) fn tray_width(&mut self, width: u32) {
         if self.tray_width != width {

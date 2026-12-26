@@ -476,7 +476,9 @@ dependencies = [
  "kami",
  "sumi",
  "sumi-ai",
+ "sumi-exchange",
  "sumi-proto",
+ "sumi-shell",
 ]
 
 [[package]]

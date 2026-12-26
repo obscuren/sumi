@@ -68,6 +68,10 @@ pub mod sheet {
     pub const RUNNER: u32 = 2;
     pub const CONVERSATION: u32 = 3;
     pub const WINDOW: u32 = 4;
+    /// Only to ask for, and never where the sheet is. It closes, but not as a window, and the
+    /// person has started a program in it: what they type next is for that. `windowd` believes
+    /// it once for each Return or click that it gave to the sheet. Else it is `CLOSED`.
+    pub const STARTED: u32 = 5;
     /// Nobody can ask for less height, but for 0.
     pub const LEAST: u32 = 34;
 }
@@ -200,7 +204,7 @@ _=>false
 });
 // TRAY anchors x pixels left of the right edge. y clips that many backing
 // columns from the left for both drawing and input (zero keeps the full tray).
-message!(Role,0x121c,false,0,{generation:u64,role:u8,x:u32,y:u32},v=>v.generation!=0&&((BACKGROUND..=TRAY).contains(&v.role)||v.role==SHEET&&(sheet::CLOSED..=sheet::WINDOW).contains(&v.x)));
+message!(Role,0x121c,false,0,{generation:u64,role:u8,x:u32,y:u32},v=>v.generation!=0&&((BACKGROUND..=TRAY).contains(&v.role)||v.role==SHEET&&(sheet::CLOSED..=sheet::STARTED).contains(&v.x)));
 // Where the sheet is now: after a request of its owner, also one that changed
 // nothing, and after a change by anybody else. Only the newest place is told,
 // so requests that come close together get one between them. There can be less
@@ -277,6 +281,7 @@ mod tests {
             sheet::RUNNER,
             sheet::CONVERSATION,
             sheet::WINDOW,
+            sheet::STARTED,
         ] {
             for y in [0, 60, u32::MAX] {
                 let q = role(SHEET, x, y);
@@ -306,7 +311,7 @@ mod tests {
     #[test]
     fn a_position_that_is_none_is_refused() {
         let mut b = [0; 64];
-        for x in [0, sheet::WINDOW + 1, u32::MAX] {
+        for x in [0, sheet::STARTED + 1, u32::MAX] {
             assert!(role(SHEET, x, 60).encode(&mut b).is_err());
             // And on the way in, whoever wrote it.
             let n = role(OVERLAY, x, 60).encode(&mut b).unwrap();
@@ -321,7 +326,7 @@ mod tests {
         for (generation, position, height) in [
             (0, sheet::RUNNER, 60),
             (7, 0, 0),
-            (7, sheet::WINDOW + 1, 0),
+            (7, sheet::STARTED, 0),
             (7, sheet::RUNNER, 0),
             (7, sheet::CONVERSATION, 0),
             (7, sheet::CLOSED, 60),

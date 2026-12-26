@@ -478,6 +478,7 @@ impl<F: Fn(Id) -> About> Collector<'_, F> {
                 } else {
                     node.states |= when(n.latched, state::CHECKED)
                 }
+                node.value = n.beside.as_ref().map(|text| text.to_string())
             }
             Kind::List | Kind::Menu => {
                 node.rows = Some(n.rows.len() as u64);

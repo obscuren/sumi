@@ -1,6 +1,6 @@
 ---
 title: Let people select and copy text
-description: What a person can select in a Paragraph and in a field, with the mouse and with keys, what a copy gives, when a selection goes away, how a Paragraph shows code, lists and larger letters, and how to put labels in a field.
+description: What a person can select in a Paragraph and in a field, with the mouse and with keys, what a copy gives, when a selection goes away, how a Paragraph shows code, lists and larger letters, how to put labels in a field, and how to offer what its words can mean.
 audience: developers
 subsystem: kami
 topic: text-and-fields
@@ -23,6 +23,7 @@ sources:
   - user-std/kami/src/runtime/secrets.rs
   - user-std/kami/src/runtime/selecting.rs
   - user-std/kami/src/runtime/strip.rs
+  - user-std/kami/tests/looks.rs
   - user-std/kami/examples/keypress.rs
   - user-std/sumi-ui/src/chips.rs
   - user-std/sumi-ui/src/edit.rs
@@ -56,6 +57,7 @@ this.** It has been checked with tests on the host, and not in a guest yet.
 | A text to read, of any length | `Paragraph` | Select and copy it |
 | A text to change, on one line | `TextEditor` | Select, copy, cut, paste and type |
 | Things that go along with such a text | `.chips(...)` on the `TextEditor` | See them as [labels in the field](#put-labels-in-a-field), press them and take them away |
+| Things that its words can mean, such as apps with that name | A `Match` for each, [above or below the `TextEditor`](#offer-what-the-words-can-mean) | Choose one while they type |
 | A secret | `Password` | Type. It takes no paste, and nothing of it can be copied |
 
 So what somebody may want to copy, such as an address or an error, belongs in a `Paragraph`, also if it
@@ -347,6 +349,97 @@ All other keys on a label go to `.on_key(...)` of the field. Return and Space ne
 - `.quiet()` shows a field without a box around it, on a lighter ground. It is for a window that is mostly
   this field. It works with and without labels.
 - `.chips(...)` and `.quiet()` do nothing for any other view.
+
+## Offer what the words can mean
+
+Somebody types `te`, and that can be the Terminal or the Text viewer. Show each of them as a `Match` beside
+the field, and mark the one that Return opens. The person goes on typing all the time:
+
+```rust
+use kami::prelude::*;
+
+const NAMES: [&str; 3] = ["Print Shop", "Text viewer", "Terminal"];
+
+/// `at` counts the rows from the field up. `opened` is what the person chose.
+fn finder(words: State<String>, at: State<usize>, opened: State<Option<usize>>) -> Scene {
+    Scene::new(move |_| {
+        let typed = words.get().to_lowercase();
+        // The best one last, next to the field.
+        let fits = |&n: &usize| !typed.is_empty() && NAMES[n].to_lowercase().contains(&typed);
+        let found: Vec<usize> = (0..NAMES.len()).filter(fits).collect();
+        let marked = found
+            .len()
+            .checked_sub(1)
+            .map(|last| last - at.get().min(last));
+        let rows: Vec<View> = found
+            .iter()
+            .enumerate()
+            .map(|(row, &n)| {
+                let opened = opened.clone();
+                let press = move || opened.set(Some(n));
+                Match::new(NAMES[n], "App", Some(row) == marked, press).key(1 + n as u64)
+            })
+            .collect();
+        let (at, opened) = (at.clone(), opened.clone());
+        let field = TextEditor::new(words.binding())
+            .label("Find an app")
+            .key(100)
+            .autofocus(true)
+            .on_key(move |key, _, _| {
+                match (key, marked) {
+                    (kami::keys::UP, Some(row)) => at.set(found.len() - 1 - row.saturating_sub(1)),
+                    (kami::keys::DOWN, _) => at.set(at.get().saturating_sub(1)),
+                    (kami::keys::RETURN, Some(row)) => opened.set(Some(found[row])),
+                    _ => return false,
+                }
+                true
+            });
+        Column::new((Text::new("").grow(1), Column::new(rows).grow(0), field))
+    })
+}
+
+#[test]
+fn return_is_for_the_marked_row() {
+    let (words, opened) = (State::new(String::new()), State::new(None));
+    let mut scene = finder(words.clone(), State::new(0), opened.clone());
+    scene.update(300, 200, 1).unwrap();
+    scene.commit_text("te");
+    scene.update(300, 200, 1).unwrap();
+    // The keys stay in the field.
+    assert_eq!(scene.focused(), scene.id(100));
+    scene.key(kami::keys::RETURN, 0, false);
+    assert_eq!(opened.get(), Some(2));
+    scene.key(kami::keys::UP, 0, false);
+    scene.update(300, 200, 1).unwrap();
+    scene.key(kami::keys::RETURN, 0, false);
+    assert_eq!(opened.get(), Some(1));
+}
+```
+
+`Match::new` takes four things:
+
+| Part | What it is for |
+| --- | --- |
+| `name` | What the row stands for. It can come from outside |
+| `beside` | What that is, such as `App`, at the end of the row in a weaker colour. If there is no room for both, the name is cut and this stays, so no name can hide it |
+| `marked` | Whether Return in the field is for this row. Mark at most one |
+| `press` | Runs when the person clicks the row |
+
+- **The keys stay in the field.** So your app moves the mark in the field's `.on_key(...)`, and does there what
+  Return is for. Return `true` for these keys.
+- **Give each row the `.key(...)` of what it stands for**, and not its place. Then a click is for the row that the
+  person saw, also if the list has just changed.
+- **Put the best one next to the field.** Above the field it is the last one. So it stays where it is while the
+  others come and go. If the window gets another height for the rows, the field moves too. So do not make it
+  lower while the person types.
+- **What a name says proves nothing.** An app can be called `Ask Kokoro`. Say in `beside` what your app knows of it.
+- **A reader of the window** gets each row as a button, with `beside` as its value.
+
+### Select the old words when the person comes back
+
+A field can keep its words while the window is closed. With `.selected_anew(time)` they get selected each time
+that `time` is another number than in the last view, so the next letter takes their place. Count one up when the person
+comes back. The first view of a field selects nothing by it. It works only for a `TextEditor`.
 
 ## Take a paste of several lines
 

@@ -262,7 +262,7 @@ letter.
 | `Group` | `Column`, `Row`, `MenuBar` | nothing |
 | `Dialog` | `Dialog` | nothing |
 | `Text` | `Text::new`, `Text::status`, `Paragraph::new`, `Paragraph::rich` | nothing |
-| `Button` | `Button`, a menu in a `MenuBar`, a label in a `TextEditor` (`Chip`) and its `×` | focus, press. Of a label without `press` only focus, and of a `×` only press |
+| `Button` | `Button`, a menu in a `MenuBar`, a row of what a search found (`Match`, with what is beside its name as the value), a label in a `TextEditor` (`Chip`) and its `×` | focus, press. Of a label without `press` only focus, and of a `×` only press |
 | `Field` | `TextEditor` | focus |
 | `Secret` | `Password` | focus |
 | `List` | `FileTree` | focus |

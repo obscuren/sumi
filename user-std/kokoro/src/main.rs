@@ -24,9 +24,14 @@ fn main() -> kami::Result<()> {
     let title = guest_check::title();
     #[cfg(feature = "guest-check")]
     let told = Rc::new(guest_check::Told::new(&title));
-    let app = App::new("Kokoro").size(640, 480);
+    let mut app = App::new("Kokoro").size(640, 480);
     let reader = app.reader();
+    // Only the Kokoro that the desktop starts by itself has this one. By it come the apps.
+    let programs = app.line("programs");
     let window = Window::with_sheet(app.sheet(), move |window, act| look(&reader, window, act));
+    let (sends, says) = (programs.clone(), window.clone());
+    let window = window.with_apps(move |message| sends.send(message));
+    programs.on_message(move |message| says.apps_say(message));
     let (events, jobs, ticks, drawn) = (
         window.clone(),
         window.clone(),

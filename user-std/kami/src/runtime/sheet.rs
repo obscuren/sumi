@@ -13,7 +13,7 @@ use {
         Result,
         draw::{Memory, Screen},
     },
-    sumi_proto::window::desktop::sheet::{CLOSED, CONVERSATION, LEAST, RUNNER, WINDOW},
+    sumi_proto::window::desktop::sheet::{CLOSED, CONVERSATION, LEAST, RUNNER, STARTED, WINDOW},
 };
 
 /// Where the window of an app with a [`Sheet`] is.
@@ -59,12 +59,16 @@ struct Inner {
     place: Cell<Place>,
     at: State<At>,
     wish: Cell<Option<Wish>>,
+    /// The person asked for the app, and where the sheet is then is still to be read. `until` as in `Wish`.
+    chosen: Cell<Option<Option<u64>>>,
     runner: Cell<u32>,
     opens: Cell<Option<u32>>,
     /// It was closed, and has not stood still since at the place where it opens.
     opening: Cell<bool>,
     /// The one that the desktop knows of.
     told: Cell<u32>,
+    key: Cell<Key>,
+    terminal: RefCell<Option<Rc<dyn Fn()>>>,
     /// Until when the edge moves at least.
     moves: State<bool>,
     until: Cell<Option<u64>>,
@@ -83,6 +87,8 @@ struct Inner {
 #[derive(Clone, Copy)]
 struct Wish {
     to: At,
+    /// The app says too that the person has started another one from it.
+    started: bool,
     /// How long it is worth it. The time is known at the next turn.
     until: Option<u64>,
     /// The desktop took the request. Its next word is the answer, so it is not made again before that.
@@ -97,6 +103,15 @@ enum Place {
     Closing,
     Drawing,
     Ready,
+}
+/// The key for the sheet.
+#[cfg_attr(not(any(test, target_os = "sumi")), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Key {
+    #[default]
+    Free,
+    Wanted,
+    Bound,
 }
 /// The desktop slides for 0.3 seconds, and says where to only at the start.
 #[cfg(any(test, target_os = "sumi"))]
@@ -127,16 +142,39 @@ impl Sheet {
         if let At::Runner(height) = to {
             self.0.runner.set(height)
         }
-        let asked = |wish: Wish| wish.taken && wish.to == to;
+        let asked = |wish: Wish| wish.taken && wish.to == to && !wish.started;
         if self.0.place.get() != Place::None
             && to != self.at()
             && !self.0.wish.get().is_some_and(asked)
         {
             self.0.wish.set(Some(Wish {
                 to,
+                started: false,
                 until: None,
                 taken: false,
             }))
+        }
+    }
+    /// The person has just started another app from this one, by Return or a click. The sheet closes, and
+    /// what they type from now on waits for the window of that app. As a window it stays where it is. The
+    /// desktop only believes it after such a press here, so call this at once.
+    pub fn started(&self) {
+        if self.0.place.get() != Place::None {
+            let window = self.at() == At::Window;
+            self.0.wish.set(Some(Wish {
+                to: if window { At::Window } else { At::Closed },
+                started: true,
+                until: None,
+                taken: false,
+            }))
+        }
+    }
+    /// From now on Super+Space opens the sheet, and closes it again. Super+Enter calls `terminal`. As
+    /// long as another program has the key, the app asks again. It does nothing without the place.
+    pub fn takes_key(&self, terminal: impl Fn() + 'static) {
+        self.0.terminal.replace(Some(Rc::new(terminal)));
+        if self.0.key.get() == Key::Free {
+            self.0.key.set(Key::Wanted)
         }
     }
     /// How high the runner is to be, now or at the next opening. The person can also pull it down by the
@@ -156,7 +194,8 @@ impl Sheet {
     pub fn has_place(&self) -> bool {
         self.0.place.get() != Place::None
     }
-    /// Called when the place or the height is another one, also if the person moved the edge.
+    /// Called when the place or the height is another one, also if the person moved the edge. The desktop can
+    /// say the same place once more, such as after another height for the closed runner.
     pub fn on_moved(&self, moved: impl Fn(At) + 'static) {
         self.0.moved.replace(Some(Rc::new(moved)));
     }
@@ -196,6 +235,7 @@ impl Sheet {
             // the app lives.
             self.0.wish.set(Some(Wish {
                 to: at,
+                started: false,
                 until: None,
                 taken: false,
             }))
@@ -227,11 +267,33 @@ impl Sheet {
             _ => self.0.opening.set(false),
         }
     }
-    /// The person wants to see the app.
+    /// The person wants to see the app, wherever it seems to be. What waits to be read is older than that,
+    /// so [`turn`](Self::turn) opens it once that is read, if it is closed then.
     pub(super) fn asked(&self) {
-        if self.0.place.get() == Place::Ready && self.at() == At::Closed {
+        if self.0.place.get() == Place::Ready {
+            let closes = |wish: &Wish| !wish.taken && wish.to == At::Closed;
+            self.0
+                .wish
+                .set(self.0.wish.get().filter(|its| !closes(its)));
+            self.0.chosen.set(Some(None))
+        }
+    }
+    pub(super) fn terminal(&self) {
+        let terminal = self.0.terminal.borrow().clone();
+        if let Some(terminal) = terminal {
+            terminal()
+        }
+    }
+    fn opens_if_closed(&self, until: Option<u64>) {
+        self.0.chosen.set(None);
+        if self.at() == At::Closed {
             let runner = At::Runner(self.0.runner.get());
-            self.go(self.0.opens.get().map_or(runner, At::Conversation))
+            self.0.wish.set(Some(Wish {
+                to: self.0.opens.get().map_or(runner, At::Conversation),
+                started: false,
+                until,
+                taken: false,
+            }))
         }
     }
 }
@@ -252,6 +314,21 @@ impl Sheet {
     pub fn asked_for(&self) -> Option<At> {
         self.0.wish.take().map(|wish| wish.to)
     }
+    /// Whether what it asks for says that the person has [started](Self::started) an app from it. Look
+    /// before [`asked_for`](Self::asked_for) takes that.
+    #[must_use]
+    pub fn says_started(&self) -> bool {
+        self.0.wish.get().is_some_and(|wish| wish.started)
+    }
+    /// Whether it wants [the key](Self::takes_key) or has it.
+    #[must_use]
+    pub fn has_key(&self) -> bool {
+        self.0.key.get() != Key::Free
+    }
+    /// The person presses Super+Enter.
+    pub fn terminal_key(&self) {
+        self.terminal()
+    }
     /// What it has said last of the height of its [`runner`](Self::runner).
     #[must_use]
     pub fn runner_height(&self) -> u32 {
@@ -259,7 +336,8 @@ impl Sheet {
     }
     /// The person chooses the app in the launcher.
     pub fn is_chosen(&self) {
-        self.asked()
+        self.asked();
+        self.opens_if_closed(None)
     }
     /// The edge moves here, and goes on moving until [`stands_still`](Self::stands_still).
     pub fn moves_to(&self, at: At) {
@@ -288,8 +366,13 @@ impl Sheet {
         if matches!(place, Place::None | Place::Drawing) {
             return Ok(true);
         }
+        // The desktop gives it only to who has the place.
+        if place == Place::Ready && self.0.key.get() == Key::Wanted && w.sheet_key()? {
+            self.0.key.set(Key::Bound)
+        }
         let old = |wish: &Wish| wish.until.is_some_and(|until| now >= until);
         self.0.wish.set(self.0.wish.get().filter(|its| !old(its)));
+        self.was_chosen(w, now);
         let runner = self.0.runner.get().max(LEAST);
         let wish = self.0.wish.get().filter(|_| place == Place::Ready);
         if wish.is_some_and(|wish| wish.taken) {
@@ -297,6 +380,7 @@ impl Sheet {
             return Ok(true);
         }
         let (position, height) = match wish.map_or(self.at(), |wish| wish.to) {
+            _ if wish.is_some_and(|wish| wish.started) => (STARTED, 0),
             At::Closed => (CLOSED, runner),
             At::Runner(_) => (RUNNER, runner),
             At::Conversation(height) => (CONVERSATION, height.max(LEAST)),
@@ -358,7 +442,8 @@ impl Sheet {
             }
             return NOT_NOW;
         }
-        if memory != Memory::Idle || self.0.wish.get().is_some() {
+        let asks = self.0.wish.get().is_some() || self.0.chosen.get().is_some();
+        if memory != Memory::Idle || asks {
             return NOT_NOW;
         }
         if let Some(until) = self.0.keeps.get().filter(|until| now < *until) {
@@ -386,14 +471,34 @@ impl Sheet {
         if now < ends {
             return ends;
         }
-        self.0.ends.set(Some(now.saturating_add(AGAIN)));
+        let again = now.saturating_add(AGAIN);
+        self.0.ends.set(Some(again));
+        if self.0.wish.get().is_some_and(|wish| wish.started) {
+            // That closes it too, and says whom the next keys are for.
+            return again;
+        }
         self.go(At::Closed);
         0
     }
+    /// An answer that is due says too where the sheet was before the person chose.
+    fn was_chosen(&self, w: &mut impl Screen, now: u64) {
+        let Some(until) = self.0.chosen.get() else {
+            return;
+        };
+        let until = until.unwrap_or(now.saturating_add(PATIENCE));
+        if now >= until {
+            self.0.chosen.set(None)
+        } else if w.sheet_waits() || self.0.wish.get().is_some_and(|wish| wish.taken) {
+            self.0.chosen.set(Some(Some(until)))
+        } else {
+            self.opens_if_closed(Some(until))
+        }
+    }
     /// When to come round to forget a wish.
     pub(super) fn wakes(&self) -> u64 {
-        let wish = self.0.wish.get();
-        wish.and_then(|wish| wish.until).unwrap_or(u64::MAX)
+        let wish = self.0.wish.get().and_then(|wish| wish.until);
+        let chosen = self.0.chosen.get().flatten();
+        wish.into_iter().chain(chosen).min().unwrap_or(u64::MAX)
     }
     /// When the edge stands still, if nothing more is heard of it. The loop has to come round then. What
     /// it has still to read can be a move, so the edge does not stand still before that.
@@ -462,6 +567,9 @@ mod tests {
         /// Too much to do to take the memory.
         busy: bool,
         given_back: u32,
+        /// Another program has the key.
+        taken: bool,
+        keys: u32,
     }
     impl Screen for Desktop {
         fn input_supported(&self) -> bool {
@@ -482,7 +590,8 @@ mod tests {
         fn sheet(&mut self, position: u32, height: u32) -> Result<bool> {
             self.asked.push((position, height));
             if !self.refuses {
-                self.says = Some(self.holds.unwrap_or((position, height)))
+                let closed = (position == STARTED).then_some((CLOSED, 0));
+                self.says = Some(self.holds.or(closed).unwrap_or((position, height)))
             }
             Ok(!self.refuses)
         }
@@ -498,6 +607,10 @@ mod tests {
             if !self.busy {
                 self.memory = Memory::None
             }
+        }
+        fn sheet_key(&mut self) -> Result<bool> {
+            self.keys += 1;
+            Ok(!self.taken)
         }
     }
     /// It has drawn, and waits closed.
@@ -572,6 +685,7 @@ mod tests {
             ..Default::default()
         };
         let sheet = waiting(&mut Desktop::default());
+        // The person chose the app, and no turn has come since. Its first picture is about to follow.
         sheet.asked();
         assert!(!gives(&sheet, &mut w, 0));
         // Refused, and then taken.
@@ -857,6 +971,230 @@ mod tests {
             sheet.turn(&mut w, 2).unwrap();
         }
         assert_eq!((sheet.at(), w.asked.len()), (At::Conversation(222), 2));
+    }
+
+    /// The answer to a new height of the runner is still to be read when the person asks for the app. It
+    /// says only that the sheet is closed, as it was.
+    #[test]
+    fn the_answer_to_a_height_ends_no_opening() {
+        let mut w = Desktop::default();
+        let sheet = waiting(&mut w);
+        sheet.runner(98);
+        assert!(sheet.turn(&mut w, 0).unwrap());
+        w.unread.extend(w.says.take());
+        sheet.asked();
+        for now in 1..4 {
+            comes_round(&sheet, &mut w, now);
+        }
+        assert_eq!(w.asked, [(CLOSED, 98), (RUNNER, 98)]);
+        assert_eq!(sheet.at(), At::Runner(98));
+    }
+
+    /// Kami has not heard yet that it is closed, whoever closed it.
+    #[test]
+    fn closed_and_asked_for_again_at_once_it_opens() {
+        for (opens, to) in [(None, (RUNNER, 65)), (Some(222), (CONVERSATION, 222))] {
+            for by_the_app in [true, false] {
+                let mut w = Desktop::default();
+                let sheet = waiting(&mut w);
+                sheet.event(RUNNER, 65);
+                sheet.opens(opens);
+                if by_the_app {
+                    sheet.go(At::Closed);
+                    sheet.turn(&mut w, 0).unwrap();
+                } else {
+                    w.unread = [(CLOSED, 0)].into()
+                }
+                sheet.asked();
+                for now in 1..5 {
+                    comes_round(&sheet, &mut w, now);
+                }
+                assert_eq!(w.asked.pop(), Some(to), "{by_the_app}");
+                assert_ne!(sheet.at(), At::Closed);
+                // That was for the closing before it. The next one stays.
+                w.asked.clear();
+                w.unread = [(CLOSED, 0)].into();
+                for now in 5..9 {
+                    comes_round(&sheet, &mut w, now);
+                }
+                assert_eq!((w.asked.len(), sheet.at()), (0, At::Closed));
+            }
+        }
+    }
+
+    /// It is open, and only its height is still to be heard. It stays as high as the person made it.
+    #[test]
+    fn asked_for_while_it_is_open_it_stays_as_it_is() {
+        let mut w = Desktop::default();
+        let sheet = waiting(&mut w);
+        sheet.event(CONVERSATION, 222);
+        w.unread = [(CONVERSATION, 300)].into();
+        sheet.asked();
+        for now in 1..5 {
+            comes_round(&sheet, &mut w, now);
+        }
+        assert_eq!((w.asked.len(), sheet.at()), (0, At::Conversation(300)));
+    }
+
+    /// The loop had so much to read that the choice is old by then.
+    #[test]
+    fn a_choice_opens_nothing_after_two_seconds() {
+        let mut w = Desktop::default();
+        let sheet = waiting(&mut w);
+        w.unread = [(CLOSED, 0)].into();
+        sheet.asked();
+        sheet.turn(&mut w, 0).unwrap();
+        assert_eq!(sheet.wakes(), PATIENCE);
+        w.unread.clear();
+        for now in PATIENCE..PATIENCE + 3 {
+            comes_round(&sheet, &mut w, now);
+        }
+        assert_eq!((w.asked.len(), sheet.at()), (0, At::Closed));
+        assert_eq!(sheet.wakes(), u64::MAX);
+    }
+
+    /// The closing of a lock comes after the person asked for it, while the desktop refuses.
+    #[test]
+    fn it_does_not_come_back_after_a_lock() {
+        let mut w = Desktop::default();
+        let sheet = waiting(&mut w);
+        sheet.event(RUNNER, 65);
+        w.unread = [(RUNNER, 70)].into();
+        sheet.asked();
+        w.refuses = true;
+        comes_round(&sheet, &mut w, 1);
+        comes_round(&sheet, &mut w, 2);
+        w.unread = [(CLOSED, 0)].into();
+        comes_round(&sheet, &mut w, 3);
+        (w.refuses, w.asked) = Default::default();
+        for now in 4..7 {
+            comes_round(&sheet, &mut w, now);
+        }
+        assert_eq!((w.asked.len(), sheet.at()), (0, At::Closed));
+    }
+
+    #[test]
+    fn it_says_that_the_person_has_started_an_app() {
+        for refuses in [false, true] {
+            let mut w = Desktop::default();
+            let sheet = waiting(&mut w);
+            sheet.event(RUNNER, 65);
+            sheet.started();
+            w.refuses = refuses;
+            comes_round(&sheet, &mut w, 1);
+            w.refuses = false;
+            for now in 2..5 {
+                comes_round(&sheet, &mut w, now);
+            }
+            assert_eq!(w.asked.len(), 1 + usize::from(refuses));
+            assert!(w.asked.iter().all(|asked| *asked == (STARTED, 0)));
+            assert_eq!(sheet.at(), At::Closed);
+            // It is over, and the runner has the height that the desktop knows.
+            sheet.go(At::Runner(65));
+            sheet.turn(&mut w, 5).unwrap();
+            assert_eq!(w.asked.pop(), Some((RUNNER, 65)));
+        }
+    }
+
+    /// A plain close would send what the person types next to the window from before.
+    #[test]
+    fn a_shortage_of_memory_does_not_replace_what_it_says_of_a_start() {
+        for refuses in [true, false] {
+            let mut w = Desktop {
+                refuses,
+                ..Default::default()
+            };
+            let sheet = waiting(&mut Desktop::default());
+            sheet.event(RUNNER, 65);
+            assert_eq!(lacks(&sheet, &mut w, 0), SHORT);
+            sheet.started();
+            // Refused, or taken and not answered yet, just as the time is over.
+            sheet.turn(&mut w, SHORT).unwrap();
+            assert_eq!(lacks(&sheet, &mut w, SHORT), SHORT + AGAIN);
+            w.refuses = false;
+            for now in 1..4 {
+                comes_round(&sheet, &mut w, SHORT + now);
+            }
+            assert!(w.asked.iter().all(|asked| *asked == (STARTED, 0)));
+            assert_eq!(
+                (w.asked.len(), sheet.at()),
+                (1 + usize::from(refuses), At::Closed)
+            );
+        }
+        // The desktop ignored it. Then the shortage still closes the sheet.
+        let mut w = Desktop {
+            holds: Some((RUNNER, 65)),
+            ..Default::default()
+        };
+        let sheet = waiting(&mut w);
+        sheet.event(RUNNER, 65);
+        lacks(&sheet, &mut w, 0);
+        sheet.started();
+        comes_round(&sheet, &mut w, SHORT);
+        assert_eq!(lacks(&sheet, &mut w, SHORT), 0);
+        comes_round(&sheet, &mut w, SHORT);
+        assert_eq!(w.asked, [(STARTED, 0), (CLOSED, 65)]);
+    }
+
+    /// The two are not the same request, so the one does not stand for the other.
+    #[test]
+    fn a_close_after_a_start_is_asked_for_too() {
+        let mut w = Desktop::default();
+        let sheet = waiting(&mut w);
+        sheet.event(RUNNER, 65);
+        sheet.started();
+        sheet.turn(&mut w, 0).unwrap();
+        sheet.go(At::Closed);
+        sheet.turn(&mut w, 1).unwrap();
+        assert_eq!(w.asked, [(STARTED, 0), (CLOSED, 65)]);
+        // Of the same kind one is enough.
+        sheet.go(At::Closed);
+        sheet.turn(&mut w, 2).unwrap();
+        assert_eq!(w.asked.len(), 2);
+    }
+
+    #[test]
+    fn as_a_window_it_says_so_and_stays() {
+        let mut w = Desktop::default();
+        let sheet = waiting(&mut w);
+        sheet.event(WINDOW, 0);
+        sheet.started();
+        w.holds = Some((WINDOW, 0));
+        for now in 1..5 {
+            comes_round(&sheet, &mut w, now);
+        }
+        assert_eq!((&*w.asked, sheet.at()), (&[(STARTED, 0)][..], At::Window));
+        // Without a place there is nobody to tell.
+        let sheet = Sheet::default();
+        sheet.started();
+        sheet.turn(&mut w, 6).unwrap();
+        assert_eq!(w.asked.len(), 1);
+    }
+
+    #[test]
+    fn it_asks_for_the_key_until_it_has_it() {
+        let mut w = Desktop::default();
+        let sheet = Sheet::default();
+        let times = Rc::new(Cell::new(0));
+        let count = times.clone();
+        sheet.takes_key(move || count.set(count.get() + 1));
+        sheet.turn(&mut w, 0).unwrap();
+        sheet.takes_place();
+        sheet.turn(&mut w, 0).unwrap();
+        // The desktop gives nobody the key without the place, and that is only there with the picture.
+        assert_eq!(w.keys, 0);
+        sheet.drawn();
+        w.taken = true;
+        for now in 1..4 {
+            sheet.turn(&mut w, now).unwrap();
+        }
+        w.taken = false;
+        for now in 4..7 {
+            sheet.turn(&mut w, now).unwrap();
+        }
+        assert_eq!(w.keys, 4);
+        sheet.terminal();
+        assert_eq!((times.get(), w.keys), (1, 4));
     }
 
     #[test]

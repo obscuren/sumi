@@ -15,6 +15,7 @@ mod state;
 mod tables;
 mod view;
 pub use menu::{Menu, MenuKey, MenuRow};
+pub use runtime::line::Line;
 pub use runtime::sheet::{At, Sheet};
 pub use runtime::{App, Background, CloseReply, Export, Pieces, Reader, WindowRequest};
 pub use state::{Binding, State};
@@ -48,9 +49,9 @@ use table::{Picked, Rows, Sort};
 pub mod prelude {
     pub use crate::{
         App, At, Binding, Button, Checkbox, Chip, Column, Command, Dialog, Direction, DocumentApp,
-        Drawing, Edit, FileTree, Ground, Menu, MenuBar, MenuKey, Paragraph, Password, Progress,
-        Radio, Rich, Row, Scene, Scroll, Split, State, Status, StatusBar, Style, Tab, Table,
-        TableColumn, Text, TextEditor, View,
+        Drawing, Edit, FileTree, Ground, Match, Menu, MenuBar, MenuKey, Paragraph, Password,
+        Progress, Radio, Rich, Row, Scene, Scroll, Split, State, Status, StatusBar, Style, Tab,
+        Table, TableColumn, Text, TextEditor, View,
     };
 }
 #[derive(Debug)]
@@ -140,6 +141,7 @@ impl Controls {
                 .selects(v.point_handler.is_none())
                 .quiet(v.quiet)
                 .arrow(v.quiet && v.bar)
+                .beside(v.beside.as_deref())
                 .hint(&v.hint)
                 .ground(v.ground)
                 .tone(v.tone)
@@ -470,6 +472,12 @@ impl Scene {
             })?;
             controls.give_menus(&tree);
             tree.retain_controls(&self.tree);
+            for (&id, v) in &controls.views {
+                let before = self.controls.views.get(&id);
+                if before.is_some_and(|its| its.select != v.select) {
+                    tree.select_field(id)
+                }
+            }
             for (&id, _) in controls.views.iter().filter(|(_, v)| v.table.is_some()) {
                 tables::show_picked(&mut tree, &self.tree, id)
             }

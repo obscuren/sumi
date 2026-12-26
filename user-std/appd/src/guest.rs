@@ -132,11 +132,17 @@ pub struct Interactive {
     pub placement: Option<appd::checkpoint::Placement>,
     /// The place of the sheet, and not one of an ordinary window.
     pub sheet: bool,
+    /// The list of apps, and the way to open them.
+    pub programs: Option<OwnedHandle>,
 }
 /// What a sealed app gets besides its view.
 pub enum With {
     Shell(Terminal),
-    Window { clipboard: OwnedHandle, sheet: bool },
+    Window {
+        clipboard: OwnedHandle,
+        sheet: bool,
+        programs: Option<OwnedHandle>,
+    },
 }
 impl ChildJob {
     /// The sealed app that this was started from, and with it its rights.
@@ -156,12 +162,18 @@ impl ChildJob {
         let (app, program) = ready.into_parts();
         let (terminal, extras) = match with {
             With::Shell(t) if app.rights.shell => (Some(t), Interactive::default()),
-            With::Window { clipboard, sheet }
-                if !app.rights.shell && (app.rights.sheet || !sheet) =>
+            With::Window {
+                clipboard,
+                sheet,
+                programs,
+            } if !app.rights.shell
+                && (app.rights.sheet || !sheet)
+                && (programs.is_none() || sheet && app.rights.programs) =>
             {
                 let extras = Interactive {
                     clipboard: Some(clipboard),
                     sheet,
+                    programs,
                     ..Default::default()
                 };
                 (None, extras)
@@ -390,6 +402,9 @@ impl ChildJob {
         }
         if let Some(end) = extras.clipboard {
             cmd.handle("clipboard", end);
+        }
+        if let Some(end) = extras.programs {
+            cmd.handle("programs", end);
         }
         if let Some(t) = terminal {
             if let Some(program) = t.shortcut {

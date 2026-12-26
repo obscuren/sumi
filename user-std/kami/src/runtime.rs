@@ -14,9 +14,11 @@ mod describing;
 mod drag;
 #[cfg(any(test, target_os = "sumi"))]
 mod draw;
+pub(crate) mod line;
 #[cfg(any(test, target_os = "sumi"))]
 mod lost;
 pub(crate) mod sheet;
+use line::Line;
 use sheet::Sheet;
 #[cfg(any(test, target_os = "sumi"))]
 mod strip;
@@ -177,6 +179,7 @@ pub struct App {
     window: Option<(String, Scene)>,
     reader: Reader,
     sheet: Sheet,
+    line: Option<(&'static str, Line)>,
 }
 impl App {
     pub fn new(name: impl Into<String>) -> Self {
@@ -195,12 +198,21 @@ impl App {
             window: None,
             reader: Reader::default(),
             sheet: Sheet::default(),
+            line: None,
         }
     }
     /// The place of this app at the top of the desktop, if it has one. See [`Sheet`].
     #[must_use]
     pub fn sheet(&self) -> Sheet {
         self.sheet.clone()
+    }
+    /// The channel with this name that the desktop gave the program at its start. Few programs have one.
+    /// A later call takes the place of this one.
+    #[must_use]
+    pub fn line(&mut self, name: &'static str) -> Line {
+        let line = Line::default();
+        self.line = Some((name, line.clone()));
+        line
     }
     /// Observe lifecycle events on the UI thread before Kami applies
     /// its default action. A later registration replaces the previous one.
@@ -410,12 +422,13 @@ impl App {
                     self.reader,
                     self.tick,
                     self.sheet,
+                    self.line,
                 ),
             )
         }
         #[cfg(not(target_os = "sumi"))]
         {
-            let _ = (title, scene, self.tick, self.sheet);
+            let _ = (title, scene, self.tick, self.sheet, self.line);
             Err(Error::Host)
         }
     }
@@ -1075,6 +1088,7 @@ mod guest {
     const CLIPBOARD: u64 = 3;
     const PICKER: u64 = 4;
     const PUBLISH: u64 = 5;
+    const LINE: u64 = 6;
     type PendingCopy = (
         sumi::lifecycle::activation::Publication,
         Box<dyn FnOnce(bool)>,
@@ -1164,6 +1178,7 @@ mod guest {
         pub(super) reader: Reader,
         move_support: bool,
         pub(super) sheet: Sheet,
+        line: Line,
     }
 
     struct Root {
@@ -1233,6 +1248,11 @@ mod guest {
             for key in closed {
                 self.remove_root(key);
             }
+        }
+
+        pub(super) fn take_line(&mut self, name: &str, line: Line) {
+            line.open(name, self.port(), LINE);
+            self.line = line
         }
 
         fn port(&self) -> Handle {
@@ -1478,7 +1498,8 @@ mod guest {
                         notify(publication.finish().is_ok());
                     }
                 }
-                key if key > PUBLISH && key <= self.extra_key => {
+                LINE => self.line.receive(),
+                key if key > LINE && key <= self.extra_key => {
                     if let Some(r) = self.roots.get_mut(&key) {
                         r.armed = false;
                     }
@@ -1620,7 +1641,7 @@ mod guest {
                         picker: None,
                         export: None,
                         publishing: None,
-                        extra_key: PUBLISH,
+                        extra_key: LINE,
                         roots: Default::default(),
                         move_support: false,
                         clipboard: Clipboard::new(
@@ -1632,6 +1653,7 @@ mod guest {
                         describing: Describing::default(),
                         reader: Reader::default(),
                         sheet: Sheet::default(),
+                        line: Line::default(),
                     };
                     if let Some(desktop) = &broker.clipboard.desktop {
                         // Without it nobody asks, and all else works.
@@ -1690,10 +1712,11 @@ fn run(
         Reader,
         Option<ticking::Tick>,
         Sheet,
+        Option<(&'static str, Line)>,
     ),
 ) -> Result<()> {
     use sumi::lifecycle::{Dispatcher, Event};
-    use sumi_proto::window::{Configure, VISIBLE};
+    use sumi_proto::window::{Configure, VISIBLE, desktop::chooser::TERMINAL};
     use sumi_window::{Event as Wire, Window};
     let (mut broker, mut win, launch) = guest::start(title, size, document, services.0)?;
     if let Some(b) = broker.as_mut() {
@@ -1705,7 +1728,13 @@ fn run(
         if std::env::var_os("SUMI_SHEET").is_some() {
             services.6.takes_place()
         }
-        b.sheet = services.6.clone()
+        b.sheet = services.6.clone();
+    }
+    if let Some((name, line)) = services.7.take() {
+        match broker.as_mut() {
+            Some(b) => b.take_line(name, line),
+            None => line.takes(None),
+        }
     }
     let waits = services.3.is_some() || services.5.is_some();
     let mut direct = if broker.is_none() && waits {
@@ -1914,6 +1943,7 @@ fn run(
                 services.6.event(position, height);
                 redraw = true
             }
+            Ok(Wire::Shortcut(q)) if q.action == TERMINAL => services.6.terminal(),
             Ok(Wire::Close) => app.close(),
             Err(_) => app.lost(),
             _ => (),

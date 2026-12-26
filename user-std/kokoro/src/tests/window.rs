@@ -36,7 +36,7 @@ pub(super) struct Rig {
     /// Every act of a look so far.
     looked: Vec<String>,
     size: (u32, u32),
-    now: Instant,
+    pub now: Instant,
     /// Of the desktop. A [`key`](Rig::key) and a [`click`](Rig::click) come after the person has read
     /// what there is, and the others at once.
     clock: Duration,
@@ -147,6 +147,18 @@ impl Rig {
 
     pub fn asked_for(&self) -> Option<At> {
         self.sheet.asked_for()
+    }
+
+    pub fn says_started(&self) -> bool {
+        self.sheet.says_started()
+    }
+
+    pub fn has_key(&self) -> bool {
+        self.sheet.has_key()
+    }
+
+    pub fn presses_terminal_key(&self) {
+        self.sheet.terminal_key();
     }
 
     /// The height that the runner needs.

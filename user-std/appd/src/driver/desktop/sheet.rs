@@ -1,16 +1,21 @@
 //! Kokoro starts with the desktop, closed, and the launcher stands in for it. What follows from what is
 //! decided in `appd::starter`. Nothing here ends the session, or holds up a login.
+use super::super::programs::Launcher;
 use super::*;
 use appd::starter::{Handover, Starter};
 
 /// `windowd` has closed the connection of the sheet's place.
 pub(super) const SHEET: u64 = ending::KEY - 12;
-const LAUNCHER: usize = Component::Launcher as usize - Component::Panel as usize;
+const PART: usize = Component::Launcher as usize - Component::Panel as usize;
 
 pub(super) struct Sheet {
     pub(super) rule: Handover,
     /// What `windowd` was told last: whether the sheet has to stay shut.
     told: Option<bool>,
+    /// Kokoro's channel for the list of apps, until the launcher has gone.
+    programs: Option<Launcher>,
+    /// It has the list now.
+    lists: bool,
 }
 impl Sheet {
     pub(super) fn new() -> Self {
@@ -18,7 +23,14 @@ impl Sheet {
         Self {
             rule: Handover::new(programs),
             told: None,
+            programs: None,
+            lists: false,
         }
+    }
+    /// Nothing is read from this one before the launcher has gone, so there is never a list of two.
+    pub(super) fn takes_list(&mut self, child: &ChildJob, h: OwnedHandle) -> Result<(), Error> {
+        self.programs = Some(Launcher::new(child.owner, Role::Sheet, h)?);
+        Ok(())
     }
     /// The launcher comes with the desktop, unless Kokoro is to start the programs.
     pub(super) fn at_login(&self, c: Component) -> bool {
@@ -43,15 +55,39 @@ impl Driver {
         self.tell_sheet();
         let Some(d) = &mut self.desktop else { return };
         let wanted = d.sheet.rule.starter() == Starter::Launcher;
-        if wanted && d.parts[LAUNCHER].is_none() {
+        if wanted && d.parts[PART].is_none() {
             // If there is no room for it, the next turn tries again.
             if let Ok(part) = self.start_component(Component::Launcher)
                 && let Some(d) = &mut self.desktop
             {
-                d.parts[LAUNCHER] = Some(part);
+                d.parts[PART] = Some(part);
             }
-        } else if !wanted && d.parts[LAUNCHER].is_some() {
-            self.end_component(Component::Launcher);
+        } else if !wanted {
+            if d.parts[PART].is_some() {
+                self.end_component(Component::Launcher);
+            }
+            self.give_list();
+        }
+    }
+    /// Kokoro starts the programs. It hears nothing of its own first request before this, and then takes
+    /// Super+Space.
+    fn give_list(&mut self) {
+        let Some(d) = &mut self.desktop else { return };
+        if let Some(programs) = d.sheet.programs.take() {
+            // If one is still being opened, `program_reply` does it.
+            let armed = self.program_ticket.is_some() || programs.arm(raw(&self.port)).is_ok();
+            d.sheet.lists = true;
+            if armed {
+                self.launcher = Some(programs);
+            }
+        }
+        // One without its list could open nothing. So it goes, and the launcher comes.
+        if d.sheet.lists
+            && self.launcher.is_none()
+            && self.broker.check_launch().is_ok()
+            && let Some(i) = self.broker.sheet
+        {
+            self.retire(i);
         }
     }
     fn kokoro_runs(&self) -> bool {
@@ -67,6 +103,7 @@ impl Driver {
             if let Some(d) = &mut self.desktop {
                 d.sheet.rule.ended(clock_get());
             }
+            self.sheet_lost_list();
         }
     }
     fn open_sheet(&mut self) -> Result<(), Code> {
@@ -156,14 +193,26 @@ impl Driver {
         {
             self.broker.sheet = None;
             d.sheet.rule.ended(clock_get());
+            self.sheet_lost_list();
         }
     }
-    /// Before the session asks its programs whether it may end.
+    /// What the bar showed of it goes too. The launcher says its own.
+    fn sheet_lost_list(&mut self) {
+        let Some(d) = &mut self.desktop else { return };
+        d.sheet.programs = None;
+        if std::mem::take(&mut d.sheet.lists) {
+            self.end_list();
+        }
+    }
+    /// Before the session asks its programs whether it may end. While an app starts, nothing that Kokoro says
+    /// is read, so it is asked then.
     pub(in crate::driver) fn put_sheet_away(&mut self) {
-        if let Some(d) = &mut self.desktop
+        if self.program_ticket.is_none()
+            && let Some(d) = &mut self.desktop
             && d.sheet.rule.put_away()
             && let Some(i) = self.broker.sheet.take()
         {
+            self.sheet_lost_list();
             self.retire(i);
         }
     }

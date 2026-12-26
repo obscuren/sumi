@@ -16,6 +16,7 @@ use sumi_proto::{
     },
 };
 mod slide;
+mod started;
 mod walk;
 const LAUNCHER: u64 = 700;
 const SWITCHER: u64 = 701;
@@ -585,6 +586,29 @@ fn no_key_reaches_the_window_below() {
         s.wait(300);
     }
     assert_eq!((s.heard(), s.failed), (vec![], 1));
+}
+#[test]
+fn how_long_the_first_picture_took_is_told_once() {
+    let mut s = Stage::new();
+    s.draws = false;
+    let pressed = s.now;
+    s.super_space();
+    s.wait(250);
+    assert_eq!(s.w.d.take_sheet_shown(), None);
+    s.draw();
+    s.turn();
+    s.turn();
+    let took = s.w.d.take_sheet_shown().unwrap();
+    assert!((250 * MS..=s.now - pressed).contains(&took), "{took}");
+    s.letters(&[A]);
+    s.turn();
+    assert_eq!(s.w.d.take_sheet_shown(), None);
+    // One that is closed before it draws took no time at all.
+    s.super_space();
+    s.super_space();
+    s.super_space();
+    s.wait(100);
+    assert_eq!(s.w.d.take_sheet_shown(), None);
 }
 /// `windowd` can be behind when it reads the press, as a frame takes half a second on a
 /// large screen without a fast GPU. The first times are those of two boots at 1920x1200.

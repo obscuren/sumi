@@ -11,8 +11,8 @@ use sumi_ai::Place;
 
 use crate::Window;
 use crate::view::{
-    AGAIN, Extra, LABELED, LABELS, NOTICE, PARTS, SHOW, STOP, Seen, Size, TALK, TEXTS, TO, boxes,
-    escapes, goes, input, paragraph, scroll,
+    AGAIN, Extra, LABELED, LABELS, NOTICE, PARTS, ROW, SHOW, STOP, Seen, Size, TALK, TEXTS, TO,
+    boxes, escapes, goes, input, matches, paragraph, scroll,
 };
 use crate::window::{Face, Said};
 
@@ -39,6 +39,8 @@ const ABOVE: u32 = 10;
 const BELOW: u32 = 17;
 const BOX: u32 = 38;
 const LINE: u32 = 33;
+/// Between the apps and the box below them.
+const UNDER_ROWS: u32 = 10;
 /// The lines of labels that the field shows without scrolling.
 const LINES: u32 = 3;
 /// A wider name of a computer gets a line of its own.
@@ -150,9 +152,27 @@ pub(crate) fn panel(window: &Window, env: &kami::Environment) -> View {
     };
     window.laid_out([width, height, size.text, size.mono, size.gap]);
 
-    let to = short(&face, size);
+    // The runner gets as high as the apps need. The person has chosen how high the conversation is.
+    let most = match window.sheet().at() {
+        At::Conversation(_) => {
+            let others = ABOVE + BOX + UNDER_ROWS + BELOW + size.lines(&face.notice);
+            (height.saturating_sub(others) / ROW).saturating_sub(1)
+        }
+        _ => u32::MAX,
+    };
+    let found = window.found(most as usize);
+    let high = |rows: usize| match rows as u32 {
+        0 => 0,
+        rows => rows * ROW + UNDER_ROWS,
+    };
+    let (listed, shown) = (high(found.high), high(found.rows.len()));
+    // Nothing goes along with an app.
+    let asks = !found.opens;
+    let place = short(&face, size);
+    let to = place.clone().filter(|_| asks);
     // The whole name of the place, above the box.
-    let long = (to.is_none() && !face.to.is_empty()).then(|| format!("to {}", face.to));
+    let whole = format!("to {}", face.to);
+    let long = (asks && to.is_none() && !face.to.is_empty()).then(|| whole.clone());
     let stop = size.button("Stop");
     // What the field has at least.
     let name = 18 + 16 + size.button("Kokoro") + gap;
@@ -160,7 +180,10 @@ pub(crate) fn panel(window: &Window, env: &kami::Environment) -> View {
     let field = size
         .width
         .saturating_sub(name + stop + to_wide + size.button("Ask") + 3 * gap);
-    let (labels, lines) = labels(window, &face, size, field);
+    let (labels, lines) = match asks {
+        true => labels(window, &face, size, field),
+        false => (Vec::new(), 1),
+    };
     let few = lines <= LINES;
 
     let mut said = face.notice.to_string();
@@ -168,13 +191,14 @@ pub(crate) fn panel(window: &Window, env: &kami::Environment) -> View {
         said.push_str(" There are too many labels to ask. Take some away.");
     }
     let mut needs = ABOVE + BOX + LINE * (lines.min(LINES) - 1) + BELOW + size.lines(&said);
+    needs += listed;
     needs += long.as_ref().map_or(0, |to| size.lines(to));
     window.sheet().runner(needs);
     let talks = needs - ABOVE + TOP + OVER_BOX + TALK_LEAST;
     window
         .sheet()
         .opens(window.unseen().map(|high| high.max(talks)));
-    let fits = height >= needs;
+    let fits = height >= needs - listed + shown;
 
     let mut seen: Vec<u64> = labels.iter().map(|label| label.key).collect();
     seen.extend((to.is_some() || long.is_some()).then_some(TO));
@@ -188,11 +212,11 @@ pub(crate) fn panel(window: &Window, env: &kami::Environment) -> View {
     // It has its place always, so that nothing moves and Ask is never there.
     let mut behind = vec![Row::new(inside).least(stop, 0).grow(0)];
     behind.extend(match (&to, fits) {
-        (_, false) => Some(Text::new("Make this higher to ask").dim()),
+        (_, false) if asks => Some(Text::new("Make this higher to ask").dim()),
         (Some(to), true) => Some(Text::new(&**to).dim().key(TO)),
-        (None, true) => None,
+        _ => None,
     });
-    let seen = (fits && few).then_some(Seen {
+    let seen = (asks && fits && few).then_some(Seen {
         all: seen,
         tells: LABELED,
     });
@@ -201,7 +225,13 @@ pub(crate) fn panel(window: &Window, env: &kami::Environment) -> View {
         behind,
         ask: size.button("Ask"),
         after: true,
+        opens: found.opens,
+        waits: found.waits,
     };
+    let to = place.as_ref().unwrap_or(&whole);
+    let rows = matches(window, &face, size, &found, seen.as_ref(), to);
+    // The runner is still as low as before in the first picture with apps. They would push the field out.
+    let rows = rows.filter(|_| fits);
     let line = input(window, &face, size, seen, extra);
     let line = line.ground(Ground::Well).least(0, BOX).grow(1);
     let side = || space(SIDE.saturating_sub(gap), 0);
@@ -217,6 +247,9 @@ pub(crate) fn panel(window: &Window, env: &kami::Environment) -> View {
                 talk(window, &face, size)
             });
             all.push(space(0, OVER_BOX.saturating_sub(2 * gap)));
+            // The answer moves once too, and not with each app that goes.
+            let free = listed - shown;
+            all.extend((free > 0).then(|| space(0, free.saturating_sub(gap))));
         }
         _ => all.push(space(0, ABOVE.saturating_sub(gap)).grow(1)),
     }
@@ -225,6 +258,19 @@ pub(crate) fn panel(window: &Window, env: &kami::Environment) -> View {
         all.push(row(notice.only_as_shown(window.notices())));
     }
     all.extend(long.map(|to| row(paragraph(to, window).key(TO))));
+    if let Some(rows) = rows {
+        // As the field is at the lower edge, the room of apps that went is above the others.
+        all.push(
+            Row::new((
+                side(),
+                space(name.saturating_sub(2 * gap), 0),
+                rows.grow(1),
+                side(),
+            ))
+            .grow(0),
+        );
+        all.push(space(0, UNDER_ROWS.saturating_sub(2 * gap)));
+    }
     let line = Row::new((
         side(),
         mark(Color::rgb(env.theme.seal)),

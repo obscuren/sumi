@@ -68,7 +68,10 @@ pub(crate) fn launch(
     timeout: Option<u64>,
     cmdline: &str,
 ) -> Result<ExitCode, String> {
-    let image = image::compile_graphical(root, headless)?;
+    let mut image = image::compile_graphical(root, headless)?;
+    if headless {
+        image = image.with_launcher()?;
+    }
     let name = match (headless, large) {
         (true, false) => "graphical",
         (true, true) => "graphical-hd",

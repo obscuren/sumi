@@ -335,7 +335,7 @@ fn refuse() -> Vec<Step<'static>> {
 }
 
 pub(crate) fn check(root: &Path, guest: Guest) -> Result<(), String> {
-    let mut image = image::test_image(root, guest, image::Ramdisk::Graphical)?;
+    let mut image = image::test_image(root, guest, image::Ramdisk::Graphical)?.with_launcher()?;
     image.use_shipped_policy(root)?;
     let files = boot_files(root, &format!("open-{}", std::process::id()), &image)?;
     image::assemble(root, &image, "sumi.boot=graphical", None, &files)?;

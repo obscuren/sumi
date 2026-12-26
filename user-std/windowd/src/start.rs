@@ -20,6 +20,7 @@
 //! after a sheet that went, or a press that nobody has taken, the window in front has
 //! the keys again.
 use super::*;
+use crate::keys::Press;
 use sumi_proto::{
     ACCESS_DENIED, NOT_FOUND, OK, Stamp, UNAVAILABLE,
     input::KEY,
@@ -43,6 +44,8 @@ pub(super) struct Hold {
     sheet: Option<u64>,
     /// No picture of it since the press has been on the screen yet.
     waits: bool,
+    /// When the person asked for it.
+    since: u64,
     /// Without a sheet: when the window from before has the keys again.
     until: u64,
     /// Until then the press is for whoever binds the key.
@@ -65,6 +68,7 @@ impl Hold {
         Self {
             sheet: None,
             waits: false,
+            since: 0,
             until,
             owed: false,
             before,
@@ -228,6 +232,7 @@ impl Desk {
         self.spaces.want_picture(place);
         hold.sheet = Some(id);
         hold.waits = true;
+        hold.since = now;
         self.controls.hold = Some(hold);
         self.keep_hold();
         self.choose(by(id), now);
@@ -498,11 +503,17 @@ impl Desk {
         };
         if s.in_view && !s.undrawn && s.owner.map(|o| o.root) == hold.sheet {
             hold.waits = false;
+            self.controls.shown_after = Some(s.now.saturating_sub(hold.since));
             if window {
                 // From now on it is a window like the others.
                 self.controls.hold = None;
             }
         }
+    }
+    /// For the log: how long the first picture took, from the key or the hand of the person until it was
+    /// on the screen, in nanoseconds. Each opening is told once.
+    pub fn take_sheet_shown(&mut self) -> Option<u64> {
+        self.controls.shown_after.take()
     }
     /// Its client was let go at `at`.
     pub(super) fn sheet_gone(&mut self, id: u64, at: u64) {
@@ -526,20 +537,26 @@ impl Desk {
         if let Some(hold) = hold.filter(|h| h.sheet == Some(id)) {
             hold.waits = false;
         }
-        self.sheet_moved(id);
+        self.sheet_moved(id, None);
         let s = self.sight();
         self.controls.keys.sheet_gave_up(id, &s);
     }
     /// The sheet went to another position at the wish of its program. As a window
     /// it keeps the keys. Closed it gives them back, as it does by its key: Escape
-    /// is for the program once the sheet shows.
-    pub(super) fn sheet_moved(&mut self, id: u64) {
+    /// is for the program once the sheet shows. `press`: that has started a program there.
+    pub(super) fn sheet_moved(&mut self, id: u64, press: Option<Press>) {
         let position = self.spaces.sheet_position();
         let over = matches!(position, Some(CLOSED | WINDOW));
         let hold = &mut self.controls.hold;
         let hold = hold.take_if(|h| over && h.sheet == Some(id) && !h.waits);
-        if let Some(hold) = hold.filter(|_| position == Some(CLOSED)) {
+        // The window from before does not go above what the person has started.
+        let came = press.is_some_and(|p| p.raises != self.spaces.raises());
+        if let Some(hold) = hold.filter(|_| position == Some(CLOSED) && !came) {
             self.give_back(hold.before);
+        }
+        if let Some(press) = press {
+            let s = self.sight();
+            self.controls.keys.started(press, &s);
         }
     }
     /// The screen is locked, or not any more. The seat says it as well, before

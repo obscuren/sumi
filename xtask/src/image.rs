@@ -1169,7 +1169,7 @@ fn with_file(initrd: &[u8], path: &str, data: &[u8]) -> Result<Vec<u8>, String> 
 }
 
 /// The same without the folder of Kokoro.
-fn without_kokoro(initrd: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn without_kokoro(initrd: &[u8]) -> Result<Vec<u8>, String> {
     changed(initrd, "applications/Kokoro.app", None)
 }
 
@@ -1492,16 +1492,22 @@ impl Image {
         Ok(())
     }
 
-    /// A boot image without Kokoro. Only `starter-check` boots this and the next one.
+    /// For the checks that open programs in the old launcher, which comes if there is no Kokoro. Each of
+    /// them goes to the runner in Task 13b of the assistant's third round, and then this goes.
+    pub(crate) fn with_launcher(mut self) -> Result<Self, String> {
+        self.leave_kokoro_out()?;
+        Ok(self)
+    }
+
+    /// A boot image without Kokoro.
     pub(crate) fn leave_kokoro_out(&mut self) -> Result<(), String> {
         self.initrd = without_kokoro(&self.initrd)?;
         Ok(())
     }
 
-    /// `kokoro` never answers, and `appd` leaves it to Kokoro to start programs.
-    pub(crate) fn use_hanging_kokoro(&mut self, kokoro: &[u8], appd: &[u8]) -> Result<(), String> {
-        let changed = with_file(&self.initrd, KOKORO[0], kokoro)?;
-        self.initrd = with_file(&changed, "bin/appd", appd)?;
+    /// `kokoro` never answers. Only `starter-check` boots this one.
+    pub(crate) fn use_hanging_kokoro(&mut self, kokoro: &[u8]) -> Result<(), String> {
+        self.initrd = with_file(&self.initrd, KOKORO[0], kokoro)?;
         Ok(())
     }
 
@@ -3430,7 +3436,6 @@ mod tests {
             (["fixtures/", "probe.rs"], kokoro),
             (["\"--features\", \"guest", "-check\""], kokoro),
             (["\"guest", "-hang\""], starter),
-            (["\"kokoro", "-starts\""], starter),
         ] {
             let name = name.concat();
             let own: Vec<_> = own.iter().map(|own| xtask.join(own)).collect();

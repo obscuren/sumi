@@ -331,6 +331,14 @@ impl Tree {
             self.mark(self.nodes[&id].clip)
         }
     }
+    /// All of the text in this field, whatever has the focus.
+    pub fn select_field(&mut self, id: Id) {
+        if let Some(n) = self.nodes.get_mut(&id).filter(|n| n.kind == Kind::Field)
+            && n.field.apply(Edit::SelectAll).is_ok()
+        {
+            self.mark(self.nodes[&id].clip)
+        }
+    }
     pub fn edit(&mut self, e: Edit<'_>) -> Result<(), Error> {
         let id = self.focus.ok_or(Error::Inactive)?;
         let n = self.nodes.get_mut(&id).ok_or(Error::Identity)?;

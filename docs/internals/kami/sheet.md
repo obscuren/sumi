@@ -10,6 +10,7 @@ order: 40
 sources:
   - user-std/kami/src/runtime/sheet.rs
   - user-std/kami/src/runtime.rs
+  - user-std/kami/src/runtime/line.rs
   - user-std/kami/src/runtime/draw.rs
   - user-std/kami/src/view.rs
   - user-std/kami/tests/looks.rs
@@ -17,6 +18,8 @@ sources:
   - user-std/sumi-ui/src/paint.rs
   - user-std/sumi-ui/src/layout.rs
   - user-std/kokoro/src/panel.rs
+  - user-std/kokoro/src/apps.rs
+  - user-std/kokoro/src/view.rs
   - user-std/kokoro/src/window.rs
   - user-std/kokoro/src/tests/panel.rs
   - user-std/windowd/src/spaces/sheet.rs
@@ -34,7 +37,7 @@ and D7t, and that of `appd` in D7j.
 **In a guest Kami's side has opened the runner, moved it to a window, and closed that window. It has also gone from the
 runner to the conversation at a question, was closed by its edge, and opened at the height for an unseen answer**
 (`kokoro-check` on x86 and aarch64, 25 December 2026). Not run in a guest yet: a lock while an answer runs, and a
-request while the person holds the edge. A test program that speaks to `windowd` itself has gone
+request while the person holds the edge, and Kokoro as the one that opens apps. A test program that speaks to `windowd` itself has gone
 through the places in a guest.
 
 ## The four places
@@ -63,7 +66,18 @@ is to be. In an app without the place all this is there too: `at` is always `Win
 6. Kami gives the memory of the picture back (`Sheet::gives_back`). At 1280 dots wide and 65 lines high that is 82
    pages, or 328 KiB, and a closed sheet can wait all day.
 
-Then the program waits. If the launcher opens it, Kami asks for the runner.
+Then the program waits. If somebody opens the app, Kami asks for the runner.
+
+## The key and the programs
+
+`sheet.takes_key(terminal)` binds Super+Space for the program. From then on `windowd` opens and closes the sheet by that key
+itself, and calls `terminal` at Super+Enter. Kami asks for the key again at each turn until it has it, as the launcher can still
+have it. Kokoro calls this at the first word on its channel to `appd` for programs (`App::line`), so the key is
+the launcher's until Kokoro can open apps.
+
+When the person has opened another app in the sheet, the program calls `sheet.started()`. The sheet closes, and what the
+person types next is for the window that comes ([D7e](../../invariants.md)). An ordinary window stays open. `windowd`
+believes this only for a Return or a click that it gave to the sheet.
 
 **While the sheet is closed, it has no memory for a picture.** `windowd` keeps a copy of its own, and shows that
 one when the sheet opens. The first new picture after an opening takes new memory. Kami keeps the memory as long as:
@@ -122,6 +136,11 @@ is over, and nothing has moved for the app. Asked again at once, this would go o
 So a request made then is lost. Only the one for `sheet.opens` is made again: once each time that the edge has moved and
 stands still, until the sheet is as high.
 
+**A choice of the app is not lost, and not older than a close.** Somebody can open the app again just after they
+closed the sheet, before Kami has read `CLOSED`. So a choice (`is_chosen` in the tests) only sets a flag. The next turn
+that has read all words of `windowd` makes a request of it, if the sheet is closed then. An answer that is still due
+delays it, and does not end it. After 2 seconds the flag is forgotten.
+
 **What `windowd` has said is read before anything is asked.** An app can be busy for a moment, and the person can close
 the sheet in that time. Asked from the old place, the sheet would open again and take the keys. So just before each
 request, and before the edge counts as standing still, Kami looks whether a word about the sheet is waiting
@@ -138,6 +157,8 @@ would not change that.
 - **No memory at an opening, and nothing on the screen says so.** The sheet closes again after about 2 seconds, and only
   the log says why. A notice would need memory for a picture too. The bar could show one in the picture that it has
   already. That is not built.
+- **A close just after a choice.** If the person closes the sheet after they chose the app and before the next turn, Kami
+  takes the close for the older of the two, and the sheet opens. Super+Space does not have this, as `windowd` handles it alone.
 - **A close at the very moment of a request.** The person can close the sheet after Kami has looked, and before `windowd`
   reads the request. Then the sheet opens again. Kami cannot prevent this, and `windowd` cannot see it: a request
   (`Role`) has the place and the height that are wanted, and nothing of what the program knew. A change of the protocol
@@ -165,10 +186,14 @@ If the person closes the window of a program that has the place, it does not end
 closed. At a log-out the program is asked to end, as every app is, unless nobody has opened it yet. Then `appd`
 ends it.
 
+`windowd` opens the sheet by itself, so `appd` hears of that from the program. Kokoro says it at its first opening, once,
+on its channel for programs (`Menu::Shown`), and says it again until the message is sent. `appd` reads nothing from
+that channel while an app starts, so at a log-out just then Kokoro is asked too.
+
 ## Tests of an app
 
 An app's tests have no desktop. With `kami = { …, features = ["testing"] }` in `[dev-dependencies]` a `Sheet` has the
-calls that play its part: `without_desktop`, `is_chosen`, `moves_to`, `stands_still`, `asked_for` and `runner_height`. A
+calls that play its part: `without_desktop`, `is_chosen`, `moves_to`, `stands_still`, `asked_for`, `runner_height`, `says_started`, `has_key` and `terminal_key`. A
 program is built without them, as one that calls them would not know any more where it is.
 
 ## How a panel looks
@@ -181,6 +206,8 @@ These are for every app, and Kokoro's panel is made of them:
 | `quiet()` | A button without its frame until it is pressed. A `FileTree` without its box, with its rows at the lower end and the chosen one in bold, and a click in it leaves the keys where they are. A `Scroll` whose short content is at the lower end. |
 | `strong()`, `dim()` | Bold, and paler. |
 | `hint(text)` | What a `TextEditor` shows as long as it is empty. |
+| `Match::new(name, beside, marked, press)` | A row of something that a search found: the name, what it is at the right, and the marked one in the colours of a selection. A click leaves the keys in the field. A long name is cut before what is beside it, and that is never cut away. |
+| `selected_anew(number)` | A field selects all its words when the number is another one than before. |
 | `least(width, height)` | The least size. With `grow(0)` in a `Row` this makes a column. |
 
 A quiet list brings its chosen row into view when the app chooses another one. If the person has scrolled away
@@ -203,8 +230,19 @@ before, is [invariant AI6](../../invariants.md), in the panel as in the window. 
   has come to rest does not count, as nobody could read it.
 - **The height for reading is the last one at which the edge stood still.** Those on the way of a drag do not count.
 - **A click on a question leaves the keys in the field**, so the next question can be typed at once.
-- **At closing** the words in the field stay, for the next opening. They are nowhere but in the memory of the
-  program, so they end with it, at a log-out too. A question that Kokoro was still comparing with the windows is
+- **The rows of what the words find** are above the field (`matches` in `view.rs`), as in mockup 23: the question at the
+  top, and the best app next to the field. While an app is marked the labels are not there, and Enter needs no picture first.
+- **The field moves once while the person types.** The panel hangs from the top of the screen, so its field moves when the
+  panel gets another height. The runner gets higher for more rows, at most six, and as a runner it gets lower only when
+  it closes (`Window::found`). So for a question that found an app at its first letter there is empty ground above the
+  field. Mockup 23 differs: its panel gets lower as soon as the words find nothing. Enter on a question gives the panel
+  the height for reading, which can be lower too: from a runner with six rows, 267 dots, it goes to 222, and the
+  field moves up by 45. Until the panel has the height, the picture has the field and no rows, as these would push it out. In a
+  conversation the height is the person's. The rows take their room from the answer, as many as fit, and give
+  it back when the words find nothing.
+- **At closing** words that found an app are over. A question in the field stays, for the next opening, and is
+  selected, so that new letters take its place. It is nowhere but in the memory of the
+  program, so it ends with it, at a log-out too. A question that Kokoro was still comparing with the windows is
   called off. An answer that runs goes on. What the notice said is over, but for one thing: that the model may be
   another one stays until an Enter agrees to it, as with **New conversation**.
 
@@ -223,4 +261,7 @@ in `spaces/sheet.rs` and `sheet_gave_up` in `start.rs`.
 `Sheet::without_desktop`. That the loop calls `rest` and `turn` in this order, before it draws and before it reads the next
 event, is only read from its text. `Window::sheet_waits` is built only for Sumi, and no test has run it: the
 host tests have their own list of waiting words. The same is so for `Window::is_pending`, `Window::has_idle` and
-`Window::is_refused`, which say whether there is memory to give back, and whether it was refused. How long the first picture takes with new memory is not measured.
+`Window::is_refused`, which say whether there is memory to give back, and whether it was refused.
+How long the first picture takes
+with new memory is the number in `sheet shown after` ([the lines of `windowd`](../../desktop.md)). `kokoro-check` holds it
+under 3 seconds. No run has told it yet.

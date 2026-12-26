@@ -15,6 +15,7 @@ use crate::state::Source;
 use crate::{Act, Doing, Goes, Kokoro, Ticket};
 
 mod any_order;
+mod apps;
 mod late;
 mod looking;
 mod news;

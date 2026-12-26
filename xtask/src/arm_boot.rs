@@ -640,6 +640,10 @@ pub fn launch(
     if recovery {
         initrd = image::recovery_module(&initrd)?;
     }
+    if login.is_some() && headless {
+        // As `Image::with_launcher`.
+        initrd = image::without_kokoro(&initrd)?;
+    }
     image::write_initrd(&esp, &initrd)?;
     let io = |e: std::io::Error| e.to_string();
     let boot_args = if login == Some(true) || fude.is_some() {
