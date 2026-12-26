@@ -11,12 +11,17 @@ model = "fake"
 place = "The test server"
 plain_http = true
 
-# The same server, which `llmd` has to ask for the name of its model.
+# The same server, which `llmd` has to ask for the name of its model. The settings are here and not
+# in `fake`, so that the boot sees a request with them and requests without. `llmfake` logs them.
 [model.unnamed]
 kind = "chat-completions"
 address = "http://127.0.0.1:8081/v1"
 place = "The test server"
 plain_http = true
+effort = "low"
+temperature = 0.80
+top_p = 0.95
+top_k = 20
 
 # `tlsfake`'s port with a certificate from an authority that nobody trusts.
 [model.badcert]

@@ -9,6 +9,7 @@
 //! model = "Qwen3.8-27B-MLX-4bit"
 //! place = "My Mac"
 //! plain_http = true
+//! effort = "low"
 //! ```
 //!
 //! - The name (`mac`) is 1 to [`NAME_MAX`] small letters, digits and hyphens.
@@ -20,6 +21,8 @@
 //!   characters that cannot be shown.
 //! - `plain_http` (false unless given) allows an `http` address, and only one that stays on this
 //!   machine: `localhost`, 127.0.0.0/8, or 10.0.2.2, which is QEMU's host.
+//! - `effort`, `temperature`, `top_p` and `top_k` go to the server with every question, and only if
+//!   they are there: [`Settings`]. No client can choose them.
 //!
 //! A model that is listed wrongly is kept with the reason and leaves the others alone. A key that
 //! is not known is an error, so that nobody believes that a password in this file is used, or safe.
@@ -42,6 +45,49 @@ const CHAT_COMPLETIONS: &str = "chat-completions";
 /// The Mac or PC that QEMU runs on, as its guest sees it.
 const QEMU_HOST: Target = Target::Addr([10, 0, 2, 2]);
 
+/// What `effort` can be. There is no `high`: some models know no such word, and stop at it.
+const EFFORTS: [&str; 3] = ["none", "low", "medium"];
+/// The highest `top_k`.
+const TOP_K_MAX: u16 = 1000;
+
+/// What the server is told of how to answer. What is none is not sent, and the server decides.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Settings {
+    /// How hard the model thinks: one of [`EFFORTS`].
+    pub effort: Option<&'static str>,
+    /// 0 to 2.
+    pub temperature: Option<Thousandths>,
+    /// Above 0, up to 1.
+    pub top_p: Option<Thousandths>,
+    /// 1 to [`TOP_K_MAX`].
+    pub top_k: Option<u16>,
+}
+
+/// A number with at most three digits after the point. As a whole number of thousandths it has one
+/// form, however the file writes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Thousandths(u16);
+
+impl Thousandths {
+    /// The number, which prints with these digits and no others: the division gives the `f64` that
+    /// is nearest to them, and the shortest text of that is what is printed.
+    #[must_use]
+    pub fn number(self) -> f64 {
+        f64::from(self.0) / 1000.0
+    }
+
+    /// The number `value`, if it is one of at most `max` and has no more digits.
+    fn read(value: &DeValue, max: u16) -> Option<Thousandths> {
+        let number = match value {
+            DeValue::Float(number) => number.as_str().parse().ok()?,
+            _ => f64::from(whole(value)?),
+        };
+        // What is below 0, too large or no number becomes some `u16` here, which is not equal to it.
+        let near = Thousandths((number * 1000.0).round() as u16);
+        (near.number() == number && near.0 <= max * 1000).then_some(near)
+    }
+}
+
 /// A model that can be asked.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
@@ -57,6 +103,8 @@ pub struct Entry {
     pub place: String,
     /// It runs on this computer.
     pub here: bool,
+    /// What goes along with every question.
+    pub settings: Settings,
 }
 
 /// The administrator's list. An empty one is that of a missing file.
@@ -260,6 +308,7 @@ fn read_entry(name: &str, value: &DeValue, line: &dyn Fn(usize) -> usize) -> Res
     let keys = value.as_table().ok_or("it is not a table of keys")?;
     let (mut kind, mut address, mut model, mut place) = (None, None, None, None);
     let mut plain_http = false;
+    let mut settings = Settings::default();
     for (key, value) in keys {
         let (name, value) = (key.get_ref().as_ref(), value.get_ref());
         let text = match name {
@@ -271,6 +320,10 @@ fn read_entry(name: &str, value: &DeValue, line: &dyn Fn(usize) -> usize) -> Res
                 plain_http = value
                     .as_bool()
                     .ok_or("plain_http is neither true nor false")?;
+                continue;
+            }
+            "effort" | "temperature" | "top_p" | "top_k" => {
+                set(&mut settings, name, value)?;
                 continue;
             }
             _ => {
@@ -329,7 +382,47 @@ fn read_entry(name: &str, value: &DeValue, line: &dyn Fn(usize) -> usize) -> Res
         model: model.map(str::to_owned),
         place,
         here,
+        settings,
     })
+}
+
+/// Takes the `value` of `key` into `settings`. The error says what it can be.
+fn set(settings: &mut Settings, key: &str, value: &DeValue) -> Result<(), &'static str> {
+    match key {
+        "effort" => {
+            let word = value.as_str().unwrap_or_default();
+            let effort = EFFORTS.into_iter().find(|effort| *effort == word);
+            settings.effort = Some(effort.ok_or(
+                "effort can only be none, low or medium. Leave it out for the most thinking.",
+            )?);
+        }
+        "temperature" => {
+            settings.temperature = Some(Thousandths::read(value, 2).ok_or(
+                "temperature can only be a number from 0 to 2, with at most 3 digits after the \
+                 point",
+            )?);
+        }
+        "top_p" => {
+            let top_p = Thousandths::read(value, 1).filter(|top_p| *top_p > Thousandths(0));
+            settings.top_p = Some(top_p.ok_or(
+                "top_p can only be a number above 0 and up to 1, with at most 3 digits after the \
+                 point",
+            )?);
+        }
+        _ => {
+            let top_k = whole(value).filter(|top_k| (1..=TOP_K_MAX).contains(top_k));
+            settings.top_k = Some(top_k.ok_or("top_k can only be a whole number from 1 to 1000")?);
+        }
+    }
+    Ok(())
+}
+
+/// A whole number of the file that is small and not below 0.
+fn whole(value: &DeValue) -> Option<u16> {
+    match value {
+        DeValue::Integer(number) => u16::from_str_radix(number.as_str(), number.radix()).ok(),
+        _ => None,
+    }
 }
 
 /// Whether `host` is this computer. `dnsd` gives `localhost` itself, whatever the network says.
@@ -417,6 +510,7 @@ plain_http = true
             model: Some("Qwen3.8-27B-MLX-4bit".into()),
             place: "My Mac".into(),
             here: false,
+            settings: Settings::default(),
         };
         assert_eq!(list.find("mac"), Found::Good(&mac));
         assert_eq!(list.find(""), Found::Good(&mac));
@@ -676,6 +770,156 @@ plain_http = true
         assert!(!models(&list)[0].default);
     }
 
+    /// A good entry, `m`, with the lines `more`.
+    fn with_settings(more: &str) -> List {
+        List::parse(&format!("{}{more}\n{}", good("m"), good("other"))).unwrap()
+    }
+
+    fn settings(more: &str) -> Settings {
+        match with_settings(more).find("m") {
+            Found::Good(entry) => entry.settings,
+            other => panic!("{more}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn settings_are_read_if_they_are_there() {
+        assert_eq!(settings(""), Settings::default());
+        for effort in ["none", "low", "medium"] {
+            assert_eq!(
+                settings(&format!("effort = \"{effort}\"")),
+                Settings {
+                    effort: Some(effort),
+                    ..Settings::default()
+                }
+            );
+        }
+        // However it is written, a number has one form.
+        for (written, thousandths) in [
+            ("0", 0),
+            ("0.0", 0),
+            ("-0.0", 0),
+            ("0.001", 1),
+            ("0.8", 800),
+            ("0.800", 800),
+            ("8e-1", 800),
+            ("1", 1000),
+            ("+1.0", 1000),
+            ("1.999", 1999),
+            ("2", 2000),
+            ("2.0", 2000),
+        ] {
+            let read = settings(&format!("temperature = {written}"));
+            assert_eq!(
+                read.temperature,
+                Some(Thousandths(thousandths)),
+                "{written}"
+            );
+            assert_eq!((read.effort, read.top_p, read.top_k), (None, None, None));
+        }
+        for (written, thousandths) in [("0.001", 1), ("0.95", 950), ("1", 1000), ("1.0", 1000)] {
+            let read = settings(&format!("top_p = {written}"));
+            assert_eq!(read.top_p, Some(Thousandths(thousandths)), "{written}");
+        }
+        for (written, top_k) in [("1", 1), ("20", 20), ("0x14", 20), ("1_000", 1000)] {
+            let read = settings(&format!("top_k = {written}"));
+            assert_eq!(read.top_k, Some(top_k), "{written}");
+        }
+    }
+
+    #[test]
+    fn a_wrong_setting_refuses_only_its_model() {
+        const EFFORT: &str =
+            "m: effort can only be none, low or medium. Leave it out for the most thinking.";
+        const TEMPERATURE: &str = "m: temperature can only be a number from 0 to 2, with at most 3 \
+                                   digits after the point";
+        const TOP_P: &str = "m: top_p can only be a number above 0 and up to 1, with at most 3 \
+                             digits after the point";
+        const TOP_K: &str = "m: top_k can only be a whole number from 1 to 1000";
+        for (key, told, values) in [
+            (
+                "effort",
+                EFFORT,
+                &[
+                    "\"high\"",
+                    "\"xhigh\"",
+                    "\"\"",
+                    "\"Low\"",
+                    "\" low\"",
+                    "1",
+                    "true",
+                ][..],
+            ),
+            (
+                "temperature",
+                TEMPERATURE,
+                &[
+                    "-0.001",
+                    "-1",
+                    "2.001",
+                    "3",
+                    "0.0001",
+                    "0.8001",
+                    "\"0.8\"",
+                    "true",
+                    "[0.8]",
+                    "nan",
+                    "inf",
+                    "-inf",
+                    "1e400",
+                    "99999999999999999999",
+                ],
+            ),
+            (
+                "top_p",
+                TOP_P,
+                &[
+                    "0", "0.0", "0.0001", "-0.5", "1.001", "2", "\"0.5\"", "nan", "inf",
+                ],
+            ),
+            (
+                "top_k",
+                TOP_K,
+                &[
+                    "0",
+                    "-1",
+                    "1001",
+                    "65537",
+                    "20.0",
+                    "\"20\"",
+                    "false",
+                    "{ a = 1 }",
+                ],
+            ),
+        ] {
+            for value in values {
+                let list = with_settings(&format!("{key} = {value}"));
+                assert_eq!(why(&list, "m"), told, "{key} = {value}");
+                assert_eq!(names(&list), ["other"], "{key} = {value}");
+                // In the list, beside the entry that it is about.
+                let shown = shown(&list);
+                assert_eq!((&*shown.unusable[0].why, shown.trouble), (told, None));
+            }
+        }
+    }
+
+    #[test]
+    fn a_number_prints_as_it_was_written() {
+        for thousandths in 0..=2000 {
+            let whole = format!("{}.{:03}", thousandths / 1000, thousandths % 1000);
+            let short = whole.trim_end_matches('0');
+            // `1.0`, not `1.`
+            let short = if short.ends_with('.') {
+                format!("{short}0")
+            } else {
+                short.into()
+            };
+            let number = settings(&format!("temperature = {whole}")).temperature;
+            let number = serde_json::Value::from(number.unwrap().number());
+            assert_eq!(number.to_string(), short);
+        }
+    }
+
     #[test]
     fn an_unknown_key_is_refused() {
         let list = entry("kind = \"chat-completions\"\napi_key = \"sk-secret\"\n");
@@ -760,7 +1004,8 @@ plain_http = true
     #[test]
     fn damaged_files_are_only_refused() {
         let text = format!(
-            "default = \"m\"\n{}plain_http = false\n{}",
+            "default = \"m\"\n{}plain_http = false\neffort = \"low\"\ntemperature = 0.8\n\
+             top_p = 0.95\ntop_k = 20\n{}",
             good("m"),
             good("n")
         );

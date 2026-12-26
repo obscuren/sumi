@@ -110,6 +110,26 @@ fn each_question_has_its_answer() {
     }
 }
 
+/// The settings of the request are in the log, as they were sent. No other words can come there.
+#[test]
+fn settings_are_logged() {
+    for (settings, logged) in [
+        (r#""top_k":20"#, ", with top_k 20"),
+        (
+            r#""top_p":0.95,"top_k":20,"temperature":0.8,"reasoning_effort":"low""#,
+            ", with reasoning_effort low, temperature 0.8, top_p 0.95, top_k 20",
+        ),
+        (r#""reasoning_effort":"hello","top_p":"0.95","seed":1"#, ""),
+        (r#""temperature":null"#, ""),
+    ] {
+        let body = format!(
+            r#"{{"messages":[{{"role":"user","content":"hello"}}],"stream":true,{settings}}}"#
+        );
+        let (_, line) = exchange(&post(&body));
+        assert_eq!(line, format!("answered hello{logged}"));
+    }
+}
+
 #[test]
 fn a_slow_answer_takes_its_time() {
     let begun = Instant::now();

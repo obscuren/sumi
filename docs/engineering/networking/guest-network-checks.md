@@ -326,7 +326,7 @@ lines. For `n64.out` and `n65.out` the host tests of `llmfake` expect the same a
 | `n49.out` | `hello` under `only net` | `ask: there is no model service here` |
 | `n50.out`, `n51.out` | `silent`, then **Ctrl+C**, then `hello` | The same as `n47.out` and `n48.out` when no more of the answer comes, so only a broken connection can end it |
 | `n52.out` | 200 KiB, piped in from `fetch` | The server refuses it unread, and `ask` says so: `answered 413 Payload Too Large`. The first line of the file ends `, with 204800 bytes of piped text`. |
-| `n53.out` | `hello` to `unnamed`, which has no `model` | The answer. `llmfake` logs `listed its model`: `llmd` asked it for the name |
+| `n53.out` | `hello` to `unnamed`, which has no `model` | The answer. `llmfake` logs `listed its model`: `llmd` asked it for the name. Then it logs `answered hello, with reasoning_effort low, temperature 0.8, top_p 0.95, top_k 20`: the settings of the entry arrived, and `0.80` in the file as `0.8` |
 | `n54.out` | None: `ask -l` | The three usable models in the order of the file, then `plain: plain http is not allowed for this address` |
 | `n55.out`, `n56.out` | `silent one` and `silent other`, both in the background | Both print `wait`, so two answers of one user are open at once |
 | `n57.out` | `hello` | `ask: the model service is busy; try again in a moment`, and exit code 1 |

@@ -31,7 +31,8 @@
 //! shows: `. That is no question of anybody. It goes to the end of `DIR/shown`, and has no number. The log
 //! counts how often Kokoro could not see a window just then.
 //!
-//! It logs no text of a question: its lines are awaited, and none may come from what was asked.
+//! It logs no text of a question: its lines are awaited, and none may come from what was asked. If the
+//! request says how the model is to answer, such as `"top_k": 20`, the line of the answer has that.
 
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Write};
@@ -142,17 +143,19 @@ pub fn kept_in(mut args: impl Iterator<Item = String>) -> Result<Option<PathBuf>
 /// word of the answer. What to log.
 pub fn serve(mut client: TcpStream, keep: Option<&Keep>) -> String {
     let line = match question(&mut client) {
-        Ok(Asked::Known(messages)) => match keep.map_or(Ok(None), |keep| keep.keep(&messages)) {
-            Ok(None) => return answer(&mut client, &messages),
-            Ok(Some(line)) => {
-                answer(&mut client, &messages);
-                return line;
+        Ok(Asked::Known(messages, settings)) => {
+            match keep.map_or(Ok(None), |keep| keep.keep(&messages)) {
+                Ok(None) => return answer(&mut client, &messages) + &settings,
+                Ok(Some(line)) => {
+                    answer(&mut client, &messages);
+                    return line;
+                }
+                Err(e) => {
+                    let _ = refuse(&mut client, "500 Internal Server Error", "not kept");
+                    format!("cannot keep a question: {e}")
+                }
             }
-            Err(e) => {
-                let _ = refuse(&mut client, "500 Internal Server Error", "not kept");
-                format!("cannot keep a question: {e}")
-            }
-        },
+        }
         // Nothing more is read, not even to see the client leave.
         Ok(Asked::TooLong(bytes)) => {
             let _ = refuse(&mut client, "413 Payload Too Large", "too long");
@@ -174,8 +177,8 @@ pub fn serve(mut client: TcpStream, keep: Option<&Keep>) -> String {
 
 /// What a client sent.
 enum Asked {
-    /// The messages, as role and text. The last of the user is not missing.
-    Known(Vec<(String, String)>),
+    /// The messages, as role and text. The last of the user is not missing. Then the [`settings`].
+    Known(Vec<(String, String)>, String),
     /// Which models there are.
     Models,
     /// The length of a question that was not read.
@@ -224,12 +227,33 @@ fn question(client: &mut TcpStream) -> io::Result<Asked> {
     }
     let mut body = vec![0; length];
     client.read_exact(&mut body)?;
-    Ok(messages(&body).map_or(Asked::Bad(BAD, "no question"), Asked::Known))
+    let asked = serde_json::from_slice(&body)
+        .ok()
+        .and_then(|body| Some(Asked::Known(messages(&body)?, settings(&body))));
+    Ok(asked.unwrap_or(Asked::Bad(BAD, "no question")))
+}
+
+/// How the model is to answer, for the log: `, with top_k 20`, or nothing. Only numbers and the words
+/// that `llmd` sends.
+fn settings(body: &Value) -> String {
+    let told: Vec<_> = ["reasoning_effort", "temperature", "top_p", "top_k"]
+        .into_iter()
+        .filter_map(|key| match body.get(key)? {
+            Value::Number(number) => Some(format!("{key} {number}")),
+            Value::String(word) if ["none", "low", "medium"].contains(&word.as_str()) => {
+                Some(format!("{key} {word}"))
+            }
+            _ => None,
+        })
+        .collect();
+    if told.is_empty() {
+        return String::new();
+    }
+    format!(", with {}", told.join(", "))
 }
 
 /// The messages of the request `body`, if the user said something and a stream is asked for.
-fn messages(body: &[u8]) -> Option<Vec<(String, String)>> {
-    let body: Value = serde_json::from_slice(body).ok()?;
+fn messages(body: &Value) -> Option<Vec<(String, String)>> {
     if body.get("stream")? != true {
         return None;
     }

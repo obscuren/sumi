@@ -1228,6 +1228,25 @@ place = "Afar"
         assert_eq!(s.ask_as_told(1, &told), Some(OK));
     }
 
+    /// Another setting is no other server, so whoever was told of the model may ask it. The question
+    /// has what the file says when it is asked, and keeps that.
+    #[test]
+    fn a_question_has_the_settings_of_its_time() {
+        let effort = |effort: &str| {
+            let more = format!("model = \"m\"\neffort = \"{effort}\"");
+            one("https://a.test/v1", &more)
+        };
+        let (mut s, status) =
+            told_before(&one("https://a.test/v1", "model = \"m\""), &effort("low"));
+        assert_eq!(status, Some(OK));
+        s.listed = effort("medium");
+        s.questions.open(2, 2).unwrap();
+        assert_eq!(s.turn(2, Role::User, false, "hi"), Some(OK));
+        assert_eq!(s.ask(2, "m"), Some(OK));
+        let sent = s.work.iter().map(|work| work.entry.settings.effort);
+        assert_eq!(sent.collect::<Vec<_>>(), [Some("low"), Some("medium")]);
+    }
+
     #[test]
     fn a_mark_from_before_a_restart_is_refused() {
         let told = Service::with_turns(&[1]).list(1).remove(0);

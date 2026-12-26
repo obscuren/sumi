@@ -61,6 +61,10 @@ In each `[model.NAME]`:
 | `model` | text | Optional. What the server calls the model, for example the path of its folder. It is sent with each question, and cannot be empty. [Without it](#without-model) the server is asked. |
 | `place` | text | Required. The computer that the model runs on, in words for the person who asks. At most 64 bytes, and only characters that can be seen. |
 | `plain_http` | true or false | Optional, `false` if absent. An `http` address needs `true`. [Only some addresses can be `http`](#plain_http). |
+| `effort` | text | Optional. How hard the model thinks: `none`, `low` or `medium`. [How the model answers](#how-the-model-answers). |
+| `temperature` | number | Optional. 0 to 2, with at most 3 digits after the point. |
+| `top_p` | number | Optional. Above 0 and up to 1, with at most 3 digits after the point. |
+| `top_k` | whole number | Optional. 1 to 1000. |
 
 **There is no key for a password or an API key.** Any other key is an error, so that
 nobody believes that one in this file is used, or safe: everyone can read the file.
@@ -97,6 +101,28 @@ address `plain_http` changes nothing: `https` is used.
 
 `llmd` does not test whether it runs in QEMU.
 
+## How the model answers
+
+`llmd` sends these four with every question to the model, whoever asks. No program can
+choose them or ask for others.
+
+| Key | Sent as |
+| --- | --- |
+| `effort` | `reasoning_effort` |
+| `temperature`, `top_p`, `top_k` | The same name |
+
+A key that is absent is not sent, and the server decides. Without all four a request has
+only `model`, `messages`, `stream` and `max_tokens`.
+
+A number is sent in one form, however the file writes it: `0.80` as `0.8`, and a
+`temperature` or `top_p` of `1` as `1.0`.
+
+There is no `high`. Some models know no such word for the effort and stop at it.
+`reasoning_effort` and `top_k` are not known to every server. One that does not know a key
+can ignore it, or refuse the question.
+
+`ask -l` does not show the values. A changed value counts from the next question on.
+
 ## Shown as this computer
 
 `ask` and `sumi-ai` call a model `this computer` if the host in its address is
@@ -112,7 +138,7 @@ under way is not changed.
 If `place`, `address` or `model` of an entry changes after a person was told where a question
 goes, and before it is sent, `llmd` refuses that question. Only the meaning counts: another order of
 the keys, a comment or a `/` at the end of `address` is no change. Capital letters in the host's name
-are one.
+are one. `effort`, `temperature`, `top_p` and `top_k` are no such change: the server is the same.
 
 - **No file:** there are no models. This is no error.
 - **The file cannot be read as a whole:** there are no models. `ask -l`, and whoever asks
@@ -139,7 +165,7 @@ The whole file:
 
 | Message | Meaning |
 | --- | --- |
-| `the list of models cannot be read at line N` | The file is no TOML from there on. Two entries of one name, or a key that is there twice, give this too. |
+| `the list of models cannot be read at line N` | The file is no TOML from there on. Two entries of one name, or a key that is there twice, give this too. So does a value in a wrong form: a text without quotes (`effort = low`), or a number such as `0,8`, `.8` or `1.`. **No model can be asked then.** |
 | `the list of models has a key that is not known, in line N` | Only `default` and `[model.NAME]` can be at the top |
 | `the list of models: model is not a table` | `model` has a value of its own |
 | `the list of models is longer than 64 KiB` | |
@@ -152,7 +178,7 @@ The default:
 | --- | --- |
 | `the default model, NAME, is not in the list` | There is no `[model.NAME]` |
 | `the default model is not in the list` | The same, and what is there is no possible name |
-| `the list of models: default is not a text` | It has no quotes |
+| `the list of models: default is not a text` | It is something else, such as `1`. A name without quotes is an [error of form](#messages). |
 | `the default model, NAME, cannot be used` | Only from `ask -l`, which has the reason in the line of that entry. `ask` itself gives the reason. |
 | `NAME: WHY` | The default cannot be used and has no room in the list, so its reason stands here. `WHY` is one of the messages of an entry, below. |
 
@@ -172,7 +198,7 @@ An entry. All start with `NAME: `.
 | --- | --- |
 | `KEY is missing` | It is absent or empty |
 | `model is empty` | Leave the line out, or write the server's name of the model |
-| `KEY is not a text` | It has no quotes |
+| `KEY is not a text` | It is something else, such as `1`. A text without quotes is an [error of form](#messages), and stops every model. |
 | `plain_http is neither true nor false` | `true` and `false` have no quotes |
 | `line N has a key that is not known` | |
 | `it is not a table of keys` | |
@@ -184,6 +210,10 @@ An entry. All start with `NAME: `.
 | `an http address needs plain_http = true` | The address may be `http`, but nobody allowed it |
 | `plain http is not allowed for this address` | Use `https` |
 | `only 32 models can be listed` | |
+| `effort can only be none, low or medium. Leave it out for the most thinking.` | Another word, or no text (such as `1`) |
+| `temperature can only be a number from 0 to 2, with at most 3 digits after the point` | Also if the number is in quotes |
+| `top_p can only be a number above 0 and up to 1, with at most 3 digits after the point` | The same |
+| `top_k can only be a whole number from 1 to 1000` | The same, and `20.0` is not whole |
 
 ## Where a file comes from
 
@@ -199,4 +229,6 @@ December 2026 the `fude-net` boot used the test file on x86 and aarch64, with th
 `f0c657ee`: an entry with `model`, one without, an `https` server that nobody trusts, and
 an `http` address that is refused, also in `ask -l`. The file was changed while `llmd` ran, and
 the next request got the new list. The messages about the
-whole file and the default have run on the host only.
+whole file and the default have run on the host only. The four keys of [how the model
+answers](#how-the-model-answers) came later: `unnamed` has them, and on 26 December 2026 the
+`fude-net` boot on aarch64 sent all four. Their refusals have run on the host only.

@@ -411,7 +411,7 @@ const BOX: Step<'static> = Step::Expect {
 ///    its lines and in a silence, frees its place. The awaited line of `llmd`'s shows that, and not
 ///    the answer to the next question: a user has two places. A question that the
 ///    server refuses before it has read it gets the refusal. A model whose name `llmd` first has to
-///    ask for answers like any other.
+///    ask for answers like any other, and the settings of its entry reach the server.
 ///
 ///    `ask` shows that it waits on a terminal only. `ask -c` sends the last question of the terminal
 ///    and its answer along. The file that has them is private, and another terminal has none.
@@ -841,6 +841,13 @@ pub const FUDE: &[Step] = &[
     Step::Await {
         tag: "llmfake",
         text: "llmfake: listed its model",
+    },
+    LIMIT,
+    // The settings of `unnamed` in the disk's list, and no digit more than the file has.
+    Step::Await {
+        tag: "llmfake",
+        text: "llmfake: answered hello, with reasoning_effort low, temperature 0.8, top_p 0.95, \
+               top_k 20",
     },
     // In the file's order.
     Step::Type("ask -l > n54.out 2>&1; echo $? >> n54.out\n"),
@@ -2049,6 +2056,11 @@ mod tests {
                 "n46.out" | "n49.out" => continue,
                 // These ask nothing, are refused, or have not ended.
                 _ if file > "n53.out" && file != "n59.out" => continue,
+                "n53.out" => (
+                    "answered hello, with reasoning_effort low, temperature 0.8, top_p 0.95, \
+                     top_k 20",
+                    "26 bytes, 0 s, whole",
+                ),
                 _ => ("answered hello", "26 bytes, 0 s, whole"),
             };
             if server.is_empty() {
@@ -2085,6 +2097,7 @@ mod tests {
                 || text.contains(" left")
                 || text.ends_with(", cancelled")
                 || text.ends_with("listed its model")
+                || text.ends_with("top_k 20")
                 || ["dispd", "privd"].contains(tag)
                 || i < 2;
             let mut without = log.clone();

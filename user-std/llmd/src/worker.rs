@@ -64,7 +64,7 @@ fn answer(work: Work, wake: &impl Fn()) -> Option<Piece> {
             Err(last) => return Some(last),
         },
     };
-    let mut body = chat::request(&model, &turns);
+    let mut body = chat::request(&model, &entry.settings, &turns);
     // The body has it all again, and stays as long as the answer comes.
     drop(turns);
     body.shrink_to_fit();
@@ -445,6 +445,21 @@ mod tests {
             r#"{"content":"hi","role":"user"}"#,
         ] {
             assert!(sent.contains(part), "{part}: {sent}");
+        }
+    }
+
+    /// Each setting of the entry is in the question, and nothing of one that the entry does not have.
+    #[test]
+    fn the_settings_of_the_entry_are_sent() {
+        const NONE: &str = r#"{"max_tokens":8192,"messages":[{"content":"hi","role":"user"}],"model":"m","stream":true}"#;
+        const ALL: &str = r#"{"max_tokens":8192,"messages":[{"content":"hi","role":"user"}],"model":"m","reasoning_effort":"low","stream":true,"temperature":0.8,"top_k":20,"top_p":0.95}"#;
+        let all = "effort = \"low\"\ntemperature = 0.80\ntop_p = 0.95\ntop_k = 20\n";
+        for (more, body) in [("", NONE), (all, ALL)] {
+            let (address, got) = server(&format!("{OK}data: [DONE]\n\n"));
+            let work = work_for(&address, &format!("model = \"m\"\n{more}"));
+            assert_eq!(last(work), Some(Piece::End { cut_short: false }));
+            let sent = got.recv_timeout(LONG).unwrap();
+            assert_eq!(sent.split_once("\r\n\r\n").unwrap().1, body);
         }
     }
 

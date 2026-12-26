@@ -4,6 +4,7 @@
 //! and the views.
 
 use std::cell::RefCell;
+use std::fs;
 use std::iter;
 use std::net::TcpListener;
 use std::rc::Rc;
@@ -13,6 +14,7 @@ use std::sync::mpsc::{Receiver, channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use llmd::file::ModelsFile;
 use llmd::models::{Found, List};
 use llmd::pipe::Pipe;
 use llmd::questions::{Act, Listed, Questions, Work};
@@ -193,7 +195,8 @@ fn an_earlier_question_goes_along() {
     assert_eq!(line.recv_timeout(LONG).unwrap(), "answered echo");
 }
 
-/// An entry that does not name its model: the server is asked for it, and then the question.
+/// An entry that does not name its model: the server is asked for it, and then the question. The
+/// entry's settings go along with that: `n53.out`.
 #[test]
 fn a_model_without_a_name_is_asked() {
     let (list, line) = server(2);
@@ -209,8 +212,51 @@ fn a_model_without_a_name_is_asked() {
     let (first, then) = (logged(), logged());
     assert_eq!(
         (first.as_str(), then.as_str()),
-        ("listed its model", "answered hello")
+        (
+            "listed its model",
+            "answered hello, with reasoning_effort low, temperature 0.8, top_p 0.95, top_k 20"
+        )
     );
+}
+
+/// The file is changed between two questions, and before the worker of the first has sent it. Each
+/// goes with what the file said when it was asked, and one without settings goes without.
+#[test]
+fn a_changed_file_has_other_settings() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let here = listener.local_addr().unwrap();
+    let path = std::env::temp_dir().join(format!("llmfake-settings-{}.toml", std::process::id()));
+    let mut file = ModelsFile::new(&path);
+    let mut questions = Questions::default();
+    let mut works = Vec::new();
+    for (conn, more) in [(1, "top_k = 5"), (2, "temperature = 1.25"), (3, "")] {
+        let entry = format!(
+            "default = \"m\"\n[model.m]\nkind = \"chat-completions\"\nmodel = \"fake\"\n\
+             address = \"http://{here}/v1\"\nplace = \"Here\"\nplain_http = true\n{more}\n"
+        );
+        // Each is of another length, so the file is seen to have changed.
+        fs::write(&path, entry).unwrap();
+        let (listed, _) = file.now();
+        let user = (conn, conn as u32);
+        let (status, work) = send(&mut questions, &listed, user, "hello", Instant::now());
+        assert_eq!(status, OK);
+        works.extend(work);
+    }
+    fs::remove_file(&path).unwrap();
+    let (log, line) = channel();
+    thread::spawn(move || {
+        for client in listener.incoming().take(3) {
+            log.send(llmfake::serve(client.unwrap(), None)).unwrap();
+        }
+    });
+    for (work, with) in works
+        .into_iter()
+        .zip([", with top_k 5", ", with temperature 1.25", ""])
+    {
+        worker::run(work, || {}, |_| {});
+        let logged = line.recv_timeout(LONG).unwrap();
+        assert_eq!(logged, format!("answered hello{with}"));
+    }
 }
 
 /// The server refuses while the question is still on its way, and closes with most of it unread.

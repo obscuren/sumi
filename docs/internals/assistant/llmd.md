@@ -191,7 +191,8 @@ number, not as a thread.
    for a person.
 3. **`Next` on an empty pipe.** `Questions::next` stores the number of the request and
    returns. The loop goes on to other clients.
-4. **The worker** writes the body (`chat::request`), finds the address, connects, and
+4. **The worker** writes the body (`chat::request`) with the [settings of the
+   entry](#how-the-model-answers), finds the address, connects, and
    sends it. The entry `mac` has a `model` here. Without one the worker [asks the server
    for it](#a-model-without-a-name) first. `sumi_http::post` then writes what the server
    sends into a `Reader`, which finds the pieces in the stream of events and gives each to
@@ -230,6 +231,23 @@ address cannot be used without it.
 - **A restart changes all marks,** as the key is a new one. A client that listed the models before
   it gets `CHANGED`, asks for the list again, and shows the same words once more.
 - **0 is no mark.** A client that has only a place sends it, and is refused.
+
+### How the model answers
+
+An entry can say how hard the model thinks and how it chooses its words (`Settings` in
+`models.rs`). `chat::request` adds what is there to the body, and nothing for what is not. So an
+entry without settings has the same body, byte for byte, as if there were no such keys. That
+matters: a server may refuse a key that it does not know, and one that keeps what it has read of a
+conversation has to read it all again if its beginning changes.
+
+- **No client can choose them.** `Ask` has no field for them. A person who asks has the model as the
+  administrator set it up, in `ask` and in Kokoro alike.
+- **A question keeps its own.** `Work` has a copy of the entry, made when the question is taken. If the
+  file changes while the worker still connects, the question goes with what was there.
+- **They are not in the mark.** They change how the server answers, and not which one it is.
+- **A number is kept as thousandths,** a whole number (`Thousandths`). A `f32` for `0.8` would print as
+  `0.800000011920929`. As thousandths divided by 1000 in `f64` it prints as `0.8`, and `Entry` can still be compared.
+  The price is that a number with more than three digits after the point is refused.
 
 ### A model without a name
 
@@ -409,7 +427,7 @@ with the port and the threads, has no host test. It ran in the `fude-net` boot o
 aarch64 on 24 December 2026, with the code of `f0c657ee`: pieces, two cancels with
 **Ctrl+C**, failures, the lines in the log, a changed place,
 the reason of an entry in the list, and two answers of one user with a third refused. The marks have
-run on the host only.
+run on the host only. `fude-net` also asks a model with all four settings.
 
 **Further reading.**
 

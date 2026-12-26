@@ -6233,6 +6233,9 @@ server have different marks. No mark is logged. What `llmd` cannot see is a chan
 a name that `dnsd` finds at another address, a server that passes questions on, or another model
 in a server that `llmd` has to ask for its model's name.
 
+Only the file sets `effort`, `temperature`, `top_p` and `top_k`, which `llmd` sends with each question:
+no client can, and they are not in the model's mark, as they do not decide where a question goes.
+
 An entry can leave out what the server calls its model. Then `llmd` first asks the same
 server for its list, under the same rules and with no word of the question. The question is
 sent only if the list names exactly one model.

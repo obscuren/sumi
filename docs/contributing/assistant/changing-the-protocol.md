@@ -109,7 +109,9 @@ the crate. The second sends `Turn`, `Ask` and `Next` through `Questions`, the pa
 
 A new key in `/etc/models.toml` belongs in `read_entry` in `models.rs`. Unknown keys are
 refused, so an older `llmd` refuses an entry that has the new one. The reasons for a
-refusal go to everyone who asks: name the key, and never quote its value.
+refusal go to everyone who asks: name the key, and never quote its value. If the key goes to the
+server, an entry without it must have the same request as before, byte for byte
+(`a_request_has_only_the_settings_that_are_there`).
 
 **A key for a paid service is not such a setting.** Everyone can read the file. The
 [design, §4.1](../../superpowers/specs/2026-12-23-assistant-design.md) plans a store of

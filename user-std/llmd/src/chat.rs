@@ -16,6 +16,7 @@ use std::mem;
 use serde_json::{Value, json};
 use sumi_proto::llm::{ANSWER_MAX, PIECE_MAX, Piece, Role};
 
+use crate::models::Settings;
 use crate::why;
 
 /// The most tokens a model is asked to make, thinking included.
@@ -52,9 +53,10 @@ const DONE: &[u8] = b"[DONE]";
 const BYTE_ORDER_MARK: &[u8] = "\u{feff}".as_bytes();
 
 /// The body of the request that asks `model`, as the server calls it, to answer `turns`, oldest
-/// first.
+/// first. Of `settings` it has what is there: some servers refuse a request with a key that they do
+/// not know, `null` too.
 #[must_use]
-pub fn request(model: &str, turns: &[(Role, String)]) -> Vec<u8> {
+pub fn request(model: &str, settings: &Settings, turns: &[(Role, String)]) -> Vec<u8> {
     let messages: Vec<Value> = turns
         .iter()
         .map(|(role, text)| {
@@ -66,12 +68,28 @@ pub fn request(model: &str, turns: &[(Role, String)]) -> Vec<u8> {
             json!({"role": role, "content": text})
         })
         .collect();
-    let body = json!({
+    let mut body = json!({
         "model": model,
         "messages": messages,
         "stream": true,
         "max_tokens": TOKENS_MAX,
     });
+    let Settings {
+        effort,
+        temperature,
+        top_p,
+        top_k,
+    } = *settings;
+    for (key, value) in [
+        ("reasoning_effort", effort.map(Value::from)),
+        ("temperature", temperature.map(|n| n.number().into())),
+        ("top_p", top_p.map(|n| n.number().into())),
+        ("top_k", top_k.map(Value::from)),
+    ] {
+        if let Some(value) = value {
+            body[key] = value;
+        }
+    }
     body.to_string().into_bytes()
 }
 
@@ -389,6 +407,7 @@ mod tests {
     use sumi_proto::llm::WHY_MAX;
 
     use super::*;
+    use crate::models::{Found, List};
 
     const STREAM: &str = concat!(
         ": keep-alive\n\n",
@@ -441,7 +460,7 @@ mod tests {
     #[test]
     fn request_is_a_streaming_chat() {
         let model = "Qwen3.8 \"27B\"";
-        let body = request(model, &[(Role::User, "hi".into())]);
+        let body = request(model, &Settings::default(), &[(Role::User, "hi".into())]);
         assert_eq!(
             serde_json::from_slice::<Value>(&body).unwrap(),
             json!({
@@ -457,7 +476,8 @@ mod tests {
             (Role::User, "é\u{1b}".into()),
             (Role::Assistant, String::new()),
         ];
-        let body: Value = serde_json::from_slice(&request(model, &turns)).unwrap();
+        let body: Value =
+            serde_json::from_slice(&request(model, &Settings::default(), &turns)).unwrap();
         assert_eq!(
             body["messages"],
             json!([
@@ -466,6 +486,43 @@ mod tests {
                 {"role": "assistant", "content": ""},
             ])
         );
+    }
+
+    /// The bytes themselves: a server keeps what it has read of a conversation only if nothing of it
+    /// changes.
+    #[test]
+    fn a_request_has_only_the_settings_that_are_there() {
+        let model = |more: &str| {
+            let list = List::parse(&format!(
+                "[model.m]\nkind = \"chat-completions\"\naddress = \"https://a.test/v1\"\n\
+                 place = \"Office\"\n{more}"
+            ));
+            match list.unwrap().find("m") {
+                Found::Good(entry) => entry.settings,
+                other => panic!("{more}: {other:?}"),
+            }
+        };
+        let turns = [(Role::User, "hi".into())];
+        for (more, effort, rest) in [
+            ("", "", ""),
+            ("effort = \"none\"", r#""reasoning_effort":"none","#, ""),
+            ("temperature = 0", "", r#","temperature":0.0"#),
+            ("top_p = 1", "", r#","top_p":1.0"#),
+            ("top_k = 1000", "", r#","top_k":1000"#),
+            (
+                "top_k = 20\ntop_p = 0.95\ntemperature = 0.8\neffort = \"medium\"",
+                r#""reasoning_effort":"medium","#,
+                r#","temperature":0.8,"top_k":20,"top_p":0.95"#,
+            ),
+        ] {
+            let body = String::from_utf8(request("q", &model(more), &turns)).unwrap();
+            assert_eq!(
+                body,
+                format!(
+                    r#"{{"max_tokens":8192,"messages":[{{"content":"hi","role":"user"}}],"model":"q",{effort}"stream":true{rest}}}"#
+                )
+            );
+        }
     }
 
     #[test]

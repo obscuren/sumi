@@ -83,6 +83,8 @@ then asks at the old one.
 
 The test disk's [`models.toml`](../../../user/testconf/models.toml) names it `fake`, the
 default. `unnamed` is the same server without `model`, so `llmd` has to ask it for the name.
+It also has `effort`, `temperature`, `top_p` and `top_k`. `llmfake` logs them after the answer that
+it gave, as in `answered hello, with top_k 20`. `fake` has none, so that both kinds of request are checked.
 Two more entries are there to be refused: `badcert`, an `https` server with a
 certificate from an unknown authority, and `plain`, an `http` address that is not
 allowed.

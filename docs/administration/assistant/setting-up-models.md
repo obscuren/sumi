@@ -31,6 +31,7 @@ connects to no other.
   QEMU](#add-the-model-server-of-the-computer-that-runs-qemu), also to a disk that you
   have already
 - [Add a server over https](#add-a-server-over-https)
+- [Make a model think less](#make-a-model-think-less)
 - [What leaves this computer](#what-leaves-this-computer)
 - [Take a model out](#take-a-model-out)
 
@@ -203,6 +204,51 @@ Everyone can read it, and `llmd` refuses an entry with a line that it does not k
 All keys and rules are in [the reference of the
 file](../../reference/assistant/models-file.md).
 
+## Make a model think less
+
+Some models think for long before the first word. You can tell the server how the model is
+to answer, with up to four lines in its entry. They hold for everyone who asks it, and no
+program can choose others.
+
+```toml
+[model.mac]
+# … the lines that are there already
+effort = "low"
+```
+
+| Key | Value | What it does |
+| --- | --- | --- |
+| `effort` | `"none"`, `"low"` or `"medium"` | How hard the model thinks. Without the line the server decides, and many models then think the most. |
+| `temperature` | 0 to 2 | How much chance there is in the choice of each word. With 0 it takes the likeliest. |
+| `top_p` | above 0, up to 1 | Leaves out the unlikely words: only the likeliest stay that together have this share. |
+| `top_k` | 1 to 1000, whole | Only so many of the likeliest words stay. |
+
+**Less thinking is faster, and the answer can be less right.** Try it with questions whose
+answers you know. For the other three, take the values that the maker of the model names, or
+leave them out: then the server decides.
+
+**Another server can refuse these lines or ignore them.** Not every one knows all four. If it
+refuses, `ask` says something like `My Mac answered 400 Bad Request`. If it ignores them,
+nothing tells you, but the answers are as slow as before.
+
+**Mind the form.** The word needs quotes: `effort = "low"`. A number has none, and if it has a point,
+there is a digit on both sides: `0.8`, not `.8`, `1.` or `0,8`. No key may be there twice. A mistake in
+the form stops **every** model, not only this one. Everyone who asks then sees `the list of models
+cannot be read at line N`. Correct that line, or go back to the copy that you saved
+[before you changed anything](#before-you-change-anything):
+
+```sh
+sudo cp /etc/models.toml.before /etc/models.toml
+```
+
+After each change, check with `ask -l` and a question. A value in the right form that is not
+allowed makes only this model unusable, and `ask -l` says what the key can be, for example
+`mac: effort can only be none, low or medium. Leave it out for the most thinking.` It does not show
+the values that are good.
+
+**To undo it,** take the lines out again. The next question goes as before. An answer under way
+is not changed.
+
 ## Check that it works
 
 ```sh
@@ -235,6 +281,7 @@ short`, `cancelled` or `failed`.
 | --- | --- | --- |
 | The question, with the text that was piped in | Someone asks a model that is not on this computer | The server in `address`, over `https`, or without encryption to `10.0.2.2` |
 | What the server calls the model, and that `llmd` asks, with its version | With each question | The same |
+| `effort`, `temperature`, `top_p` and `top_k`, if the entry has them | With each question | The same |
 | A request for the list of models, with nothing of the question | Before each question, if the entry has no `model` | The same |
 | The server's name | It is looked up, and sent when the `https` connection starts | Your DNS server, and the server. Others on the way can read it. |
 
