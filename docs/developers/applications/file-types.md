@@ -5,7 +5,7 @@ audience: developers
 subsystem: applications
 topic: file-types
 status: current
-verified_at: "b5f11071fffbee8df3134e4118677a569ee3cae5"
+verified_at: "a86ad1b89e1f5eb39973dd0acbb0d7a7991d3084"
 order: 10
 sources:
   - user-std/sumi-bundle/src/lib.rs
