@@ -1,6 +1,9 @@
 //! What windowd claims about the screen, and until when.
 use super::{
-    owner::{child, click, dialog, in_menu, menu_goes, ms, open_menu, show_at, xit},
+    owner::{
+        child, click, dialog, in_launcher, in_menu, menu_goes, ms, open_menu, show_at, withdraw,
+        xit,
+    },
     *,
 };
 
@@ -352,4 +355,197 @@ fn a_click_from_before_letters_that_waited_does_not_get_the_end_of_their_line() 
     show_at(&mut d, &l, 1090);
     assert_eq!(xit(&mut d, &l, 1100), []);
     assert_eq!(key(&mut d, &l, ms(1900), 0, 6), [(SIDE, 6)]);
+}
+
+/// The person closes the menu, or takes its row that closes the window behind it. That window goes
+/// before the menu does. The next one was not what they saw behind the menu.
+#[test]
+fn a_window_that_goes_before_the_closed_menu_hands_no_keys_on() {
+    for row in [false, true] {
+        let (mut d, l) = desk();
+        bind_launcher(&mut d);
+        publish_bar(&mut d, &l);
+        small(&mut d, &l, SIDE);
+        settle(&mut d);
+        open_menu(&mut d, &l, 0);
+        if row {
+            assert_eq!(key(&mut d, &l, ms(1000), 0, 40), [(50, 40)]);
+            let close = Manage {
+                operation: sumi_proto::window::desktop::CLOSE,
+                ..activate(SIDE)
+            };
+            let rights = budget::grants(Component::Panel);
+            d.manage_by(BAR, &l, rights, 1, &close, Ok(())).unwrap();
+        } else {
+            assert_eq!(key(&mut d, &l, ms(1000), 0, 0x29), []);
+        }
+        for id in [SIDE, 50] {
+            d.clock(ms(1010));
+            d.remove_surface(id);
+            assert!(d.take_kept(ms(1010)).is_none());
+        }
+        assert_eq!(d.keys(), Some(OLD));
+        assert_eq!(xit(&mut d, &l, 1020), [], "{row}");
+        show_at(&mut d, &l, 1300);
+        assert_eq!(key(&mut d, &l, ms(1900), 0, 6), [(OLD, 6)], "{row}");
+    }
+}
+
+/// Return in the menu, and then a frame shows another window in front, which goes at once. The
+/// person has not seen the menu in front since, so it gets nothing.
+#[test]
+fn a_menu_below_a_window_gets_no_key_after_return() {
+    let (mut d, l) = in_menu();
+    let mut pixels = vec![0; (l.stride * l.height) as usize];
+    small(&mut d, &l, SIDE);
+    let frame = d.paint(&l, &mut pixels).unwrap().unwrap();
+    assert_eq!(key(&mut d, &l, ms(1000), 0, 40), [(50, 40)]);
+    d.clock(ms(1010));
+    ack(&mut d, frame, true);
+    d.seen_at(ms(1010));
+    d.remove_surface(SIDE);
+    assert_eq!(d.keys(), Some(50));
+    assert_eq!(key(&mut d, &l, ms(1020), 0, 8), []);
+}
+
+/// The person clicks beside the menu or the launcher and types. windowd reads the first letter
+/// before the click, so the line has begun in what the click closes.
+#[test]
+fn a_click_that_closes_and_is_read_late_leaves_no_end_of_a_line() {
+    let (mut d, l) = in_menu();
+    assert_eq!(key(&mut d, &l, ms(1060), 0, 8), [(50, 8)]);
+    point(&mut d, 600, 400);
+    click(&mut d, &l, 1050, 1055);
+    menu_goes(&mut d, &l, 1070);
+    assert_eq!(xit(&mut d, &l, 1100), []);
+    assert_eq!(key(&mut d, &l, ms(1900), 0, 6), [(OLD, 6)]);
+
+    let (mut d, l) = in_launcher();
+    assert_eq!(key(&mut d, &l, ms(1060), 0, 8), [(LAUNCHER, 8)]);
+    point(&mut d, 5, 5);
+    click(&mut d, &l, 1050, 1055);
+    withdraw(&mut d);
+    assert!(d.take_kept(ms(1070)).is_none());
+    assert_eq!(xit(&mut d, &l, 1100), []);
+    assert_eq!(key(&mut d, &l, ms(1900), 0, 6), [(OLD, 6)]);
+}
+
+/// The first letter waits for the switcher's window, and then windowd reads a click from before it.
+#[test]
+fn a_late_click_that_drops_what_waits_does_not_get_the_end_of_the_line() {
+    let (mut d, l) = desk();
+    small(&mut d, &l, SIDE);
+    show_at(&mut d, &l, 0);
+    tab_at(&mut d, &l, ms(1000));
+    assert_eq!(key(&mut d, &l, ms(1060), 0, 8), []);
+    let place = d.scene.as_ref().unwrap().layers.iter();
+    let place = place.map(|l| l.image).find(|i| i.surface == SIDE).unwrap();
+    let place = place.geometry.content;
+    point(&mut d, place.x + 5, place.y + 5);
+    click(&mut d, &l, 1050, 1055);
+    show_at(&mut d, &l, 1090);
+    assert_eq!(xit(&mut d, &l, 1100), []);
+    assert_eq!(key(&mut d, &l, ms(1900), 0, 6), [(SIDE, 6)]);
+}
+
+/// The person closes the menu, and the dialog behind it goes before the menu does. Its window
+/// reads the same line.
+#[test]
+fn a_dialog_that_goes_behind_a_closed_menu_leaves_the_keys_to_its_window() {
+    let (mut d, l) = desk();
+    bind_launcher(&mut d);
+    publish_bar(&mut d, &l);
+    dialog(&mut d, &l, 60, OLD);
+    settle(&mut d);
+    open_menu(&mut d, &l, 0);
+    assert_eq!(key(&mut d, &l, ms(1000), 0, 0x29), []);
+    for id in [60, 50] {
+        d.clock(ms(1010));
+        d.remove_surface(id);
+        assert!(d.take_kept(ms(1010)).is_none());
+    }
+    assert_eq!(exit(&mut d, &l, ms(1020), 0), exit_in(OLD));
+}
+
+/// The window behind the menu goes before the person closes the menu, and no frame has shown that.
+#[test]
+fn what_is_behind_a_closed_menu_is_what_the_screen_shows() {
+    let (mut d, l) = desk();
+    bind_launcher(&mut d);
+    publish_bar(&mut d, &l);
+    small(&mut d, &l, SIDE);
+    settle(&mut d);
+    open_menu(&mut d, &l, 0);
+    d.clock(ms(990));
+    d.remove_surface(SIDE);
+    assert_eq!(key(&mut d, &l, ms(1000), 0, 0x29), []);
+    d.clock(ms(1010));
+    d.remove_surface(50);
+    assert!(d.take_kept(ms(1010)).is_none());
+    assert_eq!(d.keys(), Some(OLD));
+    assert_eq!(exit(&mut d, &l, ms(1020), 0), []);
+}
+
+/// The same with a button that comes up on the tray, and starts a program.
+#[test]
+fn a_late_start_that_drops_what_waits_does_not_get_the_end_of_the_line() {
+    let (mut d, l) = desk();
+    publish_strip(&mut d, &l, 13, sumi_proto::window::desktop::TRAY);
+    present(&mut d, &l);
+    tab_at(&mut d, &l, ms(900));
+    d.clock(ms(910));
+    answer(&mut d, &l, NEW).unwrap();
+    // No frame has shown the chosen window yet, so the keys wait for it.
+    point(&mut d, 500, l.height - 10);
+    let button = |time, value| {
+        let mut b = batch(1, &[(BUTTON, 1, value)]);
+        b.input.events[0].time_ns = ms(time);
+        b
+    };
+    d.clock(ms(1060));
+    d.seat_input(&l, &button(1000, 1));
+    assert_eq!(key(&mut d, &l, ms(1060), 0, 8), []);
+    d.seat_input(&l, &button(1050, 0));
+    small(&mut d, &l, SIDE);
+    show_at(&mut d, &l, 1090);
+    assert_eq!(d.keys(), Some(SIDE));
+    assert_eq!(xit(&mut d, &l, 1100), []);
+    assert_eq!(key(&mut d, &l, ms(1900), 0, 6), [(SIDE, 6)]);
+}
+
+/// The menu was called and no frame has shown it. What waits for it was typed after the click that
+/// closes it.
+#[test]
+fn a_late_click_beside_an_unseen_menu_does_not_get_the_end_of_the_line() {
+    let (mut d, l) = desk();
+    bind_launcher(&mut d);
+    publish_bar(&mut d, &l);
+    present(&mut d, &l);
+    point(&mut d, 500, l.height - 10);
+    click(&mut d, &l, 1000, 1010);
+    child(&mut d, &l, 50, BAR, sumi_proto::window::POPUP);
+    assert_eq!(key(&mut d, &l, ms(1060), 0, 8), []);
+    point(&mut d, 600, 400);
+    click(&mut d, &l, 1050, 1055);
+    menu_goes(&mut d, &l, 1070);
+    assert_eq!(xit(&mut d, &l, 1100), []);
+    assert_eq!(key(&mut d, &l, ms(1900), 0, 6), [(OLD, 6)]);
+}
+
+/// The line has begun in the window, and the launcher that was called has not come. A late click
+/// in the window ends the launcher and takes nothing from the line.
+#[test]
+fn a_late_click_that_ends_an_unseen_launcher_costs_nothing() {
+    let (mut d, l) = desk();
+    bind_launcher(&mut d);
+    assert_eq!(key(&mut d, &l, ms(1060), 0, 8), [(OLD, 8)]);
+    let call = [(SPACE, 1, SUPER), (SPACE, 0, SUPER)];
+    d.seat_input(&l, &at(1, ms(1070), &call));
+    let place = d.scene.unwrap().layers.top().unwrap().image;
+    assert_eq!(place.surface, OLD);
+    let place = place.geometry.content;
+    point(&mut d, place.x + 5, place.y + 5);
+    click(&mut d, &l, 1050, 1055);
+    assert!(!d.choosing(LAUNCHER));
+    assert_eq!(xit(&mut d, &l, 1100), exit_in(OLD)[1..]);
 }

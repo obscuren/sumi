@@ -36,7 +36,7 @@ enum Do {
     Bar,
     BarActs,
     Hides,
-    /// A click from just before the last press, read after it.
+    /// A click from just before the last press, read after it. Beside the menu, if that is open.
     Older,
     /// Not long enough for a pause.
     Short,
@@ -84,10 +84,11 @@ const MORE: [Do; 12] = [
     Do::LateRow,
 ];
 /// While the menu of the bar is open.
-const IN_MENU: [Do; 14] = [
+const IN_MENU: [Do; 15] = [
     Do::Press,
     Do::Late,
     Do::Click,
+    Do::Older,
     Do::Escape,
     Do::Row,
     Do::Enter,
@@ -141,7 +142,7 @@ enum Fate {
     Given(u64),
     /// And when.
     Lost(u64),
-    /// The person did something else while it was held.
+    /// It was held, and the person did something else after it.
     Forgotten,
 }
 #[derive(Clone, Debug)]
@@ -219,6 +220,10 @@ impl Person {
                 if !there {
                     all.extend(screen());
                 }
+                // The screen can show another one behind it by now.
+                let over = self.seen(at).filter(|f| front(f) == Some(MENU));
+                let behind = |f: &Frame| f.visible.iter().copied().find(|id| *id != MENU);
+                all.extend(over.and_then(behind));
                 all
             }
             Thing::Sheet(n) => {
@@ -257,9 +262,9 @@ impl Person {
                     // that has gone already.
                     let front = self.seen(p.at).and_then(|f| f.front);
                     let gone = front.is_some_and(|o| s.stack.iter().all(|w| w.0 != o.id));
-                    let mut done = self.done.iter().filter(|d| d.at <= p.at);
+                    let done = self.done.iter().rev().filter(|d| d.at <= p.at);
                     let below = gone
-                        && done.any(|d| match d.what {
+                        && done.take(1).any(|d| match d.what {
                             Thing::Window(to) => to == MENU && id == MENU,
                             Thing::Behind(to) => to == id,
                             _ => false,
@@ -410,10 +415,20 @@ impl Stage {
         Sight {
             now: self.now,
             owner: owner.map(Self::owner_of),
+            next: {
+                let mut all = self.stack.iter().rev().map(|w| w.0);
+                all.find(|id| Some(*id) != owner && !self.coming.contains(id))
+                    .map(Self::owner_of)
+            },
             seen,
             in_view: seen && self.frames.iter().all(sees),
             undrawn,
             front: self.shown.as_ref().and_then(|f| f.front),
+            behind: self.shown.as_ref().and_then(|f| {
+                let front = f.front.map(|o| o.id);
+                let mut all = f.visible.iter().copied();
+                all.find(|id| Some(*id) != front).map(Self::owner_of)
+            }),
             front_since: self.front_since,
             shown: self.shown.as_ref().map_or(0, |f| f.number),
             painted: self.painted,
@@ -468,13 +483,18 @@ impl Stage {
     }
     fn choose(&mut self, c: Choice) {
         self.keys.choose(c, self.now, &self.sight());
-        self.forget();
+        self.forget(self.now);
     }
-    /// What was held is for nobody now, and the person knows that.
-    fn forget(&mut self) {
+    /// What was held is for nobody now, and the person knows that. But what they typed after
+    /// their deed was meant for that.
+    fn forget(&mut self, done: u64) {
         if self.keys.waiting() == 0 {
             for i in self.held.drain(..) {
-                self.person.presses[i].fate = Fate::Forgotten;
+                let p = &mut self.person.presses[i];
+                p.fate = match p.at > done {
+                    true => Fate::Lost(self.now),
+                    false => Fate::Forgotten,
+                };
             }
         }
     }
@@ -603,31 +623,24 @@ impl Stage {
             self.coming.clear();
         }
     }
+    /// The window that the person sees behind the menu.
     fn behind(&self) -> Option<u64> {
-        let mut all = self.stack.iter().rev().map(|w| w.0);
-        all.find(|id| *id != MENU && !self.coming.contains(id))
+        let mut all = self.shown.iter().flat_map(|f| f.visible.iter().copied());
+        all.find(|id| *id != MENU)
     }
     /// The person sends the menu away. It goes later, or never.
-    fn leaves(&mut self) {
+    fn leaves(&mut self, at: u64) {
         if let Some(id) = self.behind() {
-            self.did(Thing::Behind(id));
-            self.keys.send_away(MENU, true, self.now, &self.sight());
-            self.forget();
+            self.did_at(Thing::Behind(id), at);
+            self.keys.send_away(MENU, true, at, &self.sight());
+            self.forget(at);
         }
     }
     /// False: nothing would happen.
     fn apply(&mut self, what: Do) -> bool {
         self.now += MS;
         let menu = self.owner() == Some(MENU);
-        let no_menu = [
-            Do::Tab,
-            Do::Space,
-            Do::Start,
-            Do::Bar,
-            Do::Pick,
-            Do::Older,
-            Do::Menu,
-        ];
+        let no_menu = [Do::Tab, Do::Space, Do::Start, Do::Bar, Do::Pick, Do::Menu];
         let in_menu = [Do::Escape, Do::Row, Do::Enter, Do::LateRow];
         if menu && no_menu.contains(&what) || !menu && in_menu.contains(&what) {
             return false;
@@ -668,6 +681,8 @@ impl Stage {
                 self.did(Thing::Window(MENU));
                 self.keys.bar_opened(MENU);
             }
+            // It is no other choice than the one that the switcher answers.
+            Do::Escape if self.keys.awaits_answer() => return false,
             Do::Escape => {
                 self.look();
                 let e = ScreenInput {
@@ -686,14 +701,14 @@ impl Stage {
                     fate: Fate::Forgotten,
                     right: false,
                 });
-                self.leaves();
+                self.leaves(self.now);
             }
             Do::Row => {
                 self.look();
                 self.choose(Choice::Click);
                 self.did(Thing::New);
                 self.keys.start(Some(MENU), self.now, &self.sight());
-                self.forget();
+                self.forget(self.now);
             }
             Do::Enter => {
                 self.press(RETURN, self.now);
@@ -710,13 +725,13 @@ impl Stage {
                 self.look();
                 self.did_at(Thing::New, at);
                 self.keys.start(Some(MENU), at, &self.sight());
-                self.forget();
+                self.forget(at);
             }
             Do::Click if menu && self.behind().is_none() => return false,
             Do::Click if menu => {
                 self.look();
                 self.choose(Choice::Click);
-                self.leaves();
+                self.leaves(self.now);
             }
             Do::Click | Do::Pick => {
                 self.look();
@@ -740,11 +755,19 @@ impl Stage {
                     return false;
                 }
                 self.look();
-                let Some(id) = self.other() else { return false };
-                self.raise(id);
-                self.did_at(Thing::Window(id), at);
-                self.keys.choose(Choice::Here, at, &self.sight());
-                self.forget();
+                if menu {
+                    if self.behind().is_none() {
+                        return false;
+                    }
+                    self.keys.choose(Choice::Click, at, &self.sight());
+                    self.leaves(at);
+                } else {
+                    let Some(id) = self.other() else { return false };
+                    self.raise(id);
+                    self.did_at(Thing::Window(id), at);
+                    self.keys.choose(Choice::Here, at, &self.sight());
+                    self.forget(at);
+                }
             }
             Do::Tab => {
                 self.look();
@@ -824,7 +847,7 @@ impl Stage {
                 self.look();
                 self.did(Thing::New);
                 self.keys.start(None, self.now, &self.sight());
-                self.forget();
+                self.forget(self.now);
             }
             Do::Opens => {
                 if self.stack.len() > 5 {
@@ -856,15 +879,6 @@ impl Stage {
                 self.stack.retain(|w| w.0 != id);
                 self.coming.retain(|c| *c != id);
                 self.key.take_if(|k| *k == id);
-                // Then the next one is behind the menu.
-                let behind = self.behind();
-                let done = self.person.done.iter_mut();
-                for d in done.filter(|d| d.what == Thing::Behind(id)) {
-                    match behind {
-                        Some(id) => d.what = Thing::Behind(id),
-                        None => d.over = self.now,
-                    }
-                }
             }
             Do::Bar => {
                 self.look();
@@ -1111,7 +1125,11 @@ fn every_row_of_five_in_a_menu() {
 #[test]
 fn rows_that_were_wrong_once() {
     use Do::*;
-    let rows: [&[Do]; 3] = [
+    let rows: [&[Do]; 4] = [
+        // A program brings the window behind the closed menu forward, and another one shows.
+        &[
+            Click, Opens, Goes, Escape, Opens, Paint, BarActs, Press, Opens, Pause, Show, Press,
+        ],
         // The window above a menu that was closed goes before the menu.
         &[Click, Opens, Paint, Show, Press, Goes, Press],
         // The same long after that.

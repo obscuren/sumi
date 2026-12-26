@@ -7,11 +7,13 @@ const MS: u64 = 1_000_000;
 const NOTHING: Sight = Sight {
     now: 0,
     owner: None,
+    next: None,
     seen: false,
     in_view: false,
     undrawn: false,
     menu: false,
     front: None,
+    behind: None,
     front_since: 0,
     shown: 0,
     painted: 0,

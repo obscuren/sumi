@@ -62,6 +62,8 @@ pub struct Sight {
     pub now: u64,
     /// The window that has the keys on the desk.
     pub owner: Option<Owner>,
+    /// The one that has them if that goes.
+    pub next: Option<Owner>,
     /// The last frame shows it, if not always in front.
     pub seen: bool,
     /// And so do all that are on their way.
@@ -72,6 +74,8 @@ pub struct Sight {
     pub menu: bool,
     /// The window in front in the last frame, as it was when that was painted.
     pub front: Option<Owner>,
+    /// The one below that in the same frame.
+    pub behind: Option<Owner>,
     /// When the display first showed that one in front.
     pub front_since: u64,
     /// The numbers of the last frame that was shown, and of the last one painted.
@@ -296,7 +300,9 @@ pub enum Verdict {
 struct Closed {
     id: u64,
     at: u64,
-    /// What the person saw behind it had come forward by this count of raises.
+    /// The window that the person saw behind it, or the bar brought there.
+    behind: Option<Owner>,
+    /// How often a window had come forward until then, as far as the person saw.
     raises: u64,
 }
 #[cfg_attr(test, derive(Clone))]
@@ -342,9 +348,7 @@ impl Keys {
     pub fn look(&mut self, s: &Sight) {
         let old = std::mem::replace(&mut self.owner, s.owner);
         let same = old.map(|o| o.id) == s.owner.map(|o| o.id);
-        // The window behind it is next, and not one that came forward since.
-        let was_closed =
-            (old.zip(self.closed)).is_some_and(|(o, c)| c.id == o.id && s.raised <= c.raises);
+        let was_closed = old.is_some_and(|o| self.follows(o.id, s));
         let leaves = s.owner.is_some_and(|o| self.leaves(o.id, s.now));
         let ours = same
             || was_closed
@@ -393,7 +397,7 @@ impl Keys {
                         self.settle(since, s);
                     }
                 }
-                Why::Leaving if was_closed && !same && s.owner.is_some() => {
+                Why::Leaving if was_closed => {
                     self.has_or(Why::Unseen, since, s);
                 }
                 _ => {
@@ -422,6 +426,13 @@ impl Keys {
         for due in &mut self.due {
             due.overruled = true;
         }
+    }
+    /// Whether the person closed this one, and the window behind it is next, or another one
+    /// of its program. One that comes forward since is not, also if it was there.
+    fn follows(&self, id: u64, s: &Sight) -> bool {
+        let next = |c: Closed| (s.owner.zip(c.behind)).is_some_and(|(o, b)| o.shares(&b));
+        self.closed
+            .is_some_and(|c| c.id == id && next(c) && s.raised <= c.raises)
     }
     pub fn is_closed(&self, id: u64) -> bool {
         self.closed.is_some_and(|c| c.id == id)
@@ -590,8 +601,9 @@ impl Keys {
             } => {
                 // It starts nothing if the person goes on in the menu. If it does, what
                 // is typed into the menu has no end in another window.
-                let there = from.is_some() && from == menu && e.time_ns >= since;
-                let there = there && self.line != Line::Hole && s.seen;
+                let front = s.front.map(|f| f.id) == menu;
+                let there = from.is_some() && from == menu && front && e.time_ns >= since;
+                let there = there && self.line != Line::Hole;
                 if there && (e.value == 1 || down) {
                     self.line_moves(typed(&e));
                     self.give(&e, menu, s)
@@ -642,8 +654,13 @@ impl Keys {
         Verdict::Give
     }
 
+    /// Whether keys wait that the person typed after what they did at `at`.
+    fn typed_since(&self, at: u64) -> bool {
+        let later = |e: &ScreenInput| typed(e) && e.time_ns > at;
+        matches!(&self.state, State::Waits { queue, .. } if queue.events.iter().any(later))
+    }
     /// The person chose something at `at`, and the desk has done it.
-    pub fn choose(&mut self, c: Choice, mut at: u64, s: &Sight) {
+    pub fn choose(&mut self, c: Choice, at: u64, s: &Sight) {
         let old = std::mem::replace(&mut self.owner, s.owner);
         let owed = matches!(c, Choice::OwedSheet(_));
         if owed && self.awaits_answer() {
@@ -662,7 +679,8 @@ impl Keys {
             self.raises = s.raises;
         }
         let owner = s.owner.map(|o| o.id);
-        let mut queue = Queue::default();
+        let late = self.typed_since(at);
+        let (mut since, mut queue) = (at, Queue::default());
         let goal = match c {
             Choice::Click | Choice::Here => {
                 let same = match &mut self.state {
@@ -733,14 +751,14 @@ impl Keys {
             Choice::Sheet(id) | Choice::SheetOfBar(id) | Choice::OwedSheet(id) => {
                 if let State::Waits {
                     goal: Goal::Bar(_),
-                    at: since,
+                    at: clicked_at,
                     queue: clicked,
                     ..
                 } = &mut self.state
                     && matches!(c, Choice::SheetOfBar(_))
                 {
                     // The click was for the sheet. So the keys since then are for that.
-                    (at, queue) = (*since, std::mem::take(clicked));
+                    (since, queue) = (*clicked_at, std::mem::take(clicked));
                 }
                 // From when windowd opened it, which can be long after the key.
                 Some((Goal::Sheet(id), s.now.saturating_add(PICTURE_NS)))
@@ -749,12 +767,15 @@ impl Keys {
         if let Some((goal, until)) = goal {
             self.state = State::Waits {
                 goal,
-                at,
+                at: since,
                 until,
                 queue,
             };
         }
         self.read_late(at);
+        if late {
+            self.lose(s.now);
+        }
     }
     /// What the person did at `at` was read after a key that came later. That went to the
     /// window before, so the line has begun there.
@@ -768,8 +789,12 @@ impl Keys {
         self.owner = s.owner;
         self.chosen();
         self.overrule();
+        let late = self.typed_since(at);
         self.nobody(Why::Started(menu, self.raises.max(s.raises_shown)), at);
         self.read_late(at);
+        if late {
+            self.lose(s.now);
+        }
     }
     /// The oldest answer that this switcher owes.
     pub fn due(&mut self, by: u64) -> Option<Answer> {
@@ -809,6 +834,9 @@ impl Keys {
             // What was chosen in the menu starts no program. It can have gone already.
             if let Some((menu, since)) = row {
                 self.send_away(menu, true, s.now, s);
+                if let Some(closed) = &mut self.closed {
+                    closed.behind = s.next;
+                }
                 if s.owner.is_none_or(|o| o.id != menu) {
                     self.owner = s.owner;
                     self.has_or(Why::Unseen, since, s);
@@ -864,8 +892,14 @@ impl Keys {
     /// for sure. Another one may stay.
     pub fn send_away(&mut self, id: u64, goes: bool, at: u64, s: &Sight) {
         if goes {
-            let raises = s.raises_shown;
-            self.closed = Some(Closed { id, at, raises });
+            // No frame may have shown it yet.
+            let behind = s.front.filter(|f| f.id != id).or(s.behind);
+            self.closed = Some(Closed {
+                id,
+                at,
+                behind,
+                raises: s.raises_shown,
+            });
         }
         let waits = |goal| goal == Goal::Window(id);
         match self.state {
@@ -879,6 +913,10 @@ impl Keys {
                 self.settle(at, s);
             }
             _ => {}
+        }
+        // Nothing was typed into a launcher that has not come.
+        if goes && s.owner.is_some_and(|o| o.id == id) {
+            self.read_late(at);
         }
     }
     /// The bar brings the launcher. That shows too late for the keys since the click.

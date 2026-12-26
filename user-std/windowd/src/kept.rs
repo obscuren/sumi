@@ -20,6 +20,15 @@ pub(super) struct Read<'a> {
     pub row: Option<Option<u64>>,
 }
 
+/// What a frame shows, noted when it was painted: a window can be gone when it is shown.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Noted {
+    pub front: Option<Owner>,
+    /// The next one below that.
+    pub behind: Option<Owner>,
+    /// How often a window had opened or come to the front.
+    raises: u64,
+}
 impl Desk {
     fn owner_of(&self, id: u64, g: &Geometry) -> Owner {
         let root = g.owner(id);
@@ -34,8 +43,23 @@ impl Desk {
         let top = scene.layers.top()?.image;
         Some(self.owner_of(top.surface, &top.geometry))
     }
+    /// The window that is in front in this scene once this one has gone.
+    fn next(&self, scene: &Scene, gone: Option<Owner>) -> Option<Owner> {
+        let mut layers = scene.layers;
+        layers.remove(gone?.id);
+        let top = layers.top()?.image;
+        Some(self.owner_of(top.surface, &top.geometry))
+    }
+    pub(super) fn note(&self, scene: &Scene) -> Noted {
+        let front = self.front_of(scene);
+        Noted {
+            front,
+            behind: self.next(scene, front),
+            raises: self.spaces.raises(),
+        }
+    }
     /// The window that a frame of this scene shows in front.
-    pub(super) fn front_of(&self, scene: &Scene) -> Option<Owner> {
+    fn front_of(&self, scene: &Scene) -> Option<Owner> {
         let top = scene.layers.top()?.image;
         let there = scene.layers.visible(top.surface);
         there.then(|| self.owner_of(top.surface, &top.geometry))
@@ -46,17 +70,19 @@ impl Desk {
         Sight {
             now: self.controls.now,
             owner,
+            next: self.scene.as_ref().and_then(|s| self.next(s, owner)),
             seen: is(Self::on_screen),
             in_view: is(Self::shown_to_user),
             undrawn: owner.is_some_and(|o| self.sheet_waits(o.root)),
             menu: self.bar_of(owner.map(|o| o.id)).is_some(),
-            front: self.front,
+            front: self.noted.front,
+            behind: self.noted.behind,
             front_since: self.front_since,
             shown: self.shown,
             painted: self.frames.latest().map_or(self.shown, |f| f.0.submission),
             raised: owner.map_or(0, |o| self.spaces.raised(o.id)),
             raises: self.spaces.raises(),
-            raises_shown: self.raises,
+            raises_shown: self.noted.raises,
             chooser: self.controls.chooser_id(),
         }
     }
@@ -92,12 +118,10 @@ impl Desk {
     pub(super) fn arrive(&mut self) {
         let Some(shown) = &self.presented else { return };
         self.spaces.see(&shown.layers);
-        let noted = self.fronts.remove(&self.shown);
-        let noted = noted.unwrap_or_else(|| (self.front_of(shown), self.spaces.raises()));
-        let in_front;
-        (in_front, self.raises) = noted;
-        let was = std::mem::replace(&mut self.front, in_front);
-        self.front_new = was.map(|f| f.id) != in_front.map(|f| f.id);
+        let noted = self.notes.remove(&self.shown);
+        let noted = noted.unwrap_or_else(|| self.note(shown));
+        let was = std::mem::replace(&mut self.noted, noted);
+        self.front_new = was.front.map(|f| f.id) != noted.front.map(|f| f.id);
         if self.front_new {
             self.front_since = self.controls.now;
         }

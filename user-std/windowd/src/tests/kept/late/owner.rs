@@ -732,7 +732,7 @@ fn a_click_on_a_window_in_view_gives_it_the_keys_at_once() {
 }
 
 /// The launcher is in front, and the person types into it.
-fn in_launcher() -> (Desk, AttachedDesktop) {
+pub(super) fn in_launcher() -> (Desk, AttachedDesktop) {
     let (mut d, l) = desk();
     bind_launcher(&mut d);
     d.clock(ms(0));
@@ -742,7 +742,7 @@ fn in_launcher() -> (Desk, AttachedDesktop) {
     (d, l)
 }
 /// What hub.rs does in each turn with a launcher that is not open any more.
-fn withdraw(d: &mut Desk) {
+pub(super) fn withdraw(d: &mut Desk) {
     assert!(!d.choosing(LAUNCHER));
     d.detach_role(LAUNCHER);
 }
@@ -825,11 +825,13 @@ fn whoever_closes_the_launcher_types_on_at_once() {
     for how in 0..3 {
         let (mut d, l) = in_launcher();
         d.clock(ms(620));
-        let close = match how {
+        let mut close = match how {
             0 => at(1, ms(620), &tap(0x29)),
             1 => at(1, ms(620), &[(SPACE, 1, SUPER), (SPACE, 0, SUPER)]),
             _ => batch(1, &[(BUTTON, 1, 1), (BUTTON, 1, 0)]),
         };
+        let events = &mut close.input.events;
+        events.iter_mut().for_each(|e| e.time_ns = ms(620));
         point(&mut d, 5, 5);
         d.seat_input(&l, &close);
         withdraw(&mut d);

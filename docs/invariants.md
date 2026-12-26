@@ -1392,8 +1392,10 @@ program and no frame has shown that yet, `Activity` names none.
 
 **What a person closes.** Escape, a click beside it or a choice in it closes the launcher or a menu
 of the bar. Keys that `windowd` reads before it has gone are dropped, and the pause follows. Who
-types on after that needs no pause: the keys are for the window that was behind it, and not for one
-that a program brings forward meanwhile. A menu can also stay. The bar does not hear of an Escape
+types on after that needs no pause: the keys are for the window that the person saw behind it, or for
+another one of its program. They are not for one that is brought forward meanwhile. If the window
+behind goes first, by itself or because the person took "Close" in the menu, another program's window
+gets no key before a frame shows it in front, and the pause follows. A menu can also stay. The bar does not hear of an Escape
 from before the first frame of the menu, and it can hang. After 2 seconds the menu is a window like
 any other again and has the keys. If it goes after that, the person did not do it.
 
@@ -1411,8 +1413,9 @@ nothing for 500 ms, counted from the start or from the last key, the keys are fo
 front again, and a window that comes later is one that opens by itself. Another choice ends all
 this at once.
 
-`windowd` cannot see what a row of the menu does. If the bar then brings, moves or closes a
-window, the row started nothing, and the keys wait for the window that is in front after that.
+`windowd` cannot see what a row of the menu does. If the bar then does something with a window, the
+row started nothing. If it brings one, the keys wait for that. If it moves or closes one, they do not
+wait: the menu counts as closed by the person, and what is typed before it has gone is dropped.
 
 **Keys that wait.** At most 64 wait, and each wait ends at a time that is known from its start.
 
@@ -1420,7 +1423,7 @@ window, the row started nothing, and the keys wait for the window that is in fro
 |---|---|---|
 | The switcher's answer | 2 seconds from the choice | They are lost |
 | What the bar does after a click | 2 seconds from the click | They are for the window that had the keys at the click, if it still has them, and wait for its picture |
-| The picture of a window that is known | 10 seconds from the choice | They are lost |
+| The picture of a window that is known | 10 seconds from the choice. After a row of the bar's menu or a late answer of the switcher, from what the bar or the switcher does | They are lost |
 | The picture of the sheet | 10 seconds from when `windowd` opened it | They are lost. The sheet stays, and its next picture has the keys after the pause |
 
 They go only to that window, once it has the focus, the frame on the screen shows it, and no frame
@@ -1471,8 +1474,9 @@ until the pause. A window that an application opens after a click in it, as a do
 file does, is one that opens by itself. An ordinary key that hangs counts as down for 10 seconds
 from its press. A modifier that hangs counts until it is let go or pressed again: with it down,
 a letter would mean something else. After a loss the windows get no key until then. If `windowd`
-reads a choice or a start after a key that was pressed later, that key has gone to the window before. It cannot
-be taken back, so the rest of the line is dropped and the pause follows.
+reads a choice, a start or the click that closes a menu after a key that was pressed later, that key
+has gone to the window before, or was dropped with those that waited. So the rest of the line is
+dropped too, and the pause follows.
 
 The switcher's answers carry no number and are counted. A choice without an
 answer after 2 seconds is forgotten at the next choice. An answer that comes
@@ -1486,10 +1490,6 @@ reset instead: its keys and buttons are up, its pointer is free, and a drag from
 it ends without a drop. No other window hears of that input. What is down in a
 surface that is withdrawn, such as the launcher, is not given to the window
 behind it.
-One gap is known: if the person closes a menu, and the window behind it goes by itself before
-the screen shows that, the window behind that one has the keys before a frame shows it. What
-is typed on then reaches it, without a pause. `windowd` does not remember yet which window was
-behind the menu.
 
 **Super+Space.** A key that the person types after Super+Space never reaches a window
 that the person has not chosen after it. `windowd` always takes Super+Space. While the
@@ -1574,6 +1574,8 @@ the keys that wait then can reach the window of the older choice. After the wait
 go to the window in front again, so that a switcher that does not answer cannot hold
 the keyboard.
 
+The [design](superpowers/specs/2026-12-26-window-keys-design.md) has the states and the table.
+
 *Where (Super+Space):* `Hold`, `Desk::super_space`, `Desk::start_turn` and `Desk::lock_by` in
 `user-std/windowd/src/start.rs`; the picture and its time in `spaces/sheet.rs`; `Quiet` in
 `outbox.rs`. *Where (who gets the keys, waiting and lost keys):* `Keys` in
@@ -1602,7 +1604,16 @@ frames that are up to three late, against what a person saw and did. In `tests/k
 `a_click_from_before_letters_that_waited_does_not_get_the_end_of_their_line`,
 `a_launcher_that_was_closed_unseen_hands_no_keys_on`,
 `a_start_can_bring_a_window_that_was_there`,
-`a_dialog_does_not_end_the_wait_for_the_bar` and
+`a_dialog_does_not_end_the_wait_for_the_bar`,
+`a_window_that_goes_before_the_closed_menu_hands_no_keys_on`,
+`a_menu_below_a_window_gets_no_key_after_return`,
+`a_click_that_closes_and_is_read_late_leaves_no_end_of_a_line`,
+`a_late_click_that_drops_what_waits_does_not_get_the_end_of_the_line`,
+`a_dialog_that_goes_behind_a_closed_menu_leaves_the_keys_to_its_window`,
+`what_is_behind_a_closed_menu_is_what_the_screen_shows`,
+`a_late_start_that_drops_what_waits_does_not_get_the_end_of_the_line`,
+`a_late_click_beside_an_unseen_menu_does_not_get_the_end_of_the_line`,
+`a_late_click_that_ends_an_unseen_launcher_costs_nothing` and
 `a_click_on_a_window_that_came_by_itself_does_not_end_the_pause`. For who gets the keys, in
 `tests/kept/late/owner.rs`,
 `a_window_that_opens_and_shows_between_two_keys_gets_nothing_of_the_line`,

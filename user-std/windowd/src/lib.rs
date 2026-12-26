@@ -85,16 +85,13 @@ pub struct Desk {
     presented: Option<Scene>,
     /// The number of that, or of a later one from an old epoch.
     shown: u64,
-    /// The window in front there, whether the frame before had another one, and when this
-    /// one first came on the screen.
-    front: Option<keys::Owner>,
+    noted: kept::Noted,
+    /// Whether the frame before had another window in front, and when this one first came on
+    /// the screen.
     front_new: bool,
     front_since: u64,
-    /// How often a window had opened or come to the front when that frame was painted.
-    raises: u64,
-    /// The window in front and that count for the frames on their way, by number. The window
-    /// can be gone when they show.
-    fronts: std::collections::BTreeMap<u64, (Option<keys::Owner>, u64)>,
+    /// For the frames on their way, by number.
+    notes: std::collections::BTreeMap<u64, kept::Noted>,
     scene: Option<Scene>,
     suspended: bool,
     store: Store,
@@ -439,8 +436,8 @@ impl Desk {
         self.controls.cancel_chooser();
         self.suspended = !state.enabled;
         self.presented = None;
-        self.front = None;
-        self.fronts.clear();
+        (self.noted.front, self.noted.behind) = (None, None);
+        self.notes.clear();
         self.current = Some(state);
         // What is pressed before the first frame is for nobody.
         self.controls.keys.epoch();
@@ -1049,8 +1046,8 @@ impl Desk {
         // the attachment, never reusing an ambiguously delivered image.
         self.frames.offer(frame, scene).map_err(|_| BAD_MESSAGE)?;
         self.frames.accept(frame).map_err(|_| BAD_MESSAGE)?;
-        let noted = (self.front_of(&scene), self.spaces.raises());
-        self.fronts.insert(frame.submission, noted);
+        let noted = self.note(&scene);
+        self.notes.insert(frame.submission, noted);
         Ok(Some(SeatDamage {
             epoch: frame.epoch,
             submission: frame.submission,
