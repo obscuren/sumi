@@ -5,7 +5,7 @@ audience: internals
 subsystem: assistant
 topic: llmd
 status: current
-verified_at: "7b6089816d59d4a351db4679db2cdcb0628aade7"
+verified_at: "51f55d2891c097a5fd9eba06ec61fd8aff75888a"
 order: 10
 sources:
   - user-std/llmd/src/

@@ -5,7 +5,7 @@ audience: reference
 subsystem: assistant
 topic: model-service-protocol
 status: current
-verified_at: "1f241b9a3e2950979ff54cbdf40e124fd19ea4b5"
+verified_at: "51f55d2891c097a5fd9eba06ec61fd8aff75888a"
 order: 30
 sources:
   - crates/sumi-proto/src/llm.rs
