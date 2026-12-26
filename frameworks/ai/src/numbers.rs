@@ -47,8 +47,10 @@ const UNITS: &[&str] = &[
 /// With one of these behind it, a number is another one than its digits say. `15k` is a word already.
 const MANY: &[&str] = &[
     "thousand", "million", "millions", "billion", "billions", "trillion", "duizend", "miljoen",
-    "miljard", "biljoen", "mln", "mio", "mrd", "bn", "k", "m",
+    "miljard", "biljoen", "mln", "mio", "mrd", "bn",
 ];
+/// So are these, but where the results have them as a unit: `m` is also metre.
+const MANY_OR_UNIT: [&str; 2] = ["k", "m"];
 /// These stand behind an hour.
 const HOURS: &[&str] = &["uur", "u", "h", "am", "pm"];
 /// Numbers that everybody knows, with the start of what they count.
@@ -125,13 +127,14 @@ const MONTHS: &[&str] = &[
 /// ```
 #[must_use]
 pub fn unfounded(answer: &str, told: &[&str]) -> Vec<String> {
-    let mut claims = claims(numbers(answer));
+    let many = MANY_OR_UNIT.map(|word| Some(word).filter(|word| !is_unit(word, told)));
+    let mut claims = claims(numbers(answer, many));
     let mut known = Vec::with_capacity(AT_ONCE);
     let mut pairs = [Way::Point, Way::Comma].map(ToPair::new);
     if claims.is_empty() {
         return Vec::new();
     }
-    for (at, n) in told.iter().flat_map(|text| numbers(text)).enumerate() {
+    for (at, n) in told.iter().flat_map(|text| numbers(text, many)).enumerate() {
         for value in n.ways.iter().map(|(_, value)| value.is).chain(n.parts()) {
             known.push(value);
             if known.len() == AT_ONCE {
@@ -408,12 +411,28 @@ impl Number<'_> {
     }
 }
 
-/// All numbers in a text, in their order.
-fn numbers(text: &str) -> impl Iterator<Item = Number<'_>> {
-    text.lines().flat_map(numbers_of_line)
+/// Those of [`MANY_OR_UNIT`] that stand for many.
+type Many = [Option<&'static str>; 2];
+
+/// Whether this stands behind a number in one of these texts.
+fn is_unit(word: &str, texts: &[&str]) -> bool {
+    let mut lines = texts.iter().flat_map(|text| text.lines());
+    lines.any(|line| {
+        let mut ends = places(line).map(|place| &line[place.end..]);
+        ends.any(|after| {
+            let rest = after.strip_prefix(is_gap);
+            rest.is_some_and(|rest| first_word(rest) == word)
+        })
+    })
 }
 
-fn numbers_of_line(line: &str) -> impl Iterator<Item = Number<'_>> {
+/// All numbers in a text, in their order.
+fn numbers(text: &str, many: Many) -> impl Iterator<Item = Number<'_>> {
+    text.lines()
+        .flat_map(move |line| numbers_of_line(line, many))
+}
+
+fn numbers_of_line(line: &str, many: Many) -> impl Iterator<Item = Number<'_>> {
     let mut places = places(line).peekable();
     let is_in_row = line.starts_with("  ");
     // Whether the one before is a part of a date.
@@ -448,7 +467,7 @@ fn numbers_of_line(line: &str) -> impl Iterator<Item = Number<'_>> {
         let is_no_claim = is_date
             || near.is_in_word
             || is_name(&parts)
-            || parts.len() == 1 && is_known(parts[0], after)
+            || parts.len() == 1 && is_known(parts[0], after, many)
             || is_first && is_place_in_list(before, parts[0], after);
         is_first = false;
         let number = |(at, digits): (usize, &&str)| {
@@ -681,14 +700,16 @@ fn is_name(chain: &[&str]) -> bool {
 }
 
 /// `12 million`, a time, `24 hours` or `100 %`.
-fn is_known(digits: &str, after: &str) -> bool {
+fn is_known(digits: &str, after: &str, many: Many) -> bool {
     let rest = after.trim_start_matches(is_gap);
     if digits == "100" && rest.starts_with('%') {
         return true;
     }
+    // `12 M` is no metre.
+    let is_large = first_word(rest) == "M";
     let word = first_word(rest).to_lowercase();
     let word = word.as_str();
-    if MANY.contains(&word) {
+    if is_large || MANY.contains(&word) || many.contains(&Some(word)) {
         return true;
     }
     let is_time = match digits.split_once('.') {

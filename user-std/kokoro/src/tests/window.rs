@@ -3567,7 +3567,7 @@ fn a_box_stays_as_it_was_clicked_while_kokoro_looks() {
 }
 
 const MAIN: &str = include_str!("../main.rs");
-const SOURCES: [&str; 10] = [
+const SOURCES: [&str; 11] = [
     MAIN,
     include_str!("../lib.rs"),
     include_str!("../shown.rs"),
@@ -3578,6 +3578,7 @@ const SOURCES: [&str; 10] = [
     include_str!("../steps.rs"),
     include_str!("../finding.rs"),
     include_str!("../trail.rs"),
+    include_str!("../slip.rs"),
 ];
 
 /// A source without its comments.
@@ -3662,7 +3663,14 @@ fn nothing_writes_words_anywhere_else() {
             assert!(!source.contains(word), "{word}");
         }
     }
-    for source in [MAIN, SOURCES[4], SOURCES[5], SOURCES[6], SOURCES[8]] {
+    for source in [
+        MAIN,
+        SOURCES[4],
+        SOURCES[5],
+        SOURCES[6],
+        SOURCES[8],
+        SOURCES[10],
+    ] {
         assert!(!code(source).contains("Debug"));
     }
 }

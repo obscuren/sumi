@@ -6,12 +6,16 @@
 use super::*;
 use std::{
     cmp::Reverse,
-    collections::{BTreeMap, BinaryHeap},
+    collections::{BinaryHeap, hash_map::RandomState},
+    hash::BuildHasher,
     result,
 };
 
 /// Room for all of an answer but its rows.
 const HEAD: usize = 8 * 1024;
+/// Text to sort rows by, besides the candidate being considered. A column that fits in an answer fits
+/// here too, even when lowercasing grows the text (e.g. İ takes two bytes and i with a dot takes three).
+const SORT_TEXT: usize = 2 * 1024 * 1024;
 
 /// What a filter asks of a cell. A text is in lower case.
 enum Sieve {
@@ -60,11 +64,17 @@ fn lower(text: &str) -> String {
 #[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
 enum Rank {
     Known(i128),
-    Up(String),
-    Down(Reverse<String>),
+    Up(Box<str>),
+    Down(Reverse<Box<str>>),
     Unknown,
 }
 impl Rank {
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Up(text) | Self::Down(Reverse(text)) => text.len(),
+            Self::Known(_) | Self::Unknown => 0,
+        }
+    }
     fn amount(amount: Option<i128>, down: bool) -> Self {
         // `!` turns the order round, and unlike `-` it has a result for every number.
         amount.map_or(Self::Unknown, |a| Self::Known(if down { !a } else { a }))
@@ -78,7 +88,7 @@ impl Rank {
         if letters.next().is_some_and(char::is_numeric) {
             return Err(Refused::Letters(column));
         }
-        let text = lower(&cell.text);
+        let text = lower(&cell.text).into_boxed_str();
         Ok(if down {
             Self::Down(Reverse(text))
         } else {
@@ -159,56 +169,146 @@ impl Tally {
         })
     }
 }
-/// What tells one group from the others.
-#[derive(Eq, Ord, PartialEq, PartialOrd)]
-enum Same {
-    Amount(i64),
-    Text(String),
+/// What tells one group from the others: the amount, or the text where none is known.
+fn same((text, amount): (&str, Option<i64>)) -> (Option<i64>, &str) {
+    (amount, if amount.is_some() { "" } else { text })
 }
-struct Group {
-    /// As it is written in the first row of the group.
-    value: Cell,
-    /// Only if they are sorted by their value.
-    rank: Option<Rank>,
-    rows: u64,
-    tally: Tally,
+/// A list in pieces of [`BLOCK`], as one that grows by moving is there twice meanwhile.
+struct Blocks<T>(Vec<Vec<T>>);
+/// How many groups have their memory together.
+const BLOCK: usize = 256;
+impl<T> Blocks<T> {
+    fn push(&mut self, new: T) {
+        if self.0.last().is_none_or(|block| block.len() == BLOCK) {
+            self.0.push(Vec::with_capacity(BLOCK))
+        }
+        self.0.last_mut().expect("there is one now").push(new)
+    }
+    fn get(&self, at: usize) -> Option<&T> {
+        self.0.get(at / BLOCK)?.get(at % BLOCK)
+    }
+    fn get_mut(&mut self, at: usize) -> Option<&mut T> {
+        self.0.get_mut(at / BLOCK)?.get_mut(at % BLOCK)
+    }
 }
-impl Group {
-    /// Call it once, as it takes the rank of the value.
-    fn rank(&mut self, sort: &Sorting) -> Rank {
-        let [sum, smallest, largest] = self.tally.numbers();
+/// Places in a heap, of which the first one has the last rank. Only the places are held, as ranks can be long.
+#[derive(Default)]
+struct Heap(Vec<u32>);
+impl Heap {
+    /// `is_after` tells whether the first place comes after the second one in the list.
+    fn push(&mut self, new: u32, is_after: &dyn Fn(u32, u32) -> bool) {
+        let mut at = self.0.len();
+        self.0.push(new);
+        while at > 0 && is_after(new, self.0[(at - 1) / 2]) {
+            self.0.swap(at, (at - 1) / 2);
+            at = (at - 1) / 2
+        }
+    }
+    fn pop(&mut self, is_after: &dyn Fn(u32, u32) -> bool) -> Option<u32> {
+        let last = self.0.len().checked_sub(1)?;
+        self.0.swap(0, last);
+        let top = self.0.pop();
+        let mut at = 0;
+        loop {
+            let mut next = at;
+            for below in [at * 2 + 1, at * 2 + 2] {
+                if below < last && is_after(self.0[below], self.0[next]) {
+                    next = below
+                }
+            }
+            if next == at {
+                return top;
+            }
+            self.0.swap(at, next);
+            at = next
+        }
+    }
+}
+struct Groups {
+    column: usize,
+    of: Option<usize>,
+    /// Finds a group by the hash of its value: its place and 1, or 0 where none is. A quarter of it is free at least.
+    places: Vec<u32>,
+    hasher: RandomState,
+    /// Each as it is written in the first row of its group, in the order of the table.
+    values: Packed,
+    /// How many rows each has.
+    rows: Blocks<u64>,
+    /// Empty if there are no sums.
+    tallies: Blocks<Tally>,
+    /// What is left for their values.
+    room: usize,
+    /// How many are in the heap, or were.
+    ranked: usize,
+    heap: Heap,
+}
+impl Groups {
+    fn len(&self) -> usize {
+        self.values.len()
+    }
+    /// `worth` is whether their column has one.
+    fn rank(&self, at: usize, sort: &Sorting, worth: bool) -> Rank {
+        let tally = self.tallies.get(at).copied().unwrap_or_default();
+        let [sum, smallest, largest] = tally.numbers();
         let amount = match sort.by {
-            By::Column(_) => return self.rank.take().unwrap_or(Rank::Unknown),
-            By::Rows => Some(self.rows.into()),
+            // It was not refused when the group was new.
+            By::Column(id) => {
+                let value = self.values.cell(at, 0);
+                return Rank::cell(&value, worth, sort.down, id).unwrap_or(Rank::Unknown);
+            }
+            By::Rows => self.rows.get(at).map(|rows| i128::from(*rows)),
             By::Sum => sum,
             By::Smallest => smallest,
             By::Largest => largest,
         };
         Rank::amount(amount, sort.down)
     }
-    /// Call it once, as it takes the value.
-    fn row(&mut self, worth: Option<&Worth>) -> Vec<Cell> {
+    fn row(&self, at: usize, worth: Option<&Worth>) -> Vec<Cell> {
+        let rows = self.rows.get(at).copied().unwrap_or_default();
         let rows = Cell {
-            text: Worth::default().show(self.rows.into()),
-            amount: i64::try_from(self.rows).ok(),
+            text: Worth::default().show(rows.into()),
+            amount: i64::try_from(rows).ok(),
         };
-        let numbers = worth.iter().flat_map(|w| self.tally.cells(w));
-        let value = std::mem::take(&mut self.value);
-        [value, rows].into_iter().chain(numbers).collect()
+        let tally = self.tallies.get(at).copied().unwrap_or_default();
+        let numbers = worth.iter().flat_map(|w| tally.cells(w));
+        [self.values.cell(at, 0), rows]
+            .into_iter()
+            .chain(numbers)
+            .collect()
     }
-}
-struct Groups {
-    column: usize,
-    of: Option<usize>,
-    places: BTreeMap<Same, usize>,
-    /// In the order of the table.
-    all: Vec<Group>,
-    /// What is left for their values.
-    room: usize,
-    /// How many have their rank.
-    ranked: usize,
-}
-impl Groups {
+    /// Where in `places` the group with this value is, or can be.
+    fn slot(&self, value: (&str, Option<i64>)) -> usize {
+        let mask = self.places.len() - 1;
+        let mut slot = self.hasher.hash_one(same(value)) as usize & mask;
+        while let Some(at) = (self.places[slot] as usize).checked_sub(1) {
+            if same(self.values.raw(at, 0)) == same(value) {
+                break;
+            }
+            slot = (slot + 1) & mask;
+        }
+        slot
+    }
+    /// A new one, which has its place at `slot`.
+    fn push(&mut self, slot: usize, value: &Cell) {
+        self.rows.push(0);
+        if self.of.is_some() {
+            self.tallies.push(Tally::default())
+        }
+        self.values.push(std::slice::from_ref(value));
+        self.places[slot] = self.len() as u32;
+        if self.len() * 4 > self.places.len() * 3 {
+            self.places = vec![0; self.places.len() * 2];
+            for at in 0..self.len() {
+                let slot = self.slot(self.values.raw(at, 0));
+                self.places[slot] = at as u32 + 1;
+            }
+        }
+    }
+    /// What the row of a group takes at least, beside its value.
+    fn least(&self) -> usize {
+        // The number of rows, and then each number as a text of 1 byte and an amount, or as "not known".
+        12 * if self.of.is_some() { 4 } else { 1 }
+    }
     fn titles(&self, columns: &[FoundColumn]) -> Vec<FoundColumn> {
         let rows = FoundColumn {
             name: "rows".into(),
@@ -230,7 +330,7 @@ struct Taken {
     page: std::ops::Range<usize>,
     given: Vec<Vec<Cell>>,
     /// All of them, as long as they are wanted and not too many.
-    kept: Option<Vec<Vec<Cell>>>,
+    kept: Option<Packed>,
     room: usize,
 }
 impl Taken {
@@ -243,9 +343,11 @@ impl Taken {
         }
         let Some(kept) = &mut self.kept else { return };
         let left = self.room.checked_sub(size(&row));
-        if let Some(left) = left.filter(|_| kept.len() < ROWS) {
+        if let Some(left) =
+            left.filter(|_| kept.len() < ROWS && (kept.len() + 1) * row.len() <= CELLS)
+        {
             self.room = left;
-            kept.push(row)
+            kept.push(&row)
         } else {
             self.kept = None
         }
@@ -295,7 +397,8 @@ struct Sorting {
 /// and then [`end`](Self::end).
 pub struct Engine {
     all: usize,
-    keep: bool,
+    /// Also that of groups.
+    page: std::ops::Range<usize>,
     /// Those of the table.
     columns: Vec<FoundColumn>,
     /// Those of the answer, if there are groups.
@@ -311,6 +414,8 @@ pub struct Engine {
     first: First,
     /// The best rows so far, as many as can still be given. The worst one is on top.
     best: BinaryHeap<(Rank, usize)>,
+    /// Bytes of lowercase text in `best`.
+    best_text: usize,
     /// Their places in the table, once all rows were looked at.
     order: Option<Vec<usize>>,
     /// The last ones of them, from the end on, until all are there.
@@ -356,8 +461,12 @@ impl Engine {
             groups = Some(Groups {
                 column,
                 of: of.map(|(_, at)| at),
-                places: BTreeMap::new(),
-                all: Vec::new(),
+                places: vec![0; 64],
+                hasher: RandomState::new(),
+                values: Packed::with_each(1, 16),
+                rows: Blocks(Vec::new()),
+                tallies: Blocks(Vec::new()),
+                heap: Heap::default(),
                 room: ROOM - HEAD,
                 ranked: 0,
             })
@@ -379,18 +488,25 @@ impl Engine {
             None => (0..columns.len()).map(|at| (at, at)).collect::<Vec<_>>(),
         };
         let tallies = tallies.into_iter().filter(|(_, at)| worth(*at));
+        let titles = groups.as_ref().map(|g| g.titles(&columns));
+        let width = titles.as_ref().unwrap_or(&columns).len();
+        // At once, as a list that grows is there twice.
+        let best = match (&sort, &groups) {
+            (Some(_), None) => rows.len().min(if q.keep { ROWS } else { page.end }) + 1,
+            _ => 0,
+        };
         Ok(Self {
             all: rows.len(),
-            keep: q.keep,
             tallies: tallies.map(|(to, at)| (to, at, Tally::default())).collect(),
-            titles: groups.as_ref().map(|g| g.titles(&columns)),
+            titles,
+            page: page.clone(),
             columns,
             filters,
             taken: Taken {
                 // Of groups all are kept.
                 page: if groups.is_some() { 0..0 } else { page },
                 given: Vec::new(),
-                kept: (q.keep || groups.is_some()).then(Vec::new),
+                kept: (q.keep || groups.is_some()).then(|| Packed::new(width)),
                 room: ROOM - HEAD,
             },
             sort,
@@ -399,7 +515,8 @@ impl Engine {
             matching: 0,
             unknown: 0,
             first: First::default(),
-            best: BinaryHeap::new(),
+            best: BinaryHeap::with_capacity(best),
+            best_text: 0,
             order: None,
             placed: Vec::new(),
             read: 0,
@@ -408,8 +525,8 @@ impl Engine {
         })
     }
     /// Does `count` small pieces of work at most: it looks at a row of the table, puts one in its place, or reads
-    /// one that is to be given. Returns whether that was the last. A refusal is final: each later call gives
-    /// it again.
+    /// one that is to be given. Returns whether that was the last. A sorted page needing too much text ends
+    /// the walk early, without a complete answer. A refusal is final: each later call gives it again.
     pub fn step(&mut self, rows: &dyn Rows, count: usize) -> result::Result<bool, Refused> {
         if let Some(why) = self.refused {
             return Err(why);
@@ -421,6 +538,18 @@ impl Engine {
         for _ in 0..count {
             if self.over {
                 break;
+            }
+            if self.best_text > SORT_TEXT {
+                // Even the prefix needed to give the page is too large. Leave `over` false as on timeout.
+                if self.best.len() <= self.page.end {
+                    return Ok(true);
+                }
+                self.taken.kept = None;
+            }
+            // Stop trying to keep the whole list. Release the extra ranks one per step before reading more.
+            if self.taken.kept.is_none() && self.best.len() > self.page.end {
+                self.pop();
+                continue;
             }
             let done = match &self.order {
                 _ if self.walked < self.all => self.look(rows),
@@ -470,34 +599,34 @@ impl Engine {
         };
         if let Some(groups) = &mut self.groups {
             let value = line.cell(groups.column);
-            let same = match value.amount {
-                Some(amount) => Same::Amount(amount),
-                None => Same::Text(value.text.clone()),
-            };
-            let new = groups.all.len();
-            let place = *groups.places.entry(same).or_insert(new);
-            if place == new {
-                let left = groups.room.checked_sub(value.size());
-                groups.room = left.filter(|_| new < ROWS).ok_or(Refused::TooManyGroups)?;
-                groups.all.push(Group {
-                    rank: rank(value)?,
-                    value: value.clone(),
-                    rows: 0,
-                    tally: Tally::default(),
-                })
+            let slot = groups.slot((&value.text, value.amount));
+            let place = (groups.places[slot] as usize).checked_sub(1);
+            if place.is_none() {
+                let left = groups.room.checked_sub(value.size() + groups.least());
+                let left = left.filter(|_| groups.len() < ROWS);
+                groups.room = left.ok_or(Refused::TooManyGroups)?;
+                rank(value)?;
+                groups.push(slot, value)
             }
-            let group = &mut groups.all[place];
-            group.rows += 1;
-            if let Some(of) = groups.of {
-                group.tally.add(line.cell(of).amount)
+            let place = place.unwrap_or(groups.len() - 1);
+            if let Some(rows) = groups.rows.get_mut(place) {
+                *rows += 1
+            }
+            if let Some(of) = groups.of
+                && let Some(tally) = groups.tallies.get_mut(place)
+            {
+                tally.add(line.cell(of).amount)
             }
         } else if let Some(((_, column), _)) = by_column {
             if let Some(rank) = rank(line.cell(column))? {
                 self.first.see(&rank);
+                self.best_text += rank.bytes();
                 self.best.push((rank, at));
-                let most = if self.keep { ROWS } else { self.taken.page.end };
-                if self.best.len() > most {
-                    self.best.pop();
+                if self.matching > ROWS || self.matching * self.columns.len() > CELLS {
+                    self.taken.kept = None;
+                }
+                if self.taken.kept.is_none() && self.best.len() > self.page.end {
+                    self.pop();
                 }
             }
         } else if self.taken.wants(nth) {
@@ -505,38 +634,61 @@ impl Engine {
         }
         Ok(())
     }
+    fn pop(&mut self) -> Option<usize> {
+        let (rank, at) = self.best.pop()?;
+        self.best_text -= rank.bytes();
+        Some(at)
+    }
     /// All rows were looked at, so the best ones, or the groups, can get their places: one with each call.
     fn place(&mut self) {
         let Some(sort) = &self.sort else {
             match &self.groups {
-                Some(groups) => self.order = Some((0..groups.all.len()).collect()),
+                Some(groups) => self.order = Some((0..groups.len()).collect()),
                 None => self.over = true,
             }
             return;
         };
-        if let Some(groups) = &mut self.groups
-            && let Some(group) = groups.all.get_mut(groups.ranked)
-        {
-            let rank = group.rank(sort);
-            self.first.see(&rank);
-            self.best.push((rank, groups.ranked));
-            groups.ranked += 1;
-            return;
-        }
-        // The worst one comes first.
-        if let Some((_, at)) = self.best.pop() {
+        let worst = if let Some(groups) = &mut self.groups {
+            let mut heap = std::mem::take(&mut groups.heap);
+            let worth = self.columns[groups.column].worth.is_some();
+            let rank = |at: u32| (groups.rank(at as usize, sort, worth), at);
+            let is_after = |a, b| rank(a) > rank(b);
+            let next = groups.ranked;
+            let is_new = next < groups.len();
+            let worst = if is_new {
+                self.first.see(&rank(next as u32).0);
+                heap.push(next as u32, &is_after);
+                None
+            } else {
+                heap.pop(&is_after).map(|at| at as usize)
+            };
+            groups.heap = heap;
+            if is_new {
+                groups.ranked += 1;
+                // Every row has its group.
+                groups.places = Vec::new();
+                return;
+            }
+            worst
+        } else {
+            // The worst one comes first.
+            self.pop()
+        };
+        if let Some(at) = worst {
+            if self.placed.is_empty() {
+                let more = self.groups.as_ref().map_or(self.best.len(), Groups::len);
+                self.placed.reserve_exact(more + 1)
+            }
             return self.placed.push(at);
         }
         let mut order = std::mem::take(&mut self.placed);
         order.reverse();
+        self.best = BinaryHeap::new();
         self.order = Some(order)
     }
     /// The next one of the best rows, or the next group.
     fn read(&mut self, rows: &dyn Rows) -> result::Result<(), Refused> {
         let order = self.order.as_deref().unwrap_or_default();
-        if self.groups.is_none() && self.matching > ROWS {
-            self.taken.kept = None
-        }
         let end = if self.taken.kept.is_some() {
             order.len()
         } else {
@@ -551,7 +703,7 @@ impl Engine {
         let row = match &mut self.groups {
             Some(groups) => {
                 let worth = groups.of.and_then(|of| self.columns[of].worth.as_ref());
-                groups.all[at].row(worth)
+                groups.row(at, worth)
             }
             None => Line::new(rows, &self.columns, at).all(),
         };
@@ -564,19 +716,35 @@ impl Engine {
     }
     /// What is known now. If [`step`](Self::step) was not over, that is less: see [`Found::complete`].
     pub fn end(self) -> Found {
+        let (mut found, kept) = self.end_packed();
+        if let Some(kept) = kept {
+            found.kept = true;
+            found.rows = kept.into_rows()
+        }
+        found
+    }
+    /// The same, for whoever keeps the rows in its own process: all of them are apart if they are kept, and
+    /// [`Found::rows`] has only the page.
+    pub fn end_packed(self) -> (Found, Option<Packed>) {
         // A page that was read is right, also if there was no time for the rest that was to be kept.
         let paged = |order: &Vec<usize>| self.read >= self.taken.page.end.min(order.len());
         let paged = self.groups.is_none() && self.order.as_ref().is_some_and(paged);
         let complete = self.over || paged;
-        let kept = self.taken.kept.filter(|_| self.over);
-        let (is_kept, rows) = match kept {
-            Some(kept) => (true, kept),
+        let mut kept = self.taken.kept.filter(|_| self.over);
+        let rows = match &mut kept {
+            Some(kept) => {
+                kept.shrink();
+                self.page
+                    .take_while(|at| *at < kept.len())
+                    .map(|at| kept.row(at))
+                    .collect()
+            }
             // Half of a walk has no best rows.
-            None if !complete && self.sort.is_some() => (false, Vec::new()),
-            None => (false, self.taken.given),
+            None if !complete && self.sort.is_some() => Vec::new(),
+            None => self.taken.given,
         };
         let totals = self.tallies.iter().filter(|_| complete);
-        Found {
+        let found = Found {
             all: self.all as u64,
             matching: self.matching as u64,
             unknown: self.unknown,
@@ -586,7 +754,8 @@ impl Engine {
             totals: totals.map(|(to, _, tally)| tally.total(*to)).collect(),
             columns: self.titles.unwrap_or(self.columns),
             rows,
-            kept: is_kept,
-        }
+            kept: false,
+        };
+        (found, kept)
     }
 }

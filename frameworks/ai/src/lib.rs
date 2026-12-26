@@ -40,11 +40,13 @@
 mod code;
 mod context;
 mod conversation;
+mod csv;
 mod error;
 pub mod fake;
 mod found;
 mod input;
 mod itself;
+mod kept;
 mod looking;
 mod names;
 mod numbers;
@@ -62,10 +64,12 @@ use sumi_proto::llm::{NAME_MAX, PLACE_MAX};
 pub use code::{Code, Hiding, random};
 pub use context::{Context, RULES, RULES_FOR_INPUT, RULES_WITH_NAMES, Rules, Seen};
 pub use conversation::{Conversation, Entry};
+pub use csv::{Offer, SAID_NO, csv, offer};
 pub use error::{Error, Result};
 pub use found::Tables;
 pub use input::{visible, with_input};
 pub use itself::{About, Date, NAME, itself, now};
+pub use kept::{Kept, KeptRows};
 pub use looking::{Ended, Listed, Looking, Next, Outcome, list};
 pub use names::{Names, Target};
 pub use numbers::{unfounded, unfounded_in_part};
@@ -74,7 +78,7 @@ pub use seen::{look, why};
 pub use service::Service;
 pub use stop::Stop;
 pub use sumi_proto::llm::{Call, Role, Tool};
-pub use tools::{Filter, FindRequest, Name, Request, Tools};
+pub use tools::{Filter, FindRequest, Name, Request, SaveRequest, Tools};
 
 /// The computer a model runs on, with the name that the administrator gave it.
 #[derive(Clone, Debug, PartialEq, Eq)]

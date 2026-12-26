@@ -7,15 +7,18 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use sumi_exchange::find::{self, By, Found, Query, ROWS, Refused, Test, Total, VALUE, Value};
+use sumi_exchange::find::{
+    self, By, Cell, Found, FoundColumn, Query, ROWS, Refused, Test, Total, VALUE, Value,
+};
 use sumi_exchange::semantics::{Snapshot, Spot, Worth};
 use sumi_exchange::wire::ReadError;
 
 use crate::context::{BEGIN, END};
+use crate::kept::New;
 use crate::looking::{RESULT, cut};
 use crate::seen::{grouped, is_private, number_of, said, said_column, tables};
 use crate::tools::{self, in_quotes};
-use crate::{Code, FindRequest, Names, Outcome, Target};
+use crate::{Code, FindRequest, Kept, Names, Outcome, Target};
 
 /// What the names of a group's numbers begin with, and what a model calls them for short.
 const OF: [(By, &str, &str); 3] = [
@@ -23,6 +26,7 @@ const OF: [(By, &str, &str); 3] = [
     (By::Smallest, "smallest", "smallest "),
     (By::Largest, "largest", "largest "),
 ];
+const NOT_KEPT: &str = " They are not kept: at most 20,000 rows, 100,000 cells and 1 MiB can be.";
 const NOT_LIKE_THAT: &str =
     "Sumi: This cannot be searched like that. Ask in another way, or tell the user.";
 
@@ -32,13 +36,15 @@ const NOT_LIKE_THAT: &str =
 #[derive(Default)]
 pub struct Tables(BTreeMap<(usize, u64), Table>);
 
-struct Table {
+pub(crate) struct Table {
     title: String,
     columns: Vec<Column>,
+    /// Its rows are kept ones and not those of an app.
+    is_kept: bool,
 }
 
-struct Column {
-    id: u64,
+pub(crate) struct Column {
+    pub(crate) id: u64,
     title: String,
     worth: Option<Worth>,
 }
@@ -82,6 +88,7 @@ impl Tables {
             let table = Table {
                 title: table.node.label.clone(),
                 columns: columns.collect(),
+                is_kept: false,
             };
             self.0.insert((window, id), table);
         }
@@ -94,42 +101,7 @@ impl Tables {
     /// The sentence for the model, for [`Outcome::Bad`].
     pub fn query(&self, asked: &FindRequest, names: &Names) -> Result<(Target, Query), String> {
         let (target, table) = self.table(asked, names)?;
-        let mut filters = Vec::new();
-        for f in &asked.filters {
-            filters.push(table.filter(f)?);
-        }
-        let group = match &asked.group {
-            Some(title) => Some(table.column(title, "")?),
-            None => None,
-        };
-        let of = match &asked.of {
-            Some(title) => Some(table.column(title, "")?),
-            None => None,
-        };
-        if let Some(of) = of.filter(|of| of.worth.is_none()) {
-            return Err(no_worth(&of.title));
-        }
-        let sort = match &asked.sort {
-            None => None,
-            Some(title) => Some((table.by(title, group, of)?, asked.down)),
-        };
-        let query = Query {
-            table: target.spot.node,
-            filters,
-            sort,
-            group: group.map(|group| (group.id, of.map(|of| of.id))),
-            first: asked.first,
-            skip: asked.skip,
-            keep: false,
-        };
-        if sort.is_some() && group.is_none() && query.page().end > ROWS {
-            return Err(format!(
-                "Sumi: A sorted list can be read down to row {}. Use a smaller \"skip\", or a filter.",
-                grouped(ROWS as u64)
-            ));
-        }
-        query.check().map_err(|_| NOT_LIKE_THAT)?;
-        Ok((target, query))
+        Ok((target, table.query(asked, target.spot.node)?))
     }
 
     /// What the model hears of it. `asked` is what [`query`](Tables::query) got, and `found` the answer of the
@@ -138,35 +110,22 @@ impl Tables {
     /// After [`Refused::Changed`] read the window again and call [`seen`](Tables::seen) before the model asks once
     /// more. A column can count something else by now, and then the same question is refused each time.
     ///
+    /// All rows found go to `kept` if the model asked for that, and those of groups always.
+    ///
     /// The code has to be the one of the question. A cell can hold it, as it was read later.
     /// [`Looking`](crate::Looking) takes it out.
     #[must_use]
     pub fn found(
         &self,
         asked: &FindRequest,
-        found: Result<&Found, &Refused>,
+        found: find::Answer,
         names: &Names,
         code: &Code,
+        kept: &mut Kept,
     ) -> Outcome {
-        let query = self.query(asked, names);
-        let (query, table) = match query.and_then(|(_, q)| Ok((q, self.table(asked, names)?.1))) {
-            Ok(both) => both,
-            Err(why) => return Outcome::Bad(why),
-        };
-        let makes_sense = match found {
-            Ok(found) => found.check().and_then(|()| found.answers(&query)),
-            Err(why) => why.answers(&query),
-        };
-        if makes_sense.is_err() {
-            return crate::why(ReadError::Bad);
-        }
-        match found {
-            Ok(found) => {
-                let text = table.told(asked, found);
-                let text = [&code.write(BEGIN), &text, code.write(END).trim_end()].concat();
-                Outcome::Good(cut(&text, RESULT))
-            }
-            Err(why) => table.refused(asked, why),
+        match self.table(asked, names) {
+            Ok((target, table)) => table.found(asked, target.spot.node, found, code, kept),
+            Err(why) => Outcome::Bad(why),
         }
     }
 
@@ -202,8 +161,114 @@ impl Tables {
 }
 
 impl Table {
+    /// Kept rows with these columns. The number of each is its place from 1 on.
+    pub(crate) fn of_kept(columns: &[FoundColumn]) -> Table {
+        let columns = columns.iter().zip(1..).map(|(column, id)| Column {
+            id,
+            title: column.name.clone(),
+            worth: column.worth.clone(),
+        });
+        Table {
+            title: String::new(),
+            columns: columns.collect(),
+            is_kept: true,
+        }
+    }
+
+    /// The question for whoever has the table, which has this number there.
+    pub(crate) fn query(&self, asked: &FindRequest, node: u64) -> Result<Query, String> {
+        let mut filters = Vec::new();
+        for f in &asked.filters {
+            filters.push(self.filter(f)?);
+        }
+        let group = match &asked.group {
+            Some(title) => Some(self.column(title, "")?),
+            None => None,
+        };
+        let of = match &asked.of {
+            Some(title) => Some(self.column(title, "")?),
+            None => None,
+        };
+        if let Some(of) = of.filter(|of| of.worth.is_none()) {
+            return Err(no_worth(&of.title));
+        }
+        let sort = match &asked.sort {
+            None => None,
+            Some(title) => Some((self.by(title, group, of)?, asked.down)),
+        };
+        let query = Query {
+            table: node,
+            filters,
+            sort,
+            group: group.map(|group| (group.id, of.map(|of| of.id))),
+            first: asked.first,
+            skip: asked.skip,
+            keep: asked.keep,
+        };
+        if sort.is_some() && group.is_none() && query.page().end > ROWS {
+            return Err(format!(
+                "Sumi: A sorted list can be read down to row {}. Use a smaller \"skip\", or a filter.",
+                grouped(ROWS as u64)
+            ));
+        }
+        query.check().map_err(|_| NOT_LIKE_THAT)?;
+        Ok(query)
+    }
+
+    /// What the model hears of the answer to that.
+    pub(crate) fn found(
+        &self,
+        asked: &FindRequest,
+        node: u64,
+        found: find::Answer,
+        code: &Code,
+        kept: &mut Kept,
+    ) -> Outcome {
+        let query = match self.query(asked, node) {
+            Ok(query) => query,
+            Err(why) => return Outcome::Bad(why),
+        };
+        let makes_sense = match &found {
+            Ok(found) => found.check().and_then(|()| found.answers(&query)),
+            Err(why) => why.answers(&query),
+        };
+        if makes_sense.is_err() {
+            return crate::why(ReadError::Bad);
+        }
+        match found {
+            Ok(found) => {
+                let sizes = found.rows.iter().filter_map(|row| match &row[..] {
+                    [value, rows, ..] => Some((value.clone(), rows.clone())),
+                    _ => None,
+                });
+                let rest = Rest::of_page(found.page(&query)).with_groups(asked, sizes);
+                let new = kept.take(&found);
+                self.says(asked, &found, &rest, new, code)
+            }
+            Err(why) => self.refused(asked, &why),
+        }
+    }
+
+    /// The result for the model, with the name of the rows if they are kept.
+    pub(crate) fn says(
+        &self,
+        asked: &FindRequest,
+        found: &Found,
+        rest: &Rest<'_>,
+        new: Option<New>,
+        code: &Code,
+    ) -> Outcome {
+        let text = self.told(asked, found, rest, new.as_ref());
+        let text = [&code.write(BEGIN), &text, code.write(END).trim_end()].concat();
+        let text = cut(&text, RESULT);
+        match new {
+            Some(New { name, gone }) => Outcome::Kept { text, name, gone },
+            None => Outcome::Good(text),
+        }
+    }
+
     /// The column with this title. `what_for` ends the sentence if there is none.
-    fn column(&self, title: &str, what_for: &str) -> Result<&Column, String> {
+    pub(crate) fn column(&self, title: &str, what_for: &str) -> Result<&Column, String> {
         let title = plain(title);
         let mut all = self.columns.iter().filter(|c| is_called(&c.title, &title));
         let Some(column) = all.next() else {
@@ -284,11 +349,17 @@ impl Table {
         })
     }
 
-    fn told(&self, asked: &FindRequest, found: &Found) -> String {
+    fn told(
+        &self,
+        asked: &FindRequest,
+        found: &Found,
+        rest: &Rest<'_>,
+        new: Option<&New>,
+    ) -> String {
         let mut out = number_of(found.all, "row");
         // Of groups all are there, and else the page.
         let listed = if asked.group.is_some() {
-            found.rows.len() as u64
+            rest.groups
         } else {
             found.matching
         };
@@ -312,16 +383,19 @@ impl Table {
                  added up, and rows can be missing. Tell the user that.",
             ]);
         }
+        if let Some(new) = new {
+            out.extend([" Kept as ", &new.name, ": ", &number_of(listed, "row"), "."]);
+            if !new.gone.is_empty() {
+                let are = if new.gone.len() == 1 { "is" } else { "are" };
+                out.extend([" ", &new.gone.join(", "), " ", are, " not kept any more."]);
+            }
+        } else if asked.keep && !found.complete {
+            out.push_str(" Nothing is kept.");
+        } else if asked.keep && found.matching > 0 {
+            out.push_str(NOT_KEPT);
+        }
         let skip = u64::from(asked.skip);
-        // What is kept has all rows, and not only the page.
-        let before = if found.kept { asked.skip as usize } else { 0 };
-        let page: Vec<_> = found
-            .rows
-            .iter()
-            .skip(before)
-            .take(asked.first.into())
-            .collect();
-        out.push_str(&match page.len() as u64 {
+        out.push_str(&match rest.page.len() as u64 {
             0 => " No rows to show.\n".into(),
             n => {
                 let [first, last] = [skip + 1, skip + n].map(grouped);
@@ -345,11 +419,15 @@ impl Table {
         for total in &found.totals {
             out.push_str(&self.total(asked, found, total).unwrap_or_default());
         }
-        out.push_str(&group_unknown(asked, found).unwrap_or_default());
+        out.push_str(&rest.group_unknown(found).unwrap_or_default());
         let columns = found.columns.iter();
         let columns = columns.map(|c| said_column(&c.name, c.worth.as_ref(), None));
         out.extend(["columns: ", &columns.collect::<Vec<_>>().join(", "), "\n"]);
-        for row in page {
+        for row in rest.page {
+            // The end of it is cut away in any case.
+            if out.len() > RESULT {
+                break;
+            }
             let cells: Vec<_> = row.iter().map(|cell| said(&cell.text)).collect();
             out.extend(["  ", &cells.join(" "), "\n"]);
         }
@@ -359,7 +437,12 @@ impl Table {
     /// The order of the rows, and how many share the first place.
     fn order(&self, asked: &FindRequest, found: &Found) -> String {
         let Some(title) = &asked.sort else {
-            return "as in the app".into();
+            let order = if self.is_kept {
+                "as they were kept"
+            } else {
+                "as in the app"
+            };
+            return order.into();
         };
         let title_of = |title: &Option<String>| self.column(title.as_deref()?, "").ok();
         let (group, of) = (title_of(&asked.group), title_of(&asked.of));
@@ -418,7 +501,10 @@ impl Table {
             (Some(_), Some(of)) => &of.title,
             _ => &column.name,
         };
-        if worth.unit.is_empty() && of.is_none_or(|of| !is_name(&of.title, title)) {
+        // Those that a group has beside its sum. Added up they mean nothing.
+        let is_end = |(_, _, words): &(By, &str, &str)| title.starts_with(words);
+        let is_end = self.is_kept && OF[1..].iter().any(is_end);
+        if (worth.unit.is_empty() || is_end) && of.is_none_or(|of| !is_name(&of.title, title)) {
             let sort = asked.sort.as_deref()?;
             let is_sorted = self
                 .column(sort, "")
@@ -447,7 +533,7 @@ impl Table {
         ))
     }
 
-    fn refused(&self, asked: &FindRequest, why: &Refused) -> Outcome {
+    pub(crate) fn refused(&self, asked: &FindRequest, why: &Refused) -> Outcome {
         let title = |id: u64| Some(&self.columns.iter().find(|c| c.id == id)?.title);
         let good = |says: &str| Outcome::Good(says.into());
         match why {
@@ -488,13 +574,45 @@ impl Table {
     }
 }
 
-/// The groups of the rows in which the value to group by is not known have a text and no amount.
-fn group_unknown(asked: &FindRequest, found: &Found) -> Option<String> {
-    asked.group.as_ref()?;
-    let column = found.columns.first().filter(|c| c.worth.is_some())?;
-    let groups = found.rows.iter().filter(|row| row[0].amount.is_none());
-    let rows = groups.filter_map(|row| u64::try_from(row[1].amount?).ok());
-    not_known(&column.name, rows.sum(), found.matching)
+/// What is told of the rows of an answer.
+pub(crate) struct Rest<'a> {
+    page: &'a [Vec<Cell>],
+    /// How many groups there are, all of them.
+    groups: u64,
+    /// How many rows are in those of which the value has no amount.
+    unknown: u64,
+}
+
+impl<'a> Rest<'a> {
+    pub(crate) fn of_page(page: &'a [Vec<Cell>]) -> Rest<'a> {
+        Rest {
+            page,
+            groups: 0,
+            unknown: 0,
+        }
+    }
+
+    /// Counts the groups, of which these are the first two cells: the value and the number of rows.
+    pub(crate) fn with_groups(
+        mut self,
+        asked: &FindRequest,
+        all: impl Iterator<Item = (Cell, Cell)>,
+    ) -> Rest<'a> {
+        if asked.group.is_some() {
+            for (value, rows) in all {
+                self.groups += 1;
+                let rows = rows.amount.filter(|_| value.amount.is_none());
+                self.unknown += rows.map_or(0, |rows| rows.try_into().unwrap_or(0));
+            }
+        }
+        self
+    }
+
+    /// The rows in which the value to group by is not known have a text and no amount.
+    fn group_unknown(&self, found: &Found) -> Option<String> {
+        let column = found.columns.first().filter(|c| c.worth.is_some())?;
+        not_known(&column.name, self.unknown, found.matching)
+    }
 }
 
 /// None if all are known.
@@ -654,4 +772,4 @@ fn without_unit<'a>(text: &'a str, unit: &str) -> &'a str {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

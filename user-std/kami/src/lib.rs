@@ -17,7 +17,9 @@ mod view;
 pub use menu::{Menu, MenuKey, MenuRow};
 pub use runtime::line::Line;
 pub use runtime::sheet::{At, Sheet};
-pub use runtime::{App, Background, CloseReply, Export, Pieces, Reader, WindowRequest};
+pub use runtime::{
+    App, Background, CloseReply, Export, ExportRequest, Pieces, Reader, WindowRequest,
+};
 pub use state::{Binding, State};
 use std::{
     borrow::Cow,

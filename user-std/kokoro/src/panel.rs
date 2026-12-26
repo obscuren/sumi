@@ -14,7 +14,7 @@ use crate::view::{
     boxes, escapes, goes, input, matches, paragraph, scroll,
 };
 use crate::window::{Face, Said};
-use crate::{Window, trail};
+use crate::{Window, slip, trail};
 
 /// The name with its menu, also in a window that can go to the top.
 pub(crate) const WHO: u64 = 14;
@@ -194,10 +194,18 @@ pub(crate) fn panel(window: &Window, env: &kami::Environment) -> View {
     needs += listed;
     needs += long.as_ref().map_or(0, |to| size.lines(to));
     window.sheet().runner(needs);
-    let talks = needs - ABOVE + TOP + OVER_BOX + TALK_LEAST;
+    let over = needs - ABOVE + TOP + OVER_BOX;
+    let talks = over + TALK_LEAST;
+    // The slip belongs to its answer, so with an earlier question it is not there.
+    let picked = window.picked().get().first().copied().unwrap_or(0);
+    let offered = face.slip.as_ref();
+    let offered = offered.filter(|slip| slip.is_at(picked.wrapping_sub(1), face.runs));
+    let wants = offered.map(|its| (its.ticket, over + its.high(slip_size(size))));
+    window.wants(wants);
+    let opens = wants.map_or(talks, |(_, high)| high.max(talks));
     window
         .sheet()
-        .opens(window.unseen().map(|high| high.max(talks)));
+        .opens(window.unseen().map(|high| high.max(opens)));
     let fits = height >= needs - listed + shown;
 
     let mut seen: Vec<u64> = labels.iter().map(|label| label.key).collect();
@@ -244,7 +252,10 @@ pub(crate) fn panel(window: &Window, env: &kami::Environment) -> View {
             all.push(if face.open {
                 Row::new((side(), what_goes(window, &face, size), side())).grow(1)
             } else {
-                talk(window, &face, size)
+                let slip = offered.map(|its| {
+                    slip::card(window, its, slip_size(size), height.saturating_sub(over))
+                });
+                talk(window, &face, size, slip)
             });
             all.push(space(0, OVER_BOX.saturating_sub(2 * gap)));
             // The answer moves once too, and not with each app that goes.
@@ -316,13 +327,23 @@ fn labels(window: &Window, face: &Face, size: Size, field: u32) -> (Vec<Chip>, u
     (all, lines)
 }
 
-/// The questions, and the answer to the picked one.
-fn talk(window: &Window, face: &Face, size: Size) -> View {
+fn slip_size(size: Size) -> Size {
+    Size {
+        width: SLOT.min(size.width),
+        ..size
+    }
+    .area()
+}
+
+/// The questions, and the answer to the picked one, with the slip at its right if there is room for both.
+fn talk(window: &Window, face: &Face, size: Size, slip: Option<View>) -> View {
     let gap = size.gap;
     let asked = ASKED.min(size.width / 3);
     let left = size.width.saturating_sub(asked + BETWEEN);
     let beside_slot = left.saturating_sub(BETWEEN + SLOT);
-    let wide = if beside_slot < 400 { left } else { beside_slot };
+    let has_slot = beside_slot >= 400;
+    let wide = if has_slot { beside_slot } else { left };
+    let (beside, below) = if has_slot { (slip, None) } else { (None, slip) };
     let rows = face.turns.iter().zip(1..);
     let rows = rows.map(|(turn, at)| (at, turn.question.text.chars().take(200).collect()));
     let its = window.clone();
@@ -344,8 +365,12 @@ fn talk(window: &Window, face: &Face, size: Size) -> View {
     let turn = turn.and_then(|at| Some((picked, face.turns.get(at)?)));
     let newest = picked as usize == face.turns.len();
     let holds = turn.is_some_and(|(at, said)| trail::holds(window, at - 1, said));
-    let answer = scroll(answer(window, turn, newest), TALK + (picked << 40), window);
-    Row::new((
+    let mut said = answer(window, turn, newest);
+    if let Some(slip) = below {
+        said = Column::new((said, slip)).grow(0);
+    }
+    let answer = scroll(said, TALK + (picked << 40), window);
+    let mut all = vec![
         space(SIDE.saturating_sub(gap), 0),
         questions,
         space(BETWEEN.saturating_sub(2 * gap), 0),
@@ -355,8 +380,14 @@ fn talk(window: &Window, face: &Face, size: Size) -> View {
             .least(wide.min(ANSWER), 0)
             .grow(0),
         space(0, 0).grow(1),
-    ))
-    .grow(1)
+    ];
+    if let Some(slip) = beside {
+        // In a low panel it scrolls.
+        let slip = scroll(slip, PARTS + 13, window).quiet();
+        all.push(slip.least(SLOT, 0).grow(0));
+        all.push(space(SIDE.saturating_sub(gap), 0));
+    }
+    Row::new(all).grow(1)
 }
 
 fn answer(window: &Window, turn: Option<(u64, &Said)>, newest: bool) -> View {

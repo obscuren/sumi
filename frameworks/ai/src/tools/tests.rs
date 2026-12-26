@@ -5,7 +5,7 @@ use super::*;
 use crate::code::tests::k7qd;
 use crate::{Conversation, Date, Piece, now};
 
-const ALL: Tools = Tools(Tools::WINDOWS.0 | Tools::LOOK.0 | Tools::FIND.0);
+const ALL: Tools = Tools(Tools::WINDOWS.0 | Tools::LOOK.0 | Tools::FIND.0 | Tools::SAVE.0);
 const HERE: About<'_> = About {
     place: "another computer (My Mac)",
     called: Some("Qwen3.8 27B"),
@@ -17,19 +17,21 @@ pub(crate) fn tried(what: &str) -> String {
     words[what].as_str().unwrap().into()
 }
 
-/// What was tried and cannot be done yet: a `find` in what a command gives, and one that keeps its rows.
-const LEFT_OUT: [(&str, &str); 4] = [
-    ("add up, sort and keep", "add up and sort"),
-    (", in what a command that reads gives, or in kept rows", ""),
+/// What was tried and cannot be done yet: a `find` in what a command gives, and a file for Excel.
+const LEFT_OUT: [(&str, &str); 3] = [
     (
-        " of the table, of the command, or of kept rows, such as @rows1.",
-        " of the table.",
+        ", in what a command that reads gives, or in kept rows",
+        " or in kept rows",
     ),
-    (" These rows are always kept.", ""),
+    (
+        " of the table, of the command, or of kept rows",
+        " of the table or of kept rows",
+    ),
+    (" xlsx is for Excel.", ""),
 ];
 
 /// The tried words without that.
-fn without_keep(text: &str) -> String {
+fn without_the_rest(text: &str) -> String {
     let words = LEFT_OUT.iter();
     words.fold(text.to_owned(), |text, (words, now)| {
         text.replace(words, now)
@@ -56,18 +58,21 @@ fn told(name: &str, arguments: &str) -> String {
 #[test]
 fn the_tools_are_the_tried_ones() {
     let tried = include_str!("tried.json");
-    assert!(LEFT_OUT.iter().all(|(words, _)| tried.contains(words)));
-    let mut tried: Vec<Value> = serde_json::from_str(&without_keep(tried)).unwrap();
+    let all = [tried, &self::tried("rules")].concat();
+    assert!(LEFT_OUT.iter().all(|(words, _)| all.contains(words)));
+    let mut tried: Vec<Value> = serde_json::from_str(&without_the_rest(tried)).unwrap();
     for entry in &mut tried {
         let arguments = &mut entry["function"]["parameters"]["properties"];
         if let Some(arguments) = arguments.as_object_mut() {
             arguments.remove("with");
-            arguments.remove("keep");
+        }
+        if let Some(kind) = arguments.get_mut("kind") {
+            kind["enum"] = json!(["csv"]);
         }
     }
     let list = ALL.list();
     let names: Vec<_> = list.iter().map(|tool| tool.name.as_str()).collect();
-    assert_eq!(names, ["windows", "look", "find"]);
+    assert_eq!(names, ["windows", "look", "find", "save"]);
     for tool in list {
         let known = tried
             .iter()
@@ -86,18 +91,16 @@ fn the_tools_are_the_tried_ones() {
     assert!(Tools::default().list().is_empty());
 }
 
-/// With all tools they are the tried ones, but for the first paragraph and the two lines on tools
-/// that nobody can offer yet.
+/// With all tools they are the tried ones, but for the first paragraph, and what nobody can offer
+/// yet.
 #[test]
 fn the_rules_are_the_tried_ones() {
     let rules = ALL.rules(&HERE, &k7qd());
-    let tried = without_keep(&tried("rules")).replace("CODE", "K7QD");
+    let tried = without_the_rest(&tried("rules")).replace("CODE", "K7QD");
     let (_, tried) = tried.split_once("\n\n").unwrap();
-    let left_out = |line: &&str| {
-        !line.starts_with("- Use act and save") && !line.starts_with("- Send to the web")
-    };
+    let left_out = |line: &&str| !line.starts_with("- Send to the web");
     let kept: Vec<_> = tried.lines().filter(left_out).collect();
-    assert_eq!(kept.len() + 2, tried.lines().count());
+    assert_eq!(kept.len() + 1, tried.lines().count());
     let (itself, rest) = rules.split_once("\n\n").unwrap();
     assert_eq!(rest.lines().collect::<Vec<_>>(), kept);
     assert!(!rest.ends_with('\n'));
@@ -108,6 +111,22 @@ fn the_rules_are_the_tried_ones() {
          You can do what your tools do, and nothing else. You see no screen, only what a tool gives you. \
          You remember this conversation until the user starts a new one, and nothing after that."
     );
+}
+
+#[test]
+fn only_the_user_can_save_a_file_and_no_tool_can_sort_a_window() {
+    for tools in [Tools::FIND, ALL] {
+        let rules = tools.rules(&HERE, &k7qd());
+        assert!(rules.contains("A sorted result changes no window."));
+        assert_eq!(
+            rules.contains("save only offers a file"),
+            tools.has(Tools::SAVE)
+        );
+        assert_eq!(
+            rules.contains("the user must approve it twice"),
+            tools.has(Tools::SAVE)
+        );
+    }
 }
 
 #[test]
@@ -143,6 +162,11 @@ fn a_sign_in_a_value_is_the_one_of_the_app() {
     };
     assert_eq!(find.sort.as_deref(), Some("<s>"));
     assert_eq!(find.filters[0].value, "x <tool_call> ‹b");
+    let asked = r#"{"rows":"@rows1","columns":["‹s>","‹b"],"name":"Orders","kind":"csv"}"#;
+    let Ok(Request::Save(save)) = read("save", asked) else {
+        panic!()
+    };
+    assert_eq!(save.columns, ["<s>", "‹b"]);
 }
 
 #[test]
@@ -263,6 +287,7 @@ fn every_schema_reads_its_own_example() {
                 let one = Value::Object(whole(each));
                 vec![Value::Array(vec![]), Value::Array(vec![one; *most])]
             }
+            Kind::Texts => vec![Value::Array(vec!["a".into()]), Value::Array(vec![])],
         }
     }
     fn whole(arguments: &[Argument]) -> Map<String, Value> {
@@ -378,7 +403,7 @@ fn a_key_twice_is_refused() {
 fn an_invented_tool_is_told_the_real_ones() {
     assert_eq!(
         told("search", "{}"),
-        "Sumi: There is no tool \"search\". There are: windows, look, find."
+        "Sumi: There is no tool \"search\". There are: windows, look, find, save."
     );
     // One that exists and was not offered is none.
     let look = call("look", r#"{"window":"@a1"}"#);
@@ -451,8 +476,8 @@ fn nothing_is_repaired() {
             "Sumi: \"skip\" has to be 0 or more.",
         ),
         (
-            r#"{"in":"@a1","keep":true}"#,
-            "Sumi: find has no argument keep. It has: in, where, sort, down, group, of, first, skip.",
+            r#"{"in":"@a1","with":{}}"#,
+            "Sumi: find has no argument with. It has: in, where, sort, down, group, of, first, skip, keep.",
         ),
         (
             r#"{"in":"Orders"}"#,
@@ -596,4 +621,60 @@ fn a_whole_number_may_have_a_point() {
     }
     assert!(find(r#""first":51.0"#).is_err_and(|why| why.contains("from 1 to 50")));
     assert!(find(r#""skip":-1.0"#).is_err_and(|why| why.contains("0 or more")));
+}
+
+#[test]
+fn a_save_is_read_whole() {
+    let save =
+        r#"{"rows":"@rows1","columns":["Customer","sum of Total"],"name":"Spending","kind":"csv"}"#;
+    let Ok(Request::Save(save)) = read("save", save) else {
+        panic!("it is a save")
+    };
+    assert_eq!(save.rows.as_str(), "@rows1");
+    assert_eq!(save.columns, ["Customer", "sum of Total"]);
+    assert_eq!(save.name, "Spending");
+    assert_eq!(format!("{save:?}"), "SaveRequest { .. }");
+    for (columns, says) in [
+        (
+            r#""Customer""#,
+            "Sumi: \"columns\" has to be a list, and not in quotes.",
+        ),
+        ("[1]", "Sumi: Each part of \"columns\" has to be text."),
+    ] {
+        let save = format!(r#"{{"rows":"@rows1","columns":{columns},"name":"a","kind":"csv"}}"#);
+        assert_eq!(told("save", &save), says);
+    }
+    let table = r#"{"rows":"Orders","columns":["a"],"name":"a","kind":"csv"}"#;
+    assert_eq!(
+        told("save", table),
+        "Sumi: \"Orders\" is no name that was given. Call find with \"keep\": true first; it gives the name."
+    );
+}
+
+#[test]
+fn xlsx_is_told_what_there_is() {
+    let save =
+        |kind: &str| format!(r#"{{"rows":"@rows1","columns":["a"],"name":"a","kind":"{kind}"}}"#);
+    let only = "Sumi: Only csv can be written yet. Excel opens it too.";
+    assert_eq!(told("save", &save("xlsx")), only);
+    assert_eq!(
+        told("save", &save("pdf")),
+        "Sumi: \"kind\" has to be one of: csv."
+    );
+    // Another tool has no such word.
+    assert!(told("look", r#"{"kind":"xlsx"}"#).contains("no argument kind"));
+}
+
+#[test]
+fn a_find_can_keep_its_rows() {
+    let keeps = |rest: &str| match read("find", &format!(r#"{{"in":"@rows12"{rest}}}"#)) {
+        Ok(Request::Find(find)) => (find.table.as_str().to_owned(), find.keep),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(keeps(r#","keep":true"#), ("@rows12".into(), true));
+    assert_eq!(keeps(""), ("@rows12".into(), false));
+    // Without `save` its text names no such tool.
+    let find = |tools: Tools| tools.list().into_iter().find(|t| t.name == "find").unwrap();
+    assert!(find(ALL).schema.contains("for save or another find"));
+    assert!(!find(Tools::FIND | Tools::LOOK).schema.contains("save"));
 }

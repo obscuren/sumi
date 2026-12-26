@@ -5,7 +5,7 @@ audience: internals
 subsystem: kami
 topic: rows-and-clicks
 status: current
-verified_at: "b6dcf4fc6dd4e3b9fba0e2bad595c80c05777a2f"
+verified_at: "3066bec45927e33dc5da187db9a98cf1bce7c7c1"
 order: 15
 sources:
   - user-std/sumi-ui/src/pictures.rs
@@ -47,6 +47,8 @@ sources:
   - user-std/kami/src/runtime/clipboard/tests/strip.rs
   - user-std/kami/src/runtime/clipboard/tests/typing.rs
   - user-std/kami/src/runtime/clipboard/tests/views.rs
+  - user-std/kami/src/runtime/clipboard/tests/views/exporting.rs
+  - user-std/kami/src/runtime/exporting.rs
   - user-std/kami/src/runtime/views.rs
   - user-std/kami/src/runtime/drag.rs
   - user-std/kami/src/runtime/draw.rs
@@ -449,6 +451,22 @@ the proof of its press is there. Only a request that is made during a turn of in
 drops any other, or a job that ends could open a window with a press that was for something else.
 The desktop decides in the end (`Keyboard::issue` and `Keyboard::exchange` of `windowd`). Of the keys
 it accepts only a plain Return, and Super+O if the document picker has not used its proof.
+
+**A button that saves a file goes by the very same rule** (`ExportRequest` in `runtime/exporting.rs`). `Views` keeps
+one thing that the last press has asked for: nothing, a window or a file (`Asked`). So a press can never have both,
+and there is no second rule that could differ. If one turn asks for both, the window opens, as only the file has
+somebody who hears that it was not saved. For a file the desktop accepts Super+S in the place of Super+O.
+
+The app has to hear what became of each file. So `ExportRequest` is open only during a turn whose press can still
+have something. At any other time while an app holds the request, `ask` keeps the answer, and the app hears a no at the start of the next turn of the
+loop, which does not wait then. It could not hear it in `ask` itself: its handler can hold a borrow that `completed`
+needs. The app holds the request in `Offers`. When the last holder goes away, it delivers pending refusals.
+With no app left to do that, a later `ask` calls the callback immediately with `false`. A file that was taken
+and is dropped later says no when its `Answer` goes away, whatever dropped it. A press can stay without a proof, for example if `windowd` handled
+it more than 2 seconds late. `Views::deadline` wakes the loop then, so that the app does not wait for ever. A key that
+repeats has no proof of its own. A request from it is refused, for a window as for a file.
+
+`Saving` holds the one file that the desktop has not answered for, whether it came from a button or from Super+S.
 
 A press that did nothing has a proof too, and the desktop would accept it. That is one behind a lost
 paste (see `Scene::lost` below), one from before a dialog that opened while it waited, or one that came when

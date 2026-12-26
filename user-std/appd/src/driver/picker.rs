@@ -2,8 +2,9 @@
 //! reply endpoint. Only the broker can deliver the selected read connection.
 use super::*;
 use appd::{
-    picker::{Publication, SaveAs, Staged},
+    picker::{Publication, SaveAs, Staged, Taken},
     policy::Subject,
+    system::SystemApp,
 };
 use std::{
     os::sumi::handle::IntoRawHandle,
@@ -37,9 +38,30 @@ enum Step {
     Choosing(Receiver<Option<Prepared>>),
     Publishing(Publication),
 }
+/// Who asks. An ordinary app is compared again with its bundle and its installation. A sealed one
+/// is what it was started as, from the boot image, and has no bundle that could change.
+enum Asker {
+    Installed(Entry, Subject),
+    Sealed(&'static SystemApp),
+}
+impl Asker {
+    fn id(&self) -> &str {
+        match self {
+            Self::Installed(entry, _) => &entry.manifest.application.id,
+            Self::Sealed(app) => app.id,
+        }
+    }
+    /// A sealed app only ever makes a new file.
+    fn taken(&self) -> Taken {
+        match self {
+            Self::Installed(..) => Taken::Replace,
+            Self::Sealed(_) => Taken::Number,
+        }
+    }
+}
 pub(super) struct Pending {
     instance: Instance,
-    subject: Subject,
+    asker: Arc<Asker>,
     reply: Option<OwnedHandle>,
     until: u64,
     step: Step,
@@ -76,8 +98,7 @@ fn directory(view: Handle, path: &str, until: u64) -> Option<OwnedHandle> {
 
 fn prepare(
     request: Request,
-    entry: Entry,
-    who: Subject,
+    asker: &Asker,
     until: u64,
     cancelled: &AtomicBool,
 ) -> Option<Prepared> {
@@ -96,7 +117,7 @@ fn prepare(
     if cancelled.load(Ordering::Acquire) || clock_get() >= until {
         return None;
     }
-    let app = &entry.manifest.application.id;
+    let app = asker.id();
     let (choice, destination) = match request {
         Request::Open => {
             let (file, name) =
@@ -115,6 +136,7 @@ fn prepare(
                 folder,
                 app,
                 &name,
+                asker.taken(),
                 bytes.len(),
                 until,
                 cancelled,
@@ -131,17 +153,20 @@ fn prepare(
         return None;
     }
 
-    // Reopen the current bundle and its dependencies after the user chose.
-    // The main loop separately checks the live installation generation.
-    let path = match entry.location.origin {
-        Origin::System => "/applications".to_owned(),
-        Origin::Home => format!("{home}/applications"),
-    };
     let end = deadline_after(STARTUP).min(until);
-    let root = directory(raw(&view), &path, end)?;
-    let code = sumi_bundle::guest::pin_code(raw(&root), raw(&view), &entry, 8 << 20, end).ok()?;
-    if code.digest() != who.code || code.source() != entry.source {
-        return None;
+    if let Asker::Installed(entry, who) = asker {
+        // Reopen the current bundle and its dependencies after the user chose.
+        // The main loop separately checks the live installation generation.
+        let path = match entry.location.origin {
+            Origin::System => "/applications".to_owned(),
+            Origin::Home => format!("{home}/applications"),
+        };
+        let root = directory(raw(&view), &path, end)?;
+        let code =
+            sumi_bundle::guest::pin_code(raw(&root), raw(&view), entry, 8 << 20, end).ok()?;
+        if code.digest() != who.code || code.source() != entry.source {
+            return None;
+        }
     }
     if let Some(before) = destination {
         // Never follow a replacement directory after the protected prompt.
@@ -155,13 +180,16 @@ fn prepare(
 }
 
 impl Driver {
+    /// Whether the desktop can show the box now, for a program of this session.
+    fn can_ask(&self, i: Instance) -> bool {
+        i.session == self.generation
+            && self.desktop.as_ref().is_some_and(|d| !d.locked)
+            && self.access.pending.is_none()
+            && self.access.optional.is_none()
+            && self.broker.check_launch().is_ok()
+    }
     fn picker_subject(&self, i: Instance) -> Option<Subject> {
-        if i.session != self.generation
-            || self.desktop.as_ref()?.locked
-            || self.access.pending.is_some()
-            || self.access.optional.is_some()
-            || self.broker.check_launch().is_err()
-        {
+        if !self.can_ask(i) {
             return None;
         }
         let child = self.children.get(&i)?;
@@ -181,6 +209,38 @@ impl Driver {
                     && profile.installation == who.installation
             }))
         .then_some(who)
+    }
+    /// Whether this copy was started as `app` and runs.
+    fn sealed_asks(&self, i: Instance, app: &SystemApp) -> bool {
+        self.can_ask(i)
+            && self.children.get(&i).is_some_and(|child| {
+                child.instance == i
+                    && child.owner.uid == self.owner.uid
+                    && child.system().is_some_and(|its| std::ptr::eq(its, app))
+            })
+            && self
+                .broker
+                .running()
+                .any(|(instance, _, ready)| instance == i && ready)
+    }
+    /// Who asks, if it may: to `save` a file, or to open one.
+    fn asker(&self, i: Instance, save: bool) -> Option<Asker> {
+        match self.children.get(&i)?.system() {
+            Some(app) => {
+                (app.asks_for_files(save) && self.sealed_asks(i, app)).then_some(Asker::Sealed(app))
+            }
+            None => {
+                let who = self.picker_subject(i)?;
+                let entry = self.access.entries.get(&i)?.clone();
+                Some(Asker::Installed(entry, who))
+            }
+        }
+    }
+    fn still_asks(&self, i: Instance, asker: &Asker) -> bool {
+        match asker {
+            Asker::Installed(_, who) => self.picker_subject(i) == Some(*who),
+            Asker::Sealed(app) => self.sealed_asks(i, app),
+        }
     }
 
     pub(super) fn pick(&mut self, i: Instance, epoch: u64, serial: u64, reply: OwnedHandle) {
@@ -223,7 +283,7 @@ impl Driver {
         if matches!(request, Request::Open) && self.broker.outdated(i) {
             return;
         }
-        let Some(subject) = self.picker_subject(i) else {
+        let Some(asker) = self.asker(i, matches!(request, Request::Save { .. })) else {
             return;
         };
         let proof = Evidence {
@@ -240,7 +300,8 @@ impl Driver {
         {
             return;
         }
-        let entry = self.access.entries[&i].clone();
+        let asker = Arc::new(asker);
+        let its = asker.clone();
         let wake = handle_duplicate(raw(&self.port), rights::WRITE)
             .ok()
             .map(own);
@@ -251,7 +312,7 @@ impl Driver {
         if thread::Builder::new()
             .stack_size(256 << 10)
             .spawn(move || {
-                let file = prepare(request, entry, subject, until, &stop);
+                let file = prepare(request, &its, until, &stop);
                 if send.send(file).is_ok()
                     && let Some(port) = wake
                 {
@@ -262,7 +323,7 @@ impl Driver {
         {
             self.picker = Some(Pending {
                 instance: i,
-                subject,
+                asker,
                 reply: Some(reply),
                 until,
                 step: Step::Choosing(result),
@@ -277,7 +338,7 @@ impl Driver {
         };
         if let Some(reply) = &pending.reply
             && (clock_get() >= pending.until
-                || self.picker_subject(pending.instance) != Some(pending.subject)
+                || !self.still_asks(pending.instance, &pending.asker)
                 || !matches!(
                     wait_one(raw(reply), SIG_PEER_CLOSED, 0),
                     Err(Error::TimedOut)

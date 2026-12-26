@@ -1067,7 +1067,8 @@ container!(
     /// While it is open the app gets no other document either, see
     /// [`on_document`](crate::App::on_document). Super+S still calls
     /// [`on_export`](crate::App::on_export), so that an app can save as an answer to its own
-    /// question. If yours should not, return `None` there.
+    /// question. If yours should not, return `None` there. A button in it can save with an
+    /// [`ExportRequest`](crate::ExportRequest).
     ///
     /// It has no key of its own that closes it. Leave it out of the window to do that. The
     /// [`label`](View::label) is its name for a reader, and is not shown.

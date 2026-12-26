@@ -5,7 +5,7 @@ audience: developers
 subsystem: applications
 topic: file-types
 status: current
-verified_at: "b6dcf4fc6dd4e3b9fba0e2bad595c80c05777a2f"
+verified_at: "3066bec45927e33dc5da187db9a98cf1bce7c7c1"
 order: 10
 sources:
   - user-std/sumi-bundle/src/lib.rs
@@ -151,7 +151,7 @@ What to expect in `on_document`:
 - The name is only for showing. You get no path and no access to other files in
   the folder.
 - **You cannot write to the file.** Save to the app's private storage instead, or
-  offer the user a copy with `App::on_export`.
+  offer the user a copy with `App::on_export`, or [with a button](../kami/clicks-and-keys.md#let-a-button-save-a-file).
 - Return an error if you cannot use the file. `open` then says that your app
   could not open it. If the file had started your app, the app ends.
 - Be quick. The desktop ends an app that does not answer within 8 seconds. Do slow

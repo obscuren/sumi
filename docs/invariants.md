@@ -4,7 +4,7 @@ See [ARM platform invariants](arm64.md#platform-invariants) for the correspondin
 
 The rules that must always hold for Sumi to be correct and safe, in one place. Each entry is meant to be read on its own: it says the rule in plain words, why it matters, where the code enforces it and what checks it. You should not need to open another file to understand an entry; open the code only to verify it.
 
-**As of 26 December 2026** · Assistant round 2, a model that looks into windows (AI6 in section 19, D7h, D7u), windows that others cover, and searches in the tables of an app, which a model with tools can ask for (AI6, D7h, D7u): host tests, and for the look step 7 of `kokoro-check` on x86 and aarch64, which passed that day: `llmfake` had Kokoro look into the terminal, which Print Shop covered. A search ran in step 8 on both that day. A new run disk has a model that is set up for tools. Before that, a model that asks which windows are open (AI1, AI4, AI6 and AI7 in section 19, D7u): host tests, and step 6 of `kokoro-check` on x86 and aarch64, which passed that day: `llmfake` asked for the windows, got the names and answered. How the clock's rate is found (X12): host tests, and two kernel tests on x86, which passed that day. Assistant round 2, Kokoro's window (AI6 in section 19): host tests, and `kokoro-check` on x86 and aarch64, which passed that day: Kokoro opened from the launcher, read what is in the terminal's window, looked again when it came back to the front, and closed. Then a question to `llmfake` was asked in its panel. Assistant round 1, language models (AI1 to AI5 in section 19, with changes to D7j, NET14 and K-R6): its host tests pass, and its steps in the `fude-net`, `graphical` and login boots passed on x86 and aarch64 on 24 December 2026 (`e751a628`), and those of `ask -c` on 25 December 2026. The change after them, with which `llmd` refuses a changed place and tells why a model cannot be used, passed its own steps in the `fude-net` boot on both, that day too (`f0c657ee`). In a trial that day `ask` got answers from a real model on the Mac, on both. No real server on the internet was asked. Phase 12 part B, TLS: whom programs trust (NET12, NET13), who has the certificates (NET14, N2, F1), ring (T11) and TCP on `lo` (NET6). Its host tests pass, and its steps in the login and `fude-net` boots passed on x86 and aarch64 on 23 December 2026; no real website was contacted. The change to TCP on `lo` and `write_vectored` on a `TcpStream` were in those runs too. Phase 12 part A, the kernel's wall clock (X11, with changes to B3, B14, N10, A8, D7j, K-C1, K-R3, K-R4 and NET7): its host tests, its kernel tests and its steps in the boots passed on both architectures that day too (X11 says what has no check). Before that: phase 11 networking, milestones 1 to 5 (the owner's check against the internet is still open). Milestone 5: Rust's `std::net` over `netd` (T2, NET4), sockets that several threads share (NET6), the kernel's `stream_peek` (C6, L7, M7), and `nc` and `fetch` moved onto `std::net`. Its guest checks (`stdnet` in the login boot) and the kernel tests passed on x86 and aarch64 (`4ad9f760`), and again with KuraFS Stage 7 merged in (`aaa8a993`). Milestone 4 was merged into main that day: the tools `net`, `ifconfig`, `ping`, `host`, `nc` and `fetch`, rulings R2, R3, R5, R7 and R8 (NET5, NET8, NET10, D7j), Fude's `only net` (N2), the network card of the aarch64 machine (V5) and `netd` finding next hops itself (NET11). Its guest checks passed on x86 and on aarch64 with the card, before its fix wave and before NET11, and again on both with the milestone's final code (`9c132226`, 22 December 2026); each entry's status says what it covers. Milestones 1 to 3 (the `virtio-net` driver, `netd` and `dnsd`, §18, with the kernel's one-way streams, `stream_info` and `handle_info`, C6, C7, H9; NET9 for `dnsd`), with milestone 2's fix wave (Task 11) and milestone 3's (Task 10), and rulings R1, R4, R6 and R9. The guest checks of milestones 2 and 3 (`netcheck` and `dnscheck` in the login boot) passed; milestone 3's ran before its fix wave, whose program changes ran in no guest boot of milestone 3, by the owner's choice, and first ran in milestone 4's (NET9 says which paths have not). Networking has a documentation subsystem (`docs/subsystems/networking/`). Main's stabilisation S1–S3 and its KuraFS recovery documentation were merged in before milestone 3 closed. Before that: Kura Stage 6 merged into main (6F–6M; what it left is the Stage 6 plan's "Moved to Stage 7"; no guest suite ran on the merged tree, by the owner's choice), on top of Kura Stage 5 and shutdown. The local `run` profile starts graphical login. `run --console` and the normal boot checks use the console profile. Both use a single early boot module and a sealed `sys` volume. The desktop has a separate [release review](desktop-release.md).
+**As of 26 December 2026** · Assistant round 2, a model that looks into windows (AI6 in section 19, D7h, D7u), windows that others cover, and searches in the tables of an app, which a model with tools can ask for (AI6, D7h, D7u), and a new file that it can offer (AI6, D7d, D7h, D7j): host tests, and for the look step 7 of `kokoro-check` on x86 and aarch64, which passed that day: `llmfake` had Kokoro look into the terminal, which Print Shop covered. A search ran in step 8 on both that day. Step 9 checks a new CSV file and what happens if its name is taken. A new run disk has a model that is set up for tools. Before that, a model that asks which windows are open (AI1, AI4, AI6 and AI7 in section 19, D7u): host tests, and step 6 of `kokoro-check` on x86 and aarch64, which passed that day: `llmfake` asked for the windows, got the names and answered. How the clock's rate is found (X12): host tests, and two kernel tests on x86, which passed that day. Assistant round 2, Kokoro's window (AI6 in section 19): host tests, and `kokoro-check` on x86 and aarch64, which passed that day: Kokoro opened from the launcher, read what is in the terminal's window, looked again when it came back to the front, and closed. Then a question to `llmfake` was asked in its panel. Assistant round 1, language models (AI1 to AI5 in section 19, with changes to D7j, NET14 and K-R6): its host tests pass, and its steps in the `fude-net`, `graphical` and login boots passed on x86 and aarch64 on 24 December 2026 (`e751a628`), and those of `ask -c` on 25 December 2026. The change after them, with which `llmd` refuses a changed place and tells why a model cannot be used, passed its own steps in the `fude-net` boot on both, that day too (`f0c657ee`). In a trial that day `ask` got answers from a real model on the Mac, on both. No real server on the internet was asked. Phase 12 part B, TLS: whom programs trust (NET12, NET13), who has the certificates (NET14, N2, F1), ring (T11) and TCP on `lo` (NET6). Its host tests pass, and its steps in the login and `fude-net` boots passed on x86 and aarch64 on 23 December 2026; no real website was contacted. The change to TCP on `lo` and `write_vectored` on a `TcpStream` were in those runs too. Phase 12 part A, the kernel's wall clock (X11, with changes to B3, B14, N10, A8, D7j, K-C1, K-R3, K-R4 and NET7): its host tests, its kernel tests and its steps in the boots passed on both architectures that day too (X11 says what has no check). Before that: phase 11 networking, milestones 1 to 5 (the owner's check against the internet is still open). Milestone 5: Rust's `std::net` over `netd` (T2, NET4), sockets that several threads share (NET6), the kernel's `stream_peek` (C6, L7, M7), and `nc` and `fetch` moved onto `std::net`. Its guest checks (`stdnet` in the login boot) and the kernel tests passed on x86 and aarch64 (`4ad9f760`), and again with KuraFS Stage 7 merged in (`aaa8a993`). Milestone 4 was merged into main that day: the tools `net`, `ifconfig`, `ping`, `host`, `nc` and `fetch`, rulings R2, R3, R5, R7 and R8 (NET5, NET8, NET10, D7j), Fude's `only net` (N2), the network card of the aarch64 machine (V5) and `netd` finding next hops itself (NET11). Its guest checks passed on x86 and on aarch64 with the card, before its fix wave and before NET11, and again on both with the milestone's final code (`9c132226`, 22 December 2026); each entry's status says what it covers. Milestones 1 to 3 (the `virtio-net` driver, `netd` and `dnsd`, §18, with the kernel's one-way streams, `stream_info` and `handle_info`, C6, C7, H9; NET9 for `dnsd`), with milestone 2's fix wave (Task 11) and milestone 3's (Task 10), and rulings R1, R4, R6 and R9. The guest checks of milestones 2 and 3 (`netcheck` and `dnscheck` in the login boot) passed; milestone 3's ran before its fix wave, whose program changes ran in no guest boot of milestone 3, by the owner's choice, and first ran in milestone 4's (NET9 says which paths have not). Networking has a documentation subsystem (`docs/subsystems/networking/`). Main's stabilisation S1–S3 and its KuraFS recovery documentation were merged in before milestone 3 closed. Before that: Kura Stage 6 merged into main (6F–6M; what it left is the Stage 6 plan's "Moved to Stage 7"; no guest suite ran on the merged tree, by the owner's choice), on top of Kura Stage 5 and shutdown. The local `run` profile starts graphical login. `run --console` and the normal boot checks use the console profile. Both use a single early boot module and a sealed `sys` volume. The desktop has a separate [release review](desktop-release.md).
 
 **Running the checks.** Host tests (the `crates/sumi-*` and xtask) run with `cargo test`, never `cargo test --workspace`. `cargo xtask test` runs them and then every ktest and boot in QEMU: since `2376f42` its boots run in parallel, at most 3 at once (`--jobs <n>`; `--jobs 1` runs them one after another), each reporting its time. The three host failures recorded on `cecb03fc` were `sumi-config`'s `consoles_fit_the_memory` and `desktop_is_optional_and_only_windowd_keeps_registration` (the K2 panel quota and scripted desktop floor), and xtask's `no_uid_gates` (N10; KuraFS stored record ownership). The housekeeping changes passed these checks and both standard per-architecture suites ([23 December evidence](engineering/networking/guest-network-checks.md#housekeeping-23-december-2026)). `cargo xtask test --all-arch` runs both targets and the additional architecture checks. `cargo xtask test --boots` runs the boots without the host tests. One ktest runs alone with `cargo xtask ktest <name>`, and `--repeat <n>` runs it n times in one boot, which is how the race tests named below were repeated.
 
@@ -1974,6 +1974,22 @@ A copy from a `Paragraph` offers the selected bytes of the text that the app
 gave. In a private part nothing of it can be selected, and so nothing copied.
 Inspection and invocation are independent rights. The protected picker
 controls publication even for an authorised Save invocation.
+The box names the file that is written, and no other. If an ordinary app proposes a name that is taken by a file that can be
+read and has at most 96 KiB, the box asks whether to replace it. A folder, a file that cannot be read and a larger one
+are refused without a box. For a sealed app a taken name gets a number, "a 2.csv" to "a 99.csv", which `appd` finds
+before the box is shown. A sealed app can never replace anything: `appd::saving::target` gives it no file to
+replace. There, whatever opens counts as taken, a folder and a large file too, and so do the answers `ACCESS_DENIED` and
+`DAMAGED`. Only `NOT_FOUND` is free, and any other error ends the request without a box. KuraFS answers `IO` for a file
+that is too damaged to open, so that one ends it too. The search has 10 seconds in all (`SEARCH_NS`), or what is left of
+the request's 120 if that is less. If something gets the name while the box is up, the volume answers `EXISTS`, nothing is written, and no other
+name is tried, since the person agreed to the one in the box.
+
+*Where (saving):* `saving.rs`, `SaveAs` in `picker.rs` and `Asker` in `driver/picker.rs`, all in `user-std/appd/src`.
+*Checked by (saving):* `a_taken_name_gets_a_number`, `ninety_nine_taken_is_a_no`, `a_long_name_keeps_its_ending`,
+`only_not_found_is_free`, `a_number_never_replaces`, `the_search_has_a_time_of_its_own`, and, partly or only from the text of the code,
+`a_name_taken_meanwhile_is_not_written`, `what_the_box_showed_is_what_is_written`,
+`nothing_is_written_after_a_lock_or_a_cancel` and `no_proof_no_question`. **tested** on the host. Step 9 of `kokoro-check` checks that the protected box names a new file,
+that an existing file or folder is preserved and that a name taken during confirmation is left alone.
 
 The proof of a press for a copy, a cut, a paste or a paste of the primary
 selection outlives the next press. It stays what it was: one real press in this
@@ -2038,8 +2054,16 @@ for no other request either, neither then nor later, such as that of the release
 of a button that was pressed before the paste. A request that no input made, such
 as one from background work, opens nothing, also not at the next press.
 
+A button can offer a file to save (`ExportRequest`) by the same rule and the same code. One press opens at most one window or
+saves at most one file, never both. For a file `windowd` accepts Return and the left mouse button, both without a modifier, and
+Super+S. A key that repeats is no press for either. The app hears of every file that it offered: a yes only if the desktop has
+confirmed it, and a no in all other cases, at the latest when its press is 2 seconds old, or with the answer of the desktop.
+While an app holds the request it hears a refusal after `ask` returns. Without a holder there can be no
+later turn, so `ask` delivers `false` immediately.
+
 *Where (another window):* `Views` in `user-std/kami/src/runtime/views.rs`;
-`Keyboard::issue` and `Keyboard::exchange` in `user-std/windowd/src/keyboard.rs`.
+`Keyboard::issue` and `Keyboard::exchange` in `user-std/windowd/src/keyboard.rs`;
+`ExportRequest`, `Answer` and `Saving` in `user-std/kami/src/runtime/exporting.rs`.
 
 *Checked by (another window):* the tests in
 `user-std/kami/src/runtime/clipboard/tests/views.rs`, such as
@@ -2054,6 +2078,12 @@ as one from background work, opens nothing, also not at the next press.
 no host test runs the lines of Kami's run loop that call `Views`. In a guest,
 `cargo xtask editor-check` opens "New View" in Edit with Return, and
 `applications-check` opens a second window with a click.
+For a file, `user-std/kami/src/runtime/clipboard/tests/views/exporting.rs`, such as `a_press_saves_once`,
+`a_job_that_ends_saves_nothing`, `a_press_behind_a_lost_paste_saves_nothing`, `the_proof_of_a_blind_press_saves_nothing`,
+`a_key_that_is_held_saves_nothing`, `one_press_opens_a_window_or_saves`, `what_ends_a_press_ends_its_file` and
+`a_press_without_a_proof_saves_nothing_and_is_told`,
+`an_offer_in_a_borrow_does_no_harm`, `an_offer_that_was_refused_last_is_told_at_the_end` and, in `windowd`,
+`a_file_is_saved_for_return_a_click_or_super_s_and_not_for_space`. **tested** on the host. Step 9 of `kokoro-check` uses a click on **Save…** and a separate key in Sumi’s box.
 
 A Kami window describes itself only when asked. An app answers for each of its
 windows on the desktop that is shown, also for one wholly behind others. It answers
@@ -2392,7 +2422,7 @@ filesystem views.
 An app gets more than an ordinary one only as a **sealed app**: one that comes with the
 system, is in the table `appd::system::APPS`, and was started from the boot image. The table
 has `Suzuri.app`, the terminal, which alone may have a shell, and `Kokoro.app`, the
-assistant (AI6), which alone may read windows and starts with `/svc/llm` in its view and nothing
+assistant (AI6), which alone may read windows, alone may offer a new file (`saves`) and starts with `/svc/llm` in its view and nothing
 else. (What reading windows means is D7u.) `Kokoro.app` is in the graphical image alone
 (`kokoro_is_sealed_in_the_graphical_image_only`).
 
@@ -2404,7 +2434,13 @@ else. (What reading windows means is D7u.) `Kokoro.app` is in the graphical imag
 - **The places are kept.** On the desktop nothing in `/applications` with the name of a sealed app
   is listed or started, also if the boot image has no such app. A copy in
   `~/applications` is an ordinary app without these rights.
-- **They open no files,** and no bundle with such a name does, as it could be taken for them.
+- **They open no files,** and no bundle with such a name does, as it could be taken for them. A request for the file
+  chooser from a sealed app is refused.
+- **Kokoro alone may offer a new file** (`saves`). It gives a name and the contents, and Sumi's own box asks the person. It
+  needs the proof of a press for Save As in its window, as every app does. `appd` checks the session, the lock, that this
+  copy still runs and that `documents` is still the same folder. The bundle is not compared again, as the code came from
+  the boot image. Kokoro gets no folder, no path and no list, and is told only that the file was written, not under which
+  name. It can never replace a file (D7h).
 - **The user starts them, and no app does.** The desktop itself starts Kokoro too, as told below. Another request than a start is refused.
 - **They export no action.** `appd` refuses the registration of one and ends the app, so `tell` can ask nothing of
   them beyond what every app has.
@@ -2496,7 +2532,8 @@ by `the_terminal_view_is_within_appds`; `only_a_terminal_and_kokoro_get_the_mode
 holds that other applications keep nothing of `appd`'s view (the lists, and
 from the text of `files.rs` and `desktop.rs` that the views are made with them).
 For the sealed apps, in appd's `system.rs`: `suzuri_is_the_only_shell`,
-`only_kokoro_reads_windows`, `round_2_gives_kokoro_no_network`,
+`only_kokoro_reads_windows`, `only_kokoro_saves` and `a_sealed_app_still_opens_nothing` (the right as it runs,
+its use in the driver as text), `round_2_gives_kokoro_no_network`,
 `verifies_needs_directory_id_program_and_digest`, `a_copy_of_kokoro_has_no_rights`,
 `every_location_in_the_table_is_reserved`,
 `a_sealed_app_is_registered_once_and_again_if_it_changed`,
@@ -6650,7 +6687,8 @@ nothing that acts may depend on it.** An order can also make a model think until
 there is no answer. Today nothing else comes of it but a wrong answer, as `ask` only answers, and so does Kokoro
 for a model without tools. A text in one window can also bring a model with tools to look into another
 window when the question does not need it. What is there goes to the same model, and the person sees that as a step.
-No tool changes anything.
+No tool changes anything by itself: a file that a model offers is written only after two presses of the person,
+as told below.
 Five forms before this one changed the text of others, and all five failed or spoilt code. [What was
 tried](engineering/assistant/model-checks.md#observations).
 *The limit:* signs that do not begin with `<`, such as `[INST]`, and those of a server that nobody has
@@ -6664,12 +6702,13 @@ out, the text that **Show** opens, and the words of the field. If that is too lo
 stay out. Characters in the words that nobody can see are taken out. The window says both when the
 question goes. The question goes with `To::Announced` and the very model that the window named, so
 `llmd` refuses it if that has changed (AI1). No text of an answer starts anything: it is only shown. A call of a
-model with tools starts a step, which only looks and changes nothing.
+model with tools starts a step, which only looks, or puts a file on offer that the person can save.
 
 **A model with `tools = true` gets no window with the question.** It gets the rules for its tools
 (`Tools::rules`) and their descriptions, the earlier turns and the words of the field. Then it gets only the
-results of its own calls. Kokoro offers three tools: `windows`, for which windows are open, `look`, for
-what is in one of them, and `find`, for the rows of a table there, also those out of view. All that is said above of a
+results of its own calls. Kokoro offers four tools: `windows`, for which windows are open, `look`, for
+what is in one of them, `find`, for the rows of a table there, also those out of view, and `save`, which offers
+rows that were found as a new file. All that is said above of a
 press, of the labels and of the look after Enter holds here too.
 
 - **Before Enter no window is read for it.** The label counts the windows that the model can look into, and
@@ -6698,7 +6737,26 @@ press, of the labels and of the look after Enter holds here too.
   is. If the table changed, Kokoro reads the window again, and then the model may ask once more. An answer to another
   question than the one asked is not used. An answer that comes for a search that was stopped is dropped, also while the next one runs
   (`the_answer_of_a_stopped_search_is_not_that_of_the_next`). What was found goes with its step. Kokoro counts the rows in the final request,
-  after all limits on the combined results (`a_step_counts_the_rows_in_the_final_request`). Of it all only the text for the model stays.
+  after all limits on the combined results (`a_step_counts_the_rows_in_the_final_request`). Of it all only the text for the model stays,
+  and the rows that the model had kept, and those of groups. They are only in Kokoro's memory, 20,000 rows and 1 MiB of
+  memory at most, one answer has at most 100,000 cells, and a new conversation forgets them. A later question can search
+  them without a look. **If the person took their window out, they are gone from the next question on**, with
+  the rows that were found in them. If the window is put back before that question, they stay, and so do those
+  of a window that was closed.
+- **A model can only offer a file, and two presses of the person write it.** `save` names kept rows, columns and a file, and
+  gives no value. Kokoro makes the file at once and shows a slip with its name, the row and column counts,
+  the source window and app, and the column titles. It previews up to five rows of the first three columns.
+  Titles and values may be shortened for display. A text that a window made the model write as a call can bring up such a
+  slip, and no more. **Save…** counts as **Ask** does: only if the slip was whole in view for half a second as it is now, and half
+  a second after the last key in the field. It never gets the keys by itself, so a Return for the field does not press it, and Space only says
+  what counts. Then Sumi asks in its own box, which names the file (D7h, D7j). **What the slip showed, what the box is asked for and what is written are
+  the same bytes**, also if the table has changed since. A new question, **Don't**, **New conversation** and closing the panel or the window
+  end a slip that was not pressed, and nothing is saved. While Sumi asks, only its answer or **New conversation** ends it, and no other question can be asked. After **New
+  conversation** the box still decides about its own file, and Kokoro does not tell what came of it.
+  A file is only ever a new one in `documents`. A private column is in no answer of an app, and so in no file. **A search that was cut is never kept**: an answer that says it is
+  both is refused, and the model is told "Nothing is kept." (`a_search_that_was_cut_is_not_kept`).
+- **No cell of such a file is a formula.** Wherever a program could begin a cell in a text, also one that parts by `;` or a tab, a `'` stands
+  before a sign that begins a formula.
 - **The numbers of an answer.** If a step of the question was done, Sumi names below the answer those numbers in it that
   stand in nothing that the model was told: not in the rules, the earlier turns, the words of the person or a
   result (`unfounded`). An answer that ended early is looked at without its last number, which can be half of one. The line holds no
@@ -6714,7 +6772,12 @@ press, of the labels and of the look after Enter holds here too.
   reached after that, the sentence stands all the same. Until then the window says that the service has not said
   that it took it, as after a lost connection nobody knows.
 - **What was done is said by Sumi.** The line below the answer, such as "1 step. Nothing was changed.", comes from
-  the steps that ran, and never from the words of the model. It names the apps of which the model was told more than
+  the steps that ran, and never from the words of the model. If a file was offered it is "Nothing is saved yet.", and then "Saved in
+  documents." only after Sumi has said that it wrote the file, or else "Nothing was saved." So an answer that says "I saved it" changes nothing. Whether the
+  person said no to Sumi or the disk was full, Kokoro is not told. If the person pressed **Don't** or ended an unpressed offer,
+  only the immediate next question in that conversation can have the line `SAID_NO` before their words. **Show** has
+  it too. If that question goes to a model without tools, Kokoro drops the line for good
+  (`a_model_without_tools_hears_of_no_file`). Nothing is sent for it alone. For reading steps the summary names the apps of which the model was told more than
   the names of their windows. What a step says of a search comes from the question that the app got, with the titles that
   the app gave. What the model writes beside a call is no answer,
   also if the question ends there, and does not go along with a later question. Nor do results.
@@ -6759,7 +6822,8 @@ meant for something else.
 and `Context::question` in `context.rs`; `Code::draw` and `Hiding` in `code.rs`; `SIGNS`,
 `Conversation::user` and `assistant` in `conversation.rs`. In Kokoro `Kokoro::code_for` in `state.rs`. For tools, in
 Kokoro: `Search`, `did` and `worked_out` in `steps.rs`; `finding.rs`, which says what was searched; `go_on`, `follow`, `ran` and `taken` in `state.rs`; `ForTools` in `shown.rs`;
-`trail.rs`, which draws the steps; `time_left` in `window.rs`. In `sumi-ai`: `Looking` in `looking.rs`; `Request::read` in
+`trail.rs`, which draws the steps; `slip.rs`, for a file on offer and the kept rows, with `Kept`, `offer` and
+`SAID_NO` of `sumi-ai`; `time_left` in `window.rs`. In `sumi-ai`: `Looking` in `looking.rs`; `Request::read` in
 `tools.rs`; `Names::could_hold` and `Names::target` in `names.rs`.
 *Checked by* — host tests (kokoro). Only by a press: `opening_sends_nothing`,
 `not_now_sends_nothing_and_changes_nothing`, `an_answer_never_starts_anything`,
@@ -6810,7 +6874,16 @@ windows it can look into: `the_label_counts_the_windows`, `a_window_without_its_
 `a_table_that_went_during_the_search_is_no_table`,
 `a_refused_find_stays_open`, `a_search_that_nobody_did_is_told_to_both`,
 `a_search_that_took_too_long_says_how_far_it_came`, `the_text_of_a_step_is_not_that_of_the_model`,
-`debug_shows_no_search`, `the_largest_answer_takes_less_than_half`. The numbers: `a_wrong_number_gets_its_line`,
+`debug_shows_no_search`, `the_largest_answer_takes_less_than_half`. A file:
+`the_model_offers_what_it_has_kept`, `the_bytes_are_those_of_the_slip`, `it_is_saved_only_when_sumi_says_so`,
+`an_answer_that_says_saved_changes_nothing`, `return_in_the_field_never_saves`, `it_never_has_the_keys_by_itself`,
+`half_a_second_without_a_key_comes_first`, `space_says_what_counts`, `a_no_is_no`, `a_no_that_comes_at_once_is_heard`,
+`what_sumi_did_not_save_is_no_word_of_the_person`, `a_new_question_ends_the_slip`, `closing_kokoro_ends_the_slip`,
+`closing_does_not_end_what_sumi_asks`, `an_answer_for_another_file_does_nothing`,
+`a_question_on_its_way_is_not_overtaken`, `a_late_answer_is_for_its_own_file`,
+`a_model_without_tools_hears_of_no_file`, `texts_of_apps_cannot_hide_on_the_slip`, `a_private_column_gets_into_no_file`. The kept rows: `new_clears_the_kept_rows`,
+`a_later_question_finds_the_kept_rows`, `rows_of_a_window_that_was_taken_out_are_gone`, `rows_from_those_rows_go_too`,
+`rows_of_a_closed_window_stay`, `full_rows_and_one_more_answer_or_a_file_take_less_than_half`. The numbers: `a_wrong_number_gets_its_line`,
 `the_line_of_numbers_is_shown_and_does_not_go`, `no_line_without_a_step`,
 `what_the_model_was_told_is_not_worked_out`, `half_a_number_gets_no_line`. What
 is said of it: `a_look_shows_the_very_text_that_went`, `debug_shows_no_window`, `the_line_of_what_was_done_does_not_come_from_the_answer`,
@@ -6832,7 +6905,7 @@ along. In a guest a question to a real model is **untested**. The part with tool
 and in step 6 of `kokoro-check` on emulated x86 and ARM (26 December 2026), which looks at what went along: one
 call of `windows`, and its answer. It passed again that day together with step 7, with `windows` reading
 the window in front. That a model looks into a
-window is **tested** in step 7 on both, that day: into a terminal that another window covers. That it has a table searched is **tested** in step 8 on both that day. **Stop**, a look that waits and the limits are **tested** on the host only.
+window is **tested** in step 7 on both, that day: into a terminal that another window covers. That it has a table searched is **tested** in step 8 on both, that day. Step 9 covers saving a new file. See the [guest record](engineering/assistant/model-checks.md#observations) for results. **Stop**, a look that waits and the limits are **tested** on the host only.
 
 **AI7. What `ask` keeps is private, and does not go elsewhere without a word.** For `ask -c` it keeps
 the last conversation of each terminal in `/tmp/ask-ID`, in memory, until the next `ask` there or the

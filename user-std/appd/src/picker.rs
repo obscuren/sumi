@@ -17,6 +17,10 @@ use sumi_proto::{
     kind,
 };
 use sumi_rt::{Handle, call, deadline_after, file, ns, random_get};
+
+pub use crate::saving::{Taken, free_name};
+use crate::saving::{exists, target, within};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Failure {
     Invalid,
@@ -255,6 +259,35 @@ pub fn browse_until(
         return Ok(Some((file, name.to_owned())));
     }
 }
+/// Whether something in the folder has the name. It is only opened, never read.
+fn look(parent: Handle, name: &str, deadline: u64, cancelled: &AtomicBool) -> Result<bool> {
+    if cancelled.load(Ordering::Acquire) {
+        return Err(Failure::Unavailable);
+    }
+    let opened = match ns::open(parent, name, 0, until().min(deadline)) {
+        Ok((h, _)) => {
+            drop(own(h));
+            Ok(())
+        }
+        Err(e) => Err(e),
+    };
+    exists(opened).map_err(Failure::Refused)
+}
+/// The file that the new one would replace, and what is in it.
+fn prior(parent: Handle, name: &str) -> Result<Option<(StatReply, Vec<u8>)>> {
+    let (f, s) = match open(parent, name) {
+        Err(Failure::Refused(NOT_FOUND)) => return Ok(None),
+        r => r?,
+    };
+    if s.size > LIMIT as u64 {
+        return Err(Failure::TooLarge);
+    }
+    let body = file::read_all(raw(&f), LIMIT, until()).map_err(Failure::Refused)?;
+    if body.len() as u64 != s.size {
+        return Err(Failure::Changed);
+    }
+    Ok(Some((s, body)))
+}
 /// Stage all bytes in the trusted process. The transaction is consumed
 /// on commit or cancellation. A lost commit reply must never be retried.
 pub struct SaveAs {
@@ -277,16 +310,21 @@ impl SaveAs {
             parent,
             app,
             name,
+            Taken::Replace,
             expected,
             deadline_after(121_000_000_000),
             &AtomicBool::new(false),
         )
     }
+    /// The box shows the name that the file will have. If something gets that name while the box is
+    /// up, the volume refuses the file, and no other name is tried: the person agreed to this one.
+    #[allow(clippy::too_many_arguments)]
     pub fn begin_until(
         view: Handle,
         parent: OwnedHandle,
         app: &str,
         name: &str,
+        taken: Taken,
         expected: usize,
         deadline: u64,
         cancelled: &AtomicBool,
@@ -298,31 +336,32 @@ impl SaveAs {
         if expected > LIMIT {
             return Err(Failure::TooLarge);
         }
-        let prior = match open(raw(&parent), name) {
-            Err(Failure::Refused(NOT_FOUND)) => None,
-            Err(e) => return Err(e),
-            Ok((f, s)) => {
-                if s.size > LIMIT as u64 {
-                    return Err(Failure::TooLarge);
-                }
-                let body = file::read_all(raw(&f), LIMIT, until()).map_err(Failure::Refused)?;
-                if body.len() as u64 != s.size {
-                    return Err(Failure::Changed);
-                }
-                Some((s, body))
-            }
+        let folder = raw(&parent);
+        let Some((name, prior)) = target(
+            name,
+            taken,
+            |name| prior(folder, name),
+            within(
+                deadline,
+                sumi_rt::clock_get,
+                || Failure::Unavailable,
+                |name, end| look(folder, name, end, cancelled),
+            ),
+        )?
+        else {
+            return Err(Failure::Refused(sumi_proto::EXISTS));
         };
         let purpose = if prior.is_some() {
             Purpose::Replace
         } else {
             Purpose::Create
         };
-        if choose_until(view, app, name, purpose, deadline, cancelled)? != Selection::First {
+        if choose_until(view, app, &name, purpose, deadline, cancelled)? != Selection::First {
             return Ok(None);
         }
         Ok(Some(Self {
             parent,
-            name: name.into(),
+            name,
             prior,
             expected,
             bytes: Vec::with_capacity(expected),

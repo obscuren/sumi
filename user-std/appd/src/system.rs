@@ -28,6 +28,9 @@ pub struct Rights {
     /// Start the programs in place of the launcher, as long as it works ([`crate::starter`]). Only for
     /// the app of the sheet.
     pub programs: bool,
+    /// Offer a new file, which the person puts in `documents` in a box of Sumi. It never replaces one,
+    /// and it sees neither the folder nor the name that the file got.
+    pub saves: bool,
     /// What its view keeps of `appd`'s own.
     pub view: &'static [&'static str],
 }
@@ -43,6 +46,12 @@ pub struct SystemApp {
     pub code_limit: u64,
     pub rights: Rights,
 }
+impl SystemApp {
+    /// Whether it may ask for a box about files: one to `save` a file, or one to open one.
+    pub fn asks_for_files(&self, save: bool) -> bool {
+        save && self.rights.saves
+    }
+}
 /// The terminal comes first.
 pub static APPS: [SystemApp; SYSTEM_APPS] = [
     SystemApp {
@@ -56,6 +65,7 @@ pub static APPS: [SystemApp; SYSTEM_APPS] = [
             reads_windows: false,
             sheet: false,
             programs: false,
+            saves: false,
             view: crate::terminal::VIEW,
         },
     },
@@ -70,6 +80,7 @@ pub static APPS: [SystemApp; SYSTEM_APPS] = [
             reads_windows: true,
             sheet: true,
             programs: true,
+            saves: true,
             view: &["/svc/llm"],
         },
     },
@@ -413,6 +424,15 @@ pub(crate) mod tests {
     /// The code of `appd` that builds only for Sumi, without comments and spaces. The
     /// parts of a path are joined by `/`. What can be decided without Sumi is tested as
     /// it runs. These tests see only that the rest asks for the decisions.
+    pub(crate) fn plain(text: &str) -> String {
+        let code = text.lines().map(|l| l.split("//").next().unwrap());
+        let code: String = code.flat_map(str::split_whitespace).collect();
+        // `rustfmt` puts these where it breaks a line.
+        [",)", ",}", ",]"]
+            .iter()
+            .fold(code, |s, end| s.replace(end, &end[1..]))
+    }
+    /// All of that code, by its file.
     pub(crate) fn guest_code() -> BTreeMap<String, String> {
         fn read(dir: &Path, name: &str, found: &mut BTreeMap<String, String>) {
             for file in std::fs::read_dir(dir).unwrap() {
@@ -422,13 +442,7 @@ pub(crate) mod tests {
                     read(&path, &format!("{name}/"), found);
                 } else {
                     let text = std::fs::read_to_string(path).unwrap();
-                    let code = text.lines().map(|l| l.split("//").next().unwrap());
-                    let code: String = code.flat_map(str::split_whitespace).collect();
-                    // `rustfmt` puts these where it breaks a line.
-                    let code = [",)", ",}", ",]"]
-                        .iter()
-                        .fold(code, |s, end| s.replace(end, &end[1..]));
-                    found.insert(name, code);
+                    found.insert(name, plain(&text));
                 }
             }
         }
@@ -647,6 +661,85 @@ pub(crate) mod tests {
         // Its manifest agrees with the table.
         let Boot { kokoro, .. } = boot();
         assert!(verifies(reader, &kokoro.0, &kokoro.1));
+    }
+    #[test]
+    fn only_kokoro_saves() {
+        for app in &APPS {
+            let its = std::ptr::eq(app, kokoro());
+            assert_eq!(app.rights.saves, its, "{}", app.id);
+            assert_eq!(app.asks_for_files(true), its, "{}", app.id);
+        }
+        // The right counts for a running copy that was started as this app, and for a new file only.
+        let code = guest_code();
+        let picker = &code["driver/picker.rs"];
+        let asker = body(picker, "fnasker(");
+        assert!(asker.contains("matchself.children.get(&i)?.system(){Some(app)=>"));
+        assert!(asker.contains(
+            "(app.asks_for_files(save)&&self.sealed_asks(i,app)).then_some(Asker::Sealed(app))"
+        ));
+        assert_eq!(picker.matches("Asker::Sealed(").count(), 2);
+        let how = body(picker, "fntaken(");
+        assert_eq!(
+            how,
+            "matchself{Self::Installed(..)=>Taken::Replace,Self::Sealed(_)=>Taken::Number}"
+        );
+        assert_eq!(places(&code, "Taken::"), [("driver/picker.rs".into(), 2)]);
+        assert!(body(picker, "fnprepare(").contains("&name,asker.taken(),"));
+        // While the box is up it has to stay so.
+        let still = body(picker, "fnstill_asks(");
+        assert!(still.contains("Asker::Sealed(app)=>self.sealed_asks(i,app)"));
+        assert!(
+            body(picker, "fnsettle_pick(")
+                .contains("||!self.still_asks(pending.instance,&pending.asker)")
+        );
+        let sealed = body(picker, "fnsealed_asks(");
+        for part in [
+            "self.can_ask(i)",
+            "child.owner.uid==self.owner.uid",
+            ".is_some_and(|its|std::ptr::eq(its,app))",
+            "instance==i&&ready",
+        ] {
+            assert_eq!(sealed.matches(part).count(), 1, "{part}");
+        }
+        let now = body(picker, "fncan_ask(");
+        for part in [
+            "i.session==self.generation",
+            "is_some_and(|d|!d.locked)",
+            "self.access.pending.is_none()",
+            "self.access.optional.is_none()",
+            "self.broker.check_launch().is_ok()",
+        ] {
+            assert_eq!(now.matches(part).count(), 1, "{part}");
+        }
+        assert!(body(picker, "fnpicker_subject(").starts_with("if!self.can_ask(i){returnNone;}"));
+    }
+    #[test]
+    fn a_sealed_app_still_opens_nothing() {
+        for app in &APPS {
+            assert!(!app.asks_for_files(false), "{}", app.id);
+        }
+        let code = guest_code();
+        let start = body(&code["driver/picker.rs"], "fnstart_picker(");
+        assert!(start.contains("self.asker(i,matches!(request,Request::Save{..}))else{return;}"));
+        assert_eq!(places(&code, "self.asker("), once("driver/picker.rs"));
+        assert_eq!(
+            places(&code, "self.start_picker("),
+            [("driver/picker.rs".into(), 2)]
+        );
+    }
+    /// A press in its window comes first, and one that was for saving.
+    #[test]
+    fn no_proof_no_question() {
+        let code = guest_code();
+        let start = body(&code["driver/picker.rs"], "fnstart_picker(");
+        let at = |text| {
+            assert_eq!(start.matches(text).count(), 1, "{text}");
+            start.find(text).unwrap()
+        };
+        let proof = ".exchange(proof,deadline_after(STARTUP)).is_err(){return;}";
+        assert!(at("self.asker(") < at(proof) && at(proof) < at("prepare("));
+        at("Request::Save{..}=>Purpose::SaveAs");
+        assert_eq!(places(&code, "prepare(request,"), once("driver/picker.rs"));
     }
     /// And only the one that comes with the desktop, not one that the person starts.
     #[test]

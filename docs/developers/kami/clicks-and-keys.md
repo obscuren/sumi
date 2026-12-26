@@ -5,7 +5,7 @@ audience: developers
 subsystem: kami
 topic: clicks-and-keys
 status: current
-verified_at: "b6dcf4fc6dd4e3b9fba0e2bad595c80c05777a2f"
+verified_at: "3066bec45927e33dc5da187db9a98cf1bce7c7c1"
 order: 25
 sources:
   - user-std/kami/src/seen.rs
@@ -25,6 +25,8 @@ sources:
   - user-std/kami/src/runtime/clipboard/tests/strip.rs
   - user-std/kami/src/runtime/clipboard/tests/typing.rs
   - user-std/kami/src/runtime/clipboard/tests/views.rs
+  - user-std/kami/src/runtime/clipboard/tests/views/exporting.rs
+  - user-std/kami/src/runtime/exporting.rs
   - user-std/kami/src/runtime/views.rs
   - user-std/kami/src/runtime/draw.rs
   - user-std/kami/src/runtime/drag.rs
@@ -332,7 +334,7 @@ was started to open does come: Kami gives it to `on_document` before it makes th
 **What still works:**
 
 - Super+S. It calls `App::on_export`, so that your app can save as an answer to its own question.
-  Return `None` there if it should not.
+  Return `None` there if it should not. A button in the dialog can [offer a file](#let-a-button-save-a-file) too.
 - Closing the window and logging out. They ask `App::can_close` or `App::on_close`.
 - A call of an exported action. It runs in your app, whatever the window shows.
 
@@ -588,7 +590,7 @@ clipboard of that window alone, which answers at once.
 **The removal after a cut** is not done in the same cases, or if something else is selected by then.
 The text then stays in the window, and can be on the clipboard all the same.
 
-**Super+O, Super+S, a drag of text and another window that a click or a key opens** are lost if
+**Super+O, Super+S, a drag of text, and another window or a file for which a click or a key asks** are lost if
 another key or click comes before Kami has asked the desktop. After a copy, cut or paste these wait
 too, so there is more time for that.
 
@@ -599,9 +601,12 @@ desktop accepts these presses for it:
 - **Return** and the left mouse button, both without Ctrl, Shift, Alt or Super;
 - **Super+O**, unless Kami has opened the document picker with it.
 
+It is the same for a file that a button saves, but with Super+S instead of Super+O, see
+[below](#let-a-button-save-a-file).
+
 So Space on a button, or any other shortcut, opens no window. A request that no input made, such as
 one from background work that ends, is dropped, also if somebody presses something right after it. One
-press opens at most one window. The request is lost too if one of these happens before Kami has asked
+press opens at most one window or saves at most one file, never both. The request is lost too if one of these happens before Kami has asked
 the desktop:
 
 - Another key or click comes.
@@ -646,6 +651,74 @@ Two kinds of click do nothing either:
 - A click in a menu that opened or changed after the first of these clicks and keys.
 - A click on a button of a tool bar or a menu bar, if the focus moved between the press and the
   release. Its commands are for what has the focus.
+
+## Let a button save a file
+
+Super+S asks your app for a file with `App::on_export`. A button can do the same with an `ExportRequest`. Give the
+app one, and call `ask` with a clone of it in the handler of the button:
+
+```rust
+use kami::{Export, ExportRequest, prelude::*};
+
+fn orders() -> App {
+    let (saves, said) = (ExportRequest::default(), State::new("Not saved yet"));
+    let request = saves.clone();
+    App::new("Orders")
+        .exports(saves)
+        .window("Orders", move |_| {
+            let (request, told) = (request.clone(), said.clone());
+            let save = move || {
+                told.set("Saving…");
+                let told = told.clone();
+                request.ask(Export {
+                    name: "orders.csv".into(),
+                    bytes: b"order,total\n1044,60\n".to_vec(),
+                    completed: Box::new(move |saved| {
+                        told.set(if saved { "Saved" } else { "Not confirmed. Look in your documents" })
+                    }),
+                })
+            };
+            Column::new((Button::new("Save as a table", save), Text::new(said.get())))
+        })
+}
+
+fn main() -> kami::Result<()> {
+    let mut app = orders();
+    assert!(app.scene().is_some());
+    if cfg!(target_os = "sumi") {
+        app.run()
+    } else {
+        assert!(matches!(app.run(), Err(kami::Error::Host)));
+        Ok(())
+    }
+}
+```
+
+On the host this checks the window and the expected `Error::Host`. Run the app in Sumi to try the button.
+Click it and Sumi asks if the app may save the file in your documents. Nothing is written before the person has
+said yes there. The app never learns what the person chose, only whether the file was saved.
+
+**It needs a real press.** The desktop accepts a plain **Return**, a plain click with the left mouse button, and
+**Super+S** if `on_export` has offered nothing for it. All that [ends a request for another window](#what-kami-drops)
+ends this one too. So nothing is saved for
+
+- **Space** on the button. Tell people to press Return;
+- a key that is held down, as only its first press counts;
+- a press behind a paste that got no text;
+- a job that ends, also if it began with a press. Let the job make the text, show it, and save it with the
+  next press.
+
+**`completed` is always called, once.** `true` means that the file is there. `false` means that nobody has confirmed
+it: mostly nothing was saved, but the answer can also have been lost. So keep what you have, and let the person look
+before you offer it again.
+
+**While an app holds the request, the callback runs after `ask` returns.** So you can set "Saving…" before `ask` or after it, and call `ask` in
+`State::update` or with a `RefCell` borrowed. If there is no press that could still save the file, `completed` gets
+`false` a moment later. It gets `false` as well if the desktop is still asking about another file or a document to
+open, or if your app ends first. If no app holds the request, `ask` itself calls it with `false`.
+
+**The name** has 1 to 56 ASCII characters: letters, digits, signs and spaces, but no `/` and no `\`, no dot at the
+start, and no space at the start or the end. The file has at most 96 KiB. With anything else `completed` gets `false`, and the person sees no question.
 
 ## Limits
 

@@ -50,5 +50,8 @@ The first version, for asking a model:
   `Debug` of `Names` now only tells how many there are.
 - `Tables`, which makes the question for an app from a `find` of the model, and writes the answer for it. `look` says
   what the cells of each column are worth.
-- `unfounded`, the numbers in an answer that the model has from nowhere.
-- `find` has no arguments `keep` and `with` yet, and its words do not name them.
+- `unfounded`, the numbers in an answer that the model has from nowhere, and `unfounded_in_part` for an
+  answer that ended early.
+- `Kept` and `KeptRows` hold complete groups and rows requested with `keep`. A later `find` can search them.
+- `Tools::SAVE`, `SaveRequest`, `offer` and `Offer` let the user preview a CSV file made from kept rows.
+  The application asks before writing the bytes. `SAID_NO` tells the model when the user declined.

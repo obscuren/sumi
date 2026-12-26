@@ -28,6 +28,11 @@
 //! from nowhere stand in a line of their own ([`worked_out`]). The answer goes along with later
 //! questions, and the steps do not.
 //!
+//! **A model can offer a file, and only the person saves it.** It is made once, from rows that an app gave, and stands on a
+//! slip with **Save…** and **Don't**. [`Kokoro::save`] gives the [`File`] for the box of the system, and
+//! [`Kokoro::saved`] takes its answer. Until then the line says that nothing is saved, whatever the model says.
+//! Rows of a window that the person takes out are forgotten with the next question.
+//!
 //! So on the first look the windows wait until the models are known. Without a model, or with one that has no
 //! tools, they are read as they always were.
 //!
@@ -102,6 +107,7 @@ mod apps;
 mod finding;
 mod panel;
 mod shown;
+mod slip;
 mod state;
 mod steps;
 #[cfg(test)]
@@ -114,6 +120,7 @@ mod work;
 
 pub use panel::commands;
 pub use shown::{Goes, Identity, Part};
+pub use slip::File;
 pub use state::{Act, Doing, Kokoro, Other, Ticket, Turn};
 pub use steps::{Did, Step, StepState, Wants, did, worked_out};
 pub use view::view;

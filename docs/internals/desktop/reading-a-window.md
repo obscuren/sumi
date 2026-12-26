@@ -5,7 +5,7 @@ audience: internals
 subsystem: desktop
 topic: reading-a-window
 status: current
-verified_at: "6c5852337340d6c2672585e664e4750476802dd0"
+verified_at: "3066bec45927e33dc5da187db9a98cf1bce7c7c1"
 order: 10
 sources:
   - user-std/appd/src/reads.rs
@@ -21,6 +21,7 @@ sources:
   - user-std/sumi-exchange/src/semantics/parts.rs
   - user-std/sumi-exchange/src/find.rs
   - user-std/sumi-exchange/src/find/parts.rs
+  - user-std/sumi-exchange/src/find/tests/walks.rs
   - user-std/kami/src/runtime/describing.rs
   - user-std/kami/src/runtime/reading.rs
   - user-std/windowd/src/observe.rs
@@ -390,7 +391,10 @@ checked, as each cell is a text of its own then. Measured in the same way on 26 
 | 20,000 rows of 2 columns, 586 KiB | 13 | 1.8 ms | 6.2 MB | 0.6 MB |
 | 20,000 rows of 16 empty cells, 938 KiB | 20 | 5.4 ms | 15.7 MB | 0.9 MB |
 
-The last one is about the worst that an app can send.
+The last row records a measurement before the cell limit. Today an answer with 320,000 cells is
+refused before the cells are read. An answer can have at most 100,000 cells, even when every one is
+empty. At 16 columns that permits 6,250 rows. See `too_many_cells_are_refused_before_they_are_read`
+and `rows_with_many_cells_are_kept_as_far_as_they_have_room`.
 
 Other ways were considered:
 

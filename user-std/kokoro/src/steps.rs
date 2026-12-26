@@ -13,19 +13,20 @@ use kami::semantics::{Snapshot, Subject};
 use kami::{ReadError, WindowRow};
 use sumi_ai::{
     About, Code, Conversation, Entry, FindRequest, Listed, Looking, Model, NAME, Name, Names, Next,
-    Outcome, Piece, Reader, Reply, Request, Tables, Tools, What, list, look, unfounded,
-    unfounded_in_part, why,
+    Offer, Outcome, Piece, Reader, Reply, Request, SaveRequest, Tables, Tools, What, list, look,
+    unfounded, unfounded_in_part, why,
 };
 
 use crate::Turn;
 use crate::finding::{Page, Titles, how_much};
 use crate::shown::{Windows, both_names, identity, no_list};
+use crate::slip::Shared;
 use crate::state::Source;
 use crate::text::name;
 
 /// The tools that Kokoro can run. It offers no other.
 pub(crate) fn tools() -> Tools {
-    Tools::WINDOWS | Tools::LOOK | Tools::FIND
+    Tools::WINDOWS | Tools::LOOK | Tools::FIND | Tools::SAVE
 }
 
 /// So often the desktop may say "not now" while Kokoro is in front.
@@ -45,6 +46,10 @@ const NO_FIND: &str = "Did not search a table";
 const LOOKED_FOR_TABLE: &str = "Looked for a table";
 const NO_TABLE: &str = "There is no such table here.";
 const NOT_SO: &str = "The model asked for something that this table does not have or cannot do.";
+const LOOKED_FOR_ROWS: &str = "Looked for rows that were kept";
+const NO_ROWS: &str = "There are none with this name.";
+const NO_FILE: &str = "Did not offer a file";
+const NOT_A_FILE: &str = "These rows, columns or this name cannot be a file.";
 const COME_BACK: &str = "Come back to the front to go on";
 const ALL_OUT: &str = "You took the windows away.";
 const UNKNOWN: &str = "There is no such step.";
@@ -293,6 +298,9 @@ pub(crate) struct Search {
     /// The number of the call behind each step of the turn.
     calls: Vec<u16>,
     requests: usize,
+    files: Shared,
+    /// The file that the last step offers, with the window that its rows came from.
+    pub offered: Option<(Offer, WindowRow)>,
 }
 
 /// The step that runs. It is the last one of the turn.
@@ -362,6 +370,7 @@ impl Search {
         code: Code,
         windows: &Windows,
         random: Source,
+        files: Shared,
     ) -> Option<(Search, Next)> {
         let known: Vec<_> = windows.nameable().cloned().collect();
         let none = match windows.no_list {
@@ -402,6 +411,8 @@ impl Search {
             runs: None,
             calls: Vec::new(),
             requests: 0,
+            files,
+            offered: None,
         };
         Some((search, next))
     }
@@ -500,7 +511,13 @@ impl Search {
         });
         // It is no mistake of the model.
         let silent = |told: &str| Outcome::Silent(told.into());
+        if let Request::Find(asked) = what
+            && let Some(then) = self.finds_kept(asked, steps)
+        {
+            return then;
+        }
         match (what, self.none.clone()) {
+            (Request::Save(asked), _) => self.saves(asked, steps),
             (Request::Windows, None) => Then::Asks(Wants::Windows),
             (Request::Look { window }, None) => self.looks(window, steps),
             (Request::Find(asked), None) => self.finds(asked, steps),
@@ -570,6 +587,43 @@ impl Search {
             query,
             says,
         })))
+    }
+
+    /// Rows that were kept come from no app again, so there is nothing to wait for. `None` if it is for a table.
+    fn finds_kept(&mut self, asked: &FindRequest, steps: &mut [Step]) -> Option<Then> {
+        let (row, told) = self.files.borrow_mut().find(asked, &self.code)?;
+        let Some(row) = row else {
+            return Some(self.refused(told, LOOKED_FOR_ROWS, NO_ROWS.into(), steps));
+        };
+        let app = app_of(&row);
+        Some(match told {
+            Outcome::Good(_) | Outcome::Kept { .. } => {
+                let says = format!("{app}: searched the rows that were kept");
+                self.is_over(steps, &says, StepState::Done, String::new());
+                has_told(steps, &row);
+                self.ran(told)
+            }
+            told => {
+                let says = format!("{app}: nothing was searched");
+                self.refused(told, &says, NOT_SO.into(), steps)
+            }
+        })
+    }
+
+    /// Shows the person a file. Nothing is written by that.
+    fn saves(&mut self, asked: &SaveRequest, steps: &mut [Step]) -> Then {
+        let offered = self.files.borrow().offer(asked);
+        match offered {
+            Ok((file, row)) => {
+                let says = format!("{}: offered you “{}”", app_of(&row), file.name);
+                self.is_over(steps, &says, StepState::Done, String::new());
+                has_told(steps, &row);
+                let told = file.told();
+                self.offered = Some((file, row));
+                self.ran(told)
+            }
+            Err(told) => self.refused(Outcome::Bad(told), NO_FILE, NOT_A_FILE.into(), steps),
+        }
     }
 
     fn asks_for(&mut self, at: At) -> Then {
@@ -683,15 +737,25 @@ impl Search {
             Err(why) => return self.cannot_look(&its.row, why, steps),
         };
         let (names, code) = (&self.names, &self.code);
-        let told = self.tables.found(&its.asked, answer.as_ref(), names, code);
-        match answer {
-            Ok(found) if let Outcome::Good(_) = &told => {
-                let (says, state) = match found.complete {
+        // The rows can go to those that are kept, so what is said of them is counted before.
+        let its_answer = match &answer {
+            Ok(found) if found.check().is_ok() => {
+                Ok(Some((found.complete, how_much(&its.query, found))))
+            }
+            Ok(_) => Ok(None),
+            Err(why) => Err(*why),
+        };
+        let told = self.files.borrow_mut().found(&its.row, |kept| {
+            self.tables.found(&its.asked, answer, names, code, kept)
+        });
+        match (its_answer, &told) {
+            // An app that did not get to the end gives nothing to keep, and the text says so.
+            (Ok(Some((complete, (beside, page)))), Outcome::Good(_) | Outcome::Kept { .. }) => {
+                let (says, state) = match complete {
                     true => (its.says.clone(), StepState::Done),
                     false => (self.titles.part(its.place, &its.query), StepState::Part),
                 };
                 let says = format!("{}: {says}", app_of(&its.row));
-                let (beside, page) = how_much(&its.query, &found);
                 self.is_over(steps, &says, state, beside);
                 if let Some(step) = steps.last_mut() {
                     step.page = page;
@@ -699,8 +763,8 @@ impl Search {
                 self.ran(told)
             }
             // The next search goes by what the window has now, or the same one would be refused each time.
-            Err(Refused::Changed) => self.asks_for(At::Again(its, told)),
-            Err(why) if why.answers(&its.query).is_ok() => {
+            (Err(Refused::Changed), _) => self.asks_for(At::Again(its, told)),
+            (Err(why), _) if why.answers(&its.query).is_ok() => {
                 let why = self.titles.refused(its.place, why, &its.query);
                 self.not_found(&its, told, &why, steps)
             }

@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use sumi_ai::{About, Code, Tools};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let tools = Tools::WINDOWS | Tools::LOOK | Tools::FIND;
+    let tools = Tools::WINDOWS | Tools::LOOK | Tools::FIND | Tools::SAVE;
     let about = About {
         place: "another computer (My Mac)",
         called: Some("Qwen3.8 27B"),

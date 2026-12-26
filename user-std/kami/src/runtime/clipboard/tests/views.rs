@@ -1,16 +1,30 @@
 //! When Kami asks for a new window of the app, with the turns of `windowd` and the real [`Views`].
 //! "Opens" is what it would be if the desktop took every proof. `windowd` refuses that of Space.
 use super::*;
+use crate::runtime::exporting::{Offers, Saving};
 use crate::runtime::views::Views;
 use sumi_window::hold::LOOK_NS;
 
-/// Tab goes from the first field over "Send" to these three, and then to the second field.
+mod exporting;
+
+/// Tab goes from the first field over "Send" to these four, and then to the second field.
 const VIEW: Id = 700;
 const OTHER: Id = 701;
 const MORE: Id = 702;
+const SAVES: Id = 703;
 fn command() -> Command {
     Command::Custom("kami.new-view".into())
 }
+
+/// As `Keyboard::exchange` in `windowd` for `SaveAs`.
+fn takes(e: &LocalInput) -> bool {
+    matches!(
+        (e.kind, e.code, e.mods),
+        (KEY, RETURN, 0) | (BUTTON, 1, 0) | (KEY, clipboard::SAVE, mods::SUPER)
+    )
+}
+
+type SaveAction = Rc<RefCell<Option<Box<dyn Fn()>>>>;
 
 /// A window with a button and a menu that ask for another window, and the loop around it.
 struct Opens {
@@ -28,6 +42,17 @@ struct Opens {
     prepared: bool,
     /// If there is one, "New View" also opens this dialog.
     dialog: Rc<RefCell<Option<State<bool>>>>,
+    /// What "Save" does.
+    save: SaveAction,
+    /// What the app offers for Super+S.
+    export: Option<Box<dyn Fn() -> Option<crate::Export>>>,
+    /// What the desktop was asked to save: the name, the proof, and whether it takes a press like that one.
+    sent: Vec<(String, Gesture, bool)>,
+    saving: Saving<bool>,
+    /// The app holds the request.
+    offers: Offers,
+    /// The last press is one that `windowd` takes for a file.
+    good: bool,
 }
 impl Opens {
     fn new() -> Self {
@@ -37,6 +62,9 @@ impl Opens {
         let asked = Rc::new(Cell::new(0));
         let dialog = Rc::new(RefCell::new(None::<State<bool>>));
         let parts = (request.clone(), asked.clone(), dialog.clone());
+        let save = Rc::new(RefCell::new(None::<Box<dyn Fn()>>));
+        let saves = save.clone();
+        let offers = Offers::from(crate::ExportRequest::default());
         let mut rig = Rig::with(move |_| {
             let open = || {
                 let (request, asked, dialog) = parts.clone();
@@ -54,7 +82,13 @@ impl Opens {
             let more = Button::menu("More", |m| m.command(command()))
                 .on_command(command(), |_| true, move |_| ask())
                 .key(MORE);
-            Some(Row::new((view, other, more)))
+            let saves = saves.clone();
+            let save = Button::new("Save", move || {
+                if let Some(save) = &*saves.borrow() {
+                    save()
+                }
+            });
+            Some(Row::new((view, other, more, save.key(SAVES))))
         });
         let entry = Spec::new(command(), "New View", Schema::None).unwrap();
         rig.scene.register(entry).unwrap();
@@ -62,7 +96,8 @@ impl Opens {
         rig.turns();
         Self {
             rig,
-            views: Views::new(request.clone()),
+            views: Views::new(request.clone(), offers.request()),
+            offers,
             request,
             asked,
             opened: Vec::new(),
@@ -70,12 +105,23 @@ impl Opens {
             slow: false,
             prepared: false,
             dialog,
+            save,
+            export: None,
+            sent: Vec::new(),
+            saving: Saving::default(),
+            good: false,
         }
     }
     /// The loop, until there is nothing to do.
     fn turns(&mut self) {
         loop {
+            self.offers.tell();
             self.opened.extend(self.views.take(self.rig.now));
+            if let Some((save, proof)) = self.views.save(self.rig.now)
+                && !self.prepared
+            {
+                self.publish(save, proof)
+            }
             self.rig.draw();
             let Some(turn) = self.rig.clip.next(&mut self.rig.scene, self.rig.now) else {
                 break;
@@ -83,14 +129,68 @@ impl Opens {
             let (clip, scene, now) = (&mut self.rig.clip, &mut self.rig.scene, self.rig.now);
             let prepared = self.prepared;
             let act = |turn| clip.turn(turn, scene, prepared, now);
-            self.views.turn(turn, prepared, act).unwrap();
+            let left = self.views.turn(turn, prepared, act).unwrap();
+            if let Left::Key(clipboard::SAVE, proof) = left
+                && let Some(export) = self.export.as_ref().and_then(|f| f())
+            {
+                self.views.forget();
+                self.publish(export.into(), proof)
+            }
         }
+    }
+    fn publish(&mut self, save: crate::runtime::exporting::Save, proof: Gesture) {
+        let (sent, good) = (&mut self.sent, self.good);
+        self.saving.start(save, |name, bytes| {
+            assert_eq!(name.as_bytes(), bytes);
+            sent.push((name.into(), proof, good));
+            Some(good)
+        })
+    }
+    fn saves(&self) -> crate::ExportRequest {
+        self.offers.request()
+    }
+    /// The person allows it, if the desktop asks at all.
+    fn desktop_answers(&mut self) {
+        let (good, answer) = self.saving.take().expect("nothing was sent");
+        answer.tell(good)
+    }
+    /// The window offers a file in the turn of this event, and the loop goes on.
+    fn offers(&mut self, told: &exporting::Told, name: &str, event: LocalInput) {
+        let (saves, export) = (self.saves(), told.export(name));
+        self.in_a_turn(event, move || saves.ask(export))
+    }
+    fn in_a_turn(&mut self, event: LocalInput, ask: impl FnOnce()) {
+        let batch = self.rig.arriving(vec![event]);
+        self.rig.clip.batch(batch, &self.rig.scene);
+        let turn = self
+            .rig
+            .clip
+            .next(&mut self.rig.scene, self.rig.now)
+            .unwrap();
+        let (clip, scene, now) = (&mut self.rig.clip, &mut self.rig.scene, self.rig.now);
+        let act = |turn| {
+            ask();
+            clip.turn(turn, scene, false, now)
+        };
+        self.views.turn(turn, false, act).unwrap();
+        self.turns()
+    }
+    /// The same for a press, which has a proof.
+    fn offers_with(&mut self, told: &exporting::Told, name: &str, press: LocalInput) {
+        self.good = takes(&press);
+        self.offers(told, name, press);
+        let proof = self.rig.proof();
+        self.proofs.push(proof);
+        self.prove()
     }
     /// As `windowd` sends it: first the batch, and then the proof of its last press.
     fn input(&mut self, events: Vec<LocalInput>) {
         let press = events
             .iter()
             .any(|e| e.value == 1 && matches!(e.kind, KEY | BUTTON));
+        if let Some(last) = events.iter().rfind(|e| e.value == 1) {
+            self.good = takes(last)
+        }
         let batch = self.rig.arriving(events);
         self.rig.clip.batch(batch, &self.rig.scene);
         self.turns();

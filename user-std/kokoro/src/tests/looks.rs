@@ -153,7 +153,7 @@ fn a_window_that_is_out_stays_out_for_another_model() {
 }
 
 /// The desk with each kind of model, by turns.
-fn answers_with(desk: &mut Desk, tools: bool) {
+pub(super) fn answers_with(desk: &mut Desk, tools: bool) {
     desk.models = Ok(match tools {
         true => with_tools(vec![mac()]),
         false => listing(mac()),

@@ -617,7 +617,7 @@ fn a_call_and_its_result_go_round() {
 
 /// Those that Kokoro offers.
 fn tools() -> Tools {
-    Tools::WINDOWS | Tools::LOOK | Tools::FIND
+    Tools::WINDOWS | Tools::LOOK | Tools::FIND | Tools::SAVE
 }
 
 /// Sends `conversation` as `llmd` has it from the service, with the tools offered, and gives each piece of
@@ -661,7 +661,7 @@ fn a_looking_question_goes_round() {
     let list = List::parse(&listed).unwrap();
     let (log, line) = channel();
     thread::spawn(move || {
-        for client in listener.incoming().take(9) {
+        for client in listener.incoming().take(14) {
             log.send(llmfake::serve(client.unwrap(), Some(&keep)))
                 .unwrap();
         }
@@ -713,8 +713,8 @@ fn a_looking_question_goes_round() {
     assert_eq!(
         logged,
         [
-            "answered a call, 3 tools, 0 results",
-            "answered a result, 3 tools, 1 results",
+            "answered a call, 4 tools, 0 results",
+            "answered a result, 4 tools, 1 results",
         ]
     );
     let kept = |n: &str| fs::read_to_string(dir.join(n)).unwrap();
@@ -755,9 +755,9 @@ fn a_looking_question_goes_round() {
     assert_eq!(
         logged,
         [
-            "answered a call, 3 tools, 0 results",
-            "answered a call, 3 tools, 1 results",
-            "answered a result, 3 tools, 2 results",
+            "answered a call, 4 tools, 0 results",
+            "answered a call, 4 tools, 1 results",
+            "answered a result, 4 tools, 2 results",
         ]
     );
     let folder = "open: \"folder\" \"/sys\"";
@@ -765,7 +765,7 @@ fn a_looking_question_goes_round() {
 
     // The one after that (`FOUND`): it looks into Print Shop, and has its table searched.
     conversation.user(Context::default().question(&code, "call find Orders by Total"));
-    let (mut looking, next) = Looking::begin(conversation, tools, &code);
+    let (mut looking, next) = Looking::begin(conversation.clone(), tools, &code);
     let mut next = match next {
         Next::Ask(first) => hears(&list, &first, &mut looking),
         next => panic!("{next:?}"),
@@ -773,7 +773,11 @@ fn a_looking_question_goes_round() {
     let text = sumi_ai::list(&windows, &mut names, &code);
     let inside = "window \"Orders\" of app \"Print Shop\"\nopen: \"folder\" \"Orders 2026\"\n\
                   contents:\n  tab \"Orders\", selected\n  @orders3 table \"Orders\", 5,000 rows\n";
-    for said in [text, inside.into(), "5,000 rows, all match\n".into()] {
+    for said in [
+        text.clone(),
+        inside.into(),
+        "5,000 rows, all match\n".into(),
+    ] {
         let Next::Run { number, what } = next else {
             panic!("{next:?}")
         };
@@ -794,8 +798,48 @@ fn a_looking_question_goes_round() {
     }
     assert!(matches!(next, Next::Over(Ended::Answered)), "{next:?}");
     let logged: Vec<_> = (0..4).map(|_| line.recv_timeout(LONG).unwrap()).collect();
-    assert_eq!(logged[2], "answered a call, 3 tools, 2 results");
-    assert_eq!(logged[3], "answered a result, 3 tools, 3 results");
+    assert_eq!(logged[2], "answered a call, 4 tools, 2 results");
+    assert_eq!(logged[3], "answered a result, 4 tools, 3 results");
+
+    // And the last ones: it offers what each customer spent as a file.
+    conversation.user(Context::default().question(&code, "call save Orders"));
+    let (mut looking, next) = Looking::begin(conversation, tools, &code);
+    let mut next = match next {
+        Next::Ask(first) => hears(&list, &first, &mut looking),
+        next => panic!("{next:?}"),
+    };
+    let found = "5,000 rows, all match, in 6 groups. Kept as @rows1: 6 rows.\n";
+    let mut offered = false;
+    for said in [&*text, inside, found, "The user sees it.\n"] {
+        let Next::Run { number, what } = next else {
+            panic!("{next:?}")
+        };
+        match what {
+            Request::Find(asked) => {
+                assert_eq!(asked.group.as_deref(), Some("Customer"));
+                assert_eq!(
+                    (asked.of.as_deref(), asked.sort.as_deref()),
+                    (Some("Total"), Some("sum"))
+                );
+            }
+            Request::Save(asked) => {
+                assert_eq!(asked.rows.as_str(), "@rows1");
+                assert_eq!(asked.name, "Spending by customer");
+                assert_eq!(asked.columns, ["Customer", "sum of Total"]);
+                offered = true;
+            }
+            _ => {}
+        }
+        next = match looking.ran(number, Outcome::Good(said.into())) {
+            Next::Ask(again) => hears(&list, &again, &mut looking),
+            next => panic!("{next:?}"),
+        };
+    }
+    assert!(matches!(next, Next::Over(Ended::Answered)), "{next:?}");
+    assert!(offered);
+    let logged: Vec<_> = (0..5).map(|_| line.recv_timeout(LONG).unwrap()).collect();
+    assert_eq!(logged[3], "answered a call, 4 tools, 3 results");
+    assert_eq!(logged[4], "answered a result, 4 tools, 4 results");
     fs::remove_dir_all(&dir).unwrap();
 }
 

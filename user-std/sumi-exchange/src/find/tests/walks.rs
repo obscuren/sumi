@@ -27,7 +27,7 @@ fn number() -> Option<Worth> {
     Some(Worth::default())
 }
 /// As the Print Shop writes them.
-fn table(orders: impl IntoIterator<Item = (u64, &'static str, Option<i64>)>) -> Table {
+fn table<'a>(orders: impl IntoIterator<Item = (u64, &'a str, Option<i64>)>) -> Table {
     let row = |(order, customer, cents): (u64, &str, Option<i64>)| {
         let total = match cents {
             Some(cents) => format!(
@@ -583,6 +583,81 @@ fn too_many_groups_are_refused() {
     };
     assert_eq!(ask_in(&t(ROWS), &q, 1_000).unwrap().rows.len(), ROWS);
     assert_eq!(ask_in(&t(ROWS + 1), &q, 1_000), Err(Refused::TooManyGroups));
+}
+/// The places of the groups are made anew as there are more of them, and each has to be found again after that.
+#[test]
+fn a_group_is_found_again_when_there_are_many() {
+    let t = Table {
+        columns: vec![named("Customer", None), named("Total", Some(euros()))],
+        rows: (0..300)
+            .map(|n: i64| {
+                let value = n % 100;
+                vec![
+                    cell(&format!("c{value}"), None),
+                    cell("", Some(value + 1_000 * (n / 100))),
+                ]
+            })
+            .collect(),
+    };
+    let q = Query {
+        group: Some((id(0), Some(id(1)))),
+        ..all()
+    };
+    let f = ask_in(&t, &q, 1_000).unwrap();
+    assert_eq!((f.rows.len(), f.matching), (100, 300));
+    for (value, row) in (0..).zip(&f.rows) {
+        assert_eq!(row[0].text, format!("c{value}"));
+        // How many rows, the sum, the smallest and the largest.
+        let amounts = [&row[1], &row[2], &row[3], &row[4]].map(|cell| cell.amount);
+        let expected = [3, 3 * value + 3_000, value, value + 2_000];
+        assert_eq!(amounts, expected.map(Some), "c{value}");
+    }
+}
+#[test]
+fn a_sort_that_runs_out_of_room_keeps_only_the_page() {
+    let long = "İ".repeat(512);
+    let mut t = table((0..1_540).map(|at| (at, &*long, Some(1))));
+    // Two ties before the limit and another three rows that belong ahead of them after it.
+    for (at, word) in [
+        (0, "z"),
+        (1, "Z"),
+        (1_500, "zz"),
+        (1_501, "ZZ"),
+        (1_502, "zz"),
+    ] {
+        t.rows[at][CUSTOMER].text = word.into();
+    }
+    let q = Query {
+        keep: true,
+        skip: 1,
+        first: 3,
+        ..largest(CUSTOMER)
+    };
+    let f = ask_in(&t, &q, 1).unwrap();
+    assert!(f.complete && !f.kept);
+    assert_eq!(texts(&f, ORDER), ["1501", "1502", "0"]);
+    assert_eq!(f.shares_first, 3);
+    assert_eq!(f.totals[1].sum, Some(1_540));
+
+    // Even the prefix needed for this page does not fit. No further steps may resume the search.
+    let deep = Query {
+        skip: 1_500,
+        ..q.clone()
+    };
+    let mut engine = Engine::new(deep.clone(), &t, &place(&t)).unwrap();
+    while !engine.step(&t, 1).unwrap() {}
+    assert_eq!(engine.step(&t, usize::MAX), Ok(true));
+    let (f, kept) = engine.end_packed();
+    f.check().unwrap();
+    f.answers(&deep).unwrap();
+    assert!(!f.complete && f.walked < f.all && kept.is_none());
+    assert!(f.totals.is_empty() && f.rows.is_empty() && f.shares_first == 0);
+
+    // These rows do fit as written, even though their lowercase keys alone take over 1 MiB.
+    t.rows.truncate(950);
+    let f = ask(&t, &q).unwrap();
+    assert!(f.complete && f.kept);
+    assert_eq!(f.rows.len(), 950);
 }
 #[test]
 fn half_a_walk_gives_no_largest() {
@@ -1184,4 +1259,177 @@ fn an_amount_that_was_read_with_another_worth_is_refused() {
         assert_eq!(ask(&t, &q), Err(Refused::Changed));
     }
     assert!(ask(&t, &filter(TOTAL, Test::Above, Value::Amount(200, euros()))).is_ok());
+}
+
+#[test]
+fn packed_rows_are_the_same_rows() {
+    let mut dice = Dice(77);
+    for width in [1, 2, 3, 14, 16] {
+        for len in [0, 1, 7, 8, 9, 127, 128, 129, 300] {
+            let mut packed = Packed::new(width);
+            let mut one = |_| {
+                let text = ["", "a", "é €", "Ink & Co"][dice.roll(4) as usize];
+                let text = text.repeat(dice.roll(4) as usize * dice.roll(40) as usize);
+                cell(&text, dice.chance(2).then(|| dice.next() as i64))
+            };
+            let rows: Vec<Vec<_>> = (0..len)
+                .map(|_| (0..width).map(&mut one).collect())
+                .collect();
+            rows.iter().for_each(|row| packed.push(row));
+            packed.shrink();
+            assert_eq!((packed.len(), packed.is_empty()), (len, len == 0));
+            assert_eq!(packed.size(), Packed::size_of(width, &rows));
+            let sent: usize = rows.iter().flatten().map(Cell::size).sum();
+            assert!(packed.size() <= sent + 40, "{width} {len}");
+            for (at, row) in rows.iter().enumerate() {
+                assert!(packed.row(at) == *row);
+            }
+            assert!(packed.cell(len, 0) == Cell::default());
+            assert!(packed.cell(0, width) == Cell::default());
+            assert_eq!(format!("{packed:?}"), format!("Packed({len} rows)"));
+            assert!(packed.into_rows() == rows);
+        }
+    }
+    // Never more than a cell counts, and never half a letter.
+    let mut packed = Packed::new(1);
+    packed.push(&[cell(&["a", &"é".repeat(CELL)].concat(), None)]);
+    assert_eq!(packed.cell(0, 0).text.len(), CELL - 1);
+}
+
+#[test]
+fn packed_rows_come_beside_the_page() {
+    let t = shop();
+    let page = |q: &Query| {
+        let mut engine = Engine::new(q.clone(), &t, &place(&t)).unwrap();
+        while !engine.step(&t, 9).unwrap() {}
+        engine.end_packed()
+    };
+    let kept = Query {
+        keep: true,
+        first: 2,
+        skip: 1,
+        ..largest(TOTAL)
+    };
+    let groups = Query {
+        group: Some((id(1), Some(id(TOTAL)))),
+        first: 1,
+        skip: 1,
+        ..all()
+    };
+    for q in [kept, groups] {
+        let whole = ask(&t, &q).unwrap();
+        let (found, packed) = page(&q);
+        assert!(whole.kept && !found.kept);
+        assert!(found.rows == whole.page(&q));
+        assert!(!found.rows.is_empty());
+        assert!(packed.unwrap().into_rows() == whole.rows);
+    }
+    let (found, packed) = page(&largest(TOTAL));
+    assert!(packed.is_none() && found.rows == ask(&t, &largest(TOTAL)).unwrap().rows);
+}
+
+/// Those that cannot fit are refused while the table is read, and no others.
+#[test]
+fn as_many_groups_as_fit_are_given() {
+    struct Many(usize);
+    impl Rows for Many {
+        fn len(&self) -> usize {
+            self.0
+        }
+        fn columns(&self) -> Vec<FoundColumn> {
+            vec![named("Name", None), named("Total", number())]
+        }
+        fn cell(&self, at: usize, column: usize) -> Cell {
+            cell(
+                &if column == 0 {
+                    format!("{at:040}")
+                } else {
+                    "?".into()
+                },
+                None,
+            )
+        }
+    }
+    // The value, "1" with its amount, and three times "not known".
+    for (of, row) in [(None, 43 + 12), (Some(id(1)), 43 + 12 * 4)] {
+        let q = Query {
+            group: Some((id(0), of)),
+            ..all()
+        };
+        let most = (ROOM - 8 * 1024) / row;
+        let ask = |rows: usize| {
+            let t = Many(rows);
+            let place = |c: u64| (0..2).find(|at| id(*at) == c);
+            let mut engine = Engine::new(q.clone(), &t, &place).unwrap();
+            engine.step(&t, rows)?;
+            engine.step(&t, usize::MAX)?;
+            Ok(engine.end())
+        };
+        assert_eq!(ask(most).unwrap().rows.len(), most);
+        assert_eq!(ask(most + 1), Err(Refused::TooManyGroups));
+    }
+}
+
+/// Each [`Cell`] takes much more memory than on its way, so also their number has a bound.
+#[test]
+fn rows_with_many_cells_are_kept_as_far_as_they_have_room() {
+    let wide = |rows: usize, width: usize| Table {
+        columns: (0..width).map(|_| named("A", None)).collect(),
+        rows: vec![vec![Cell::default(); width]; rows],
+    };
+    for (width, most) in [(5, 20_000), (14, 7_142), (16, 6_250)] {
+        for (rows, kept) in [(most, true), (most + 1, false)] {
+            let q = Query {
+                keep: true,
+                first: 3,
+                ..all()
+            };
+            for q in [
+                q.clone(),
+                Query {
+                    sort: Some((By::Column(id(0)), false)),
+                    ..q
+                },
+            ] {
+                let answer = ask_in(&wide(rows, width), &q, 1_000);
+                let f = answer.as_ref().unwrap();
+                assert_eq!((f.kept, f.complete), (kept, true), "{rows} {width}");
+                assert_eq!(f.rows.len(), if kept { rows } else { 3 });
+                passes(&answer);
+            }
+        }
+        // Nobody can send more either.
+        let row = vec![Cell::default(); width];
+        let mut many = ask_in(
+            &wide(most, width),
+            &Query {
+                keep: true,
+                ..all()
+            },
+            1_000,
+        )
+        .unwrap();
+        many.rows.push(row);
+        (many.all, many.matching, many.walked) = [most as u64 + 1; 3].into();
+        assert_eq!(many.check(), Err(Error::TooLarge));
+    }
+}
+
+/// The number of rows is refused before any of them is read, as reading them is what takes the memory.
+#[test]
+fn too_many_cells_are_refused_before_they_are_read() {
+    let one = Table {
+        columns: (0..16).map(|_| named("A", None)).collect(),
+        rows: vec![vec![Cell::default(); 16]],
+    };
+    let mut part = parts(&ask(&one, &all())).unwrap().remove(0);
+    // Behind it are only the 16 empty cells.
+    let at = part.len() - 16 * 3 - 4;
+    assert_eq!(part[at..at + 4], [1, 0, 0, 0]);
+    let mut says = |rows: u32| {
+        part[at..at + 4].copy_from_slice(&rows.to_le_bytes());
+        Assembler::new().push(&part).unwrap_err()
+    };
+    assert_ne!(says(6_250), Error::TooLarge);
+    assert_eq!(says(6_251), Error::TooLarge);
 }

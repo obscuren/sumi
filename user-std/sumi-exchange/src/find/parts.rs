@@ -230,11 +230,18 @@ impl Found {
         let totals = (0..totals).map(|_| Total::read(b)).collect::<Result<_>>()?;
         let rows = u32::from_le_bytes(get(b)?) as usize;
         // A row without a cell takes no bytes, so their number would be all that a sender needs.
-        if rows > ROWS || rows > 0 && columns.is_empty() {
+        if rows > ROWS || rows * columns.len() > CELLS || rows > 0 && columns.is_empty() {
             return Err(Error::TooLarge);
         }
-        let row = |_| (0..columns.len()).map(|_| Cell::read(b)).collect();
-        let rows = (0..rows).map(row).collect::<Result<_>>()?;
+        // A list that grows takes twice as much as it needs, and there are many of them.
+        let mut given = Vec::with_capacity(rows);
+        for _ in 0..rows {
+            let mut row = Vec::with_capacity(columns.len());
+            for _ in 0..columns.len() {
+                row.push(Cell::read(b)?)
+            }
+            given.push(row)
+        }
         let found = Self {
             all,
             matching,
@@ -244,7 +251,7 @@ impl Found {
             complete,
             columns,
             totals,
-            rows,
+            rows: given,
             kept,
         };
         found.check()?;

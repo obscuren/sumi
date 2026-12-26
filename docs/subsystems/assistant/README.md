@@ -27,7 +27,9 @@ model runs on a server, and an administrator says which servers may be asked.
 - **Kokoro's window** (`user-std/kokoro`) sends a question with what the person sees in the
   window, and only when they press Enter or **Ask**. A model with `tools = true` gets no window with the
   question. It can list the windows the person left in the label, look inside one and search its tables,
-  including rows outside the view. Kokoro shows each step. All three have run in a guest with `llmfake`
+  including rows outside the view. It can also offer a new CSV file from the results. The person checks
+  the preview, presses **Save…** and confirms in Sumi's own box to write the file.
+  Kokoro shows each step. The three reading tools have run in a guest with `llmfake`
   only (`kokoro-check` on x86 and aarch64, 26 December 2026). The list of models on a new disk has
   such a line, and an older disk needs it added. The page for
   users says [how it works](../../users/assistant/asking-a-model.md#the-window-of-kokoro).
@@ -37,7 +39,7 @@ design](../../superpowers/specs/2026-12-23-assistant-design.md). Kokoro's window
 is not finished. The [design of the tools](../../superpowers/specs/2026-12-26-kokoro-tools-design.md) says what a
 model can ask for, now and later. These are planned and
 not built: keys for paid services, a model on this computer that
-Sumi brings itself, and actions that a person approves. Of the other apps
+Sumi brings itself, and actions in Files. Of the other apps
 opened from the desktop only the terminal has access to `/svc/llm`. Kokoro's window has it too, and can
 also ask which windows are open and [read one](../../internals/desktop/reading-a-window.md) while it is in
 front. A copy of Kokoro that somebody installs can do

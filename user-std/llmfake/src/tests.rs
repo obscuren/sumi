@@ -539,6 +539,27 @@ fn what_kokoro_shows_is_no_question() {
             blind,
             "kept what Kokoro shows; windows it could not see so far: 2",
         ),
+        // While the answer still comes there is a file, and no line below the answer.
+        (
+            "Shop | Save “a.csv” in documents?",
+            "kept what Kokoro shows",
+        ),
+        (
+            "Shop | Nothing is saved yet. | Save “a.csv” in documents?",
+            "kept what Kokoro shows; an answer is over with file 1 on offer",
+        ),
+        (
+            "Shop | Nothing is saved yet. | Save “a.csv” in documents? Sumi asks you now.",
+            "kept what Kokoro shows",
+        ),
+        (
+            "Shop | Saved in documents. | Save “a.csv” in documents?",
+            "kept what Kokoro shows",
+        ),
+        (
+            "Shop | Nothing is saved yet. | Save “b.csv” in documents?",
+            "kept what Kokoro shows; an answer is over with file 2 on offer",
+        ),
     ] {
         assert_eq!(ask(&asking(&format!("Kokoro shows: {shows}"))).1, line);
     }
@@ -640,6 +661,11 @@ const LOOK: (&str, &str, &str) = (
     "{\"window\":\"@xyz2\"}",
     "window \"Orders\" of app \"Print Shop\"\ntable @orders3 \"Orders\": 5,000 rows",
 );
+const SPENT: (&str, &str, &str) = (
+    "find",
+    "{\"down\":true,\"group\":\"Customer\",\"in\":\"@orders3\",\"of\":\"Total\",\"sort\":\"sum\"}",
+    "5,000 rows, all match, in 6 groups. Kept as @rows2: 6 rows. @rows1 is not kept any more.",
+);
 
 #[test]
 fn a_question_can_ask_for_a_call() {
@@ -727,6 +753,53 @@ fn a_question_can_ask_for_a_call() {
             &[WINDOWS, LOOK, ("find", "{}", "7 rows\nmore")],
             none(),
             "Got: 7 rows",
+            "a result, 2 tools, 3 results",
+        ),
+        (
+            "call save Orders",
+            &[],
+            windows(),
+            "",
+            "a call, 2 tools, 0 results",
+        ),
+        (
+            "call save Orders",
+            &[WINDOWS],
+            made("look", LOOK.1),
+            "",
+            "a call, 2 tools, 1 results",
+        ),
+        (
+            "call save Orders",
+            &[WINDOWS, LOOK],
+            made("find", SPENT.1),
+            "",
+            "a call, 2 tools, 2 results",
+        ),
+        (
+            "call save Orders",
+            &[WINDOWS, LOOK, SPENT],
+            made(
+                "save",
+                "{\"columns\":[\"Customer\",\"sum of Total\"],\"kind\":\"csv\",\
+                 \"name\":\"Spending by customer\",\"rows\":\"@rows2\"}",
+            ),
+            "",
+            "a call, 2 tools, 3 results",
+        ),
+        (
+            "call save Orders",
+            &[WINDOWS, LOOK, SPENT, ("save", "{}", "The user sees it.")],
+            none(),
+            "Got: The user sees it.",
+            "a result, 2 tools, 4 results",
+        ),
+        // Nothing was kept.
+        (
+            "call save Orders",
+            &[WINDOWS, LOOK, ("find", "{}", "Sumi: no")],
+            none(),
+            "Got: Sumi: no",
             "a result, 2 tools, 3 results",
         ),
         (

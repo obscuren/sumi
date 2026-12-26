@@ -18,7 +18,7 @@ use sumi_ai::RULES;
 
 use crate::apps::What;
 use crate::window::{Face, Found, Text as Its};
-use crate::{Window, trail};
+use crate::{Window, slip, trail};
 
 // Kami finds an element by its key wherever it is, so no two of them have the same one.
 pub(crate) const FIELD: u64 = 1;
@@ -59,6 +59,8 @@ pub(crate) const APPS: u64 = 1 << 34;
 const EDGE: u16 = 6;
 /// A label is no wider, however much room there is.
 const LABEL: u32 = 360;
+/// A slip is no wider either.
+const SLIP: u32 = 420;
 /// The bar of an area takes 14 of these.
 const BAR: u32 = 20;
 
@@ -68,7 +70,7 @@ pub(crate) const ROW: u32 = 32;
 /// So long a notice is on the screen before Enter or **Ask** can agree to it, and labels that say
 /// something new before their windows can go. The second click of a double click comes within this time,
 /// and nobody has read a sentence by then.
-const TO_READ: Duration = Duration::from_millis(500);
+pub(crate) const TO_READ: Duration = Duration::from_millis(500);
 
 /// The window. It is made from what [`Window`] keeps, and asks for nothing.
 #[must_use]
@@ -138,6 +140,11 @@ pub fn view(window: &Window, env: &kami::Environment) -> View {
         Fits::Nothing
     };
 
+    let free = match fits {
+        Fits::All => height.saturating_sub(all),
+        Fits::Count => height.saturating_sub(counted),
+        Fits::Nothing => height.saturating_sub(frame + listed + stop_row),
+    };
     let notice = (!face.notice.is_empty()).then(|| {
         paragraph(&*face.notice, window)
             .key(NOTICE)
@@ -193,7 +200,8 @@ pub fn view(window: &Window, env: &kami::Environment) -> View {
         let stop = if face.runs { stop_row } else { 0 };
         let room = frame + listed + stop + size.lines(&face.notice) + size.line() <= height;
         let (above, inside) = if room { (notice, None) } else { (None, notice) };
-        let page: Vec<View> = inside.into_iter().chain([talk(window, &face)]).collect();
+        let page = inside.into_iter().chain([talk(window, &face, size, free)]);
+        let page: Vec<View> = page.collect();
         all.push(talks(Column::new(page).grow(0), window, &face));
         all.extend(doing.filter(|_| face.runs));
         all.extend(above);
@@ -207,7 +215,7 @@ pub fn view(window: &Window, env: &kami::Environment) -> View {
         let room = frame + listed + size.lines(" ") + high <= height;
         let (inside, below) = if room { (None, doing) } else { (doing, None) };
         let mut page: Vec<View> = inside.into_iter().chain(notice).collect();
-        page.push(talk(window, &face));
+        page.push(talk(window, &face, size, free));
         if face.open {
             page.push(going(window, &face, size));
         }
@@ -216,7 +224,7 @@ pub fn view(window: &Window, env: &kami::Environment) -> View {
         all.push(scroll(Column::new(page).grow(0), SMALL, window));
         all.extend(below);
     } else {
-        all.push(talks(talk(window, &face), window, &face));
+        all.push(talks(talk(window, &face, size, free), window, &face));
         if face.open {
             all.push(scroll(going(window, &face, size), PARTS + 6, window));
         }
@@ -289,7 +297,9 @@ fn talks(inside: View, window: &Window, face: &Face) -> View {
 }
 
 /// The whole conversation, also what no longer goes along.
-fn talk(window: &Window, face: &Face) -> View {
+///
+/// `free` is how high a slip in it can be, so that all of it is in view.
+fn talk(window: &Window, face: &Face, size: Size, free: u32) -> View {
     if face.turns.is_empty() {
         return paragraph(
             "Type a question about your windows, and press Enter.",
@@ -312,6 +322,14 @@ fn talk(window: &Window, face: &Face) -> View {
             all.push(text("Kokoro", &said.answer, TEXTS + 2 * at + 1));
         }
         all.extend(trail::below(window, at, said));
+        let slip = face.slip.as_ref().filter(|slip| slip.is_at(at, face.runs));
+        all.extend(slip.map(|its| {
+            let size = Size {
+                width: size.in_area().min(SLIP),
+                ..size
+            };
+            slip::card(window, its, size, free)
+        }));
     }
     Column::new(all).grow(0).key(PARTS + 7)
 }
@@ -363,18 +381,24 @@ pub(crate) fn goes(window: &Window, face: &Face) -> Vec<View> {
 
 /// The same for a model with tools: what it can look up, and its rules.
 fn can_ask(window: &Window, face: &Face, rules: &std::rc::Rc<str>) -> Vec<View> {
-    let mut all = if face.going.text.is_empty() {
-        vec![paragraph("The model can look into no window.", window)]
+    let mut all = Vec::new();
+    if let Some(tells) = face.tells {
+        let says = "This line goes along, as you did not save the file:";
+        all.push(paragraph(says, window));
+        all.push(paragraph(tells, window));
+    }
+    if face.going.text.is_empty() {
+        all.push(paragraph("The model can look into no window.", window));
     } else {
-        vec![
+        all.extend([
             paragraph(
                 "No window goes along with your question. The model can look into these, and you see each \
                  time what it gets:",
                 window,
             ),
             paragraph(face.going.text.clone(), window).key(GOING),
-        ]
-    };
+        ]);
+    }
     all.push(paragraph(
         "These rules go along. CODE stands for four signs that the computer chooses at random and does \
          not show, so that no text can know them:",
@@ -637,6 +661,7 @@ pub(crate) fn input(
         .on_point(move |_, _| points.field_clicked())
         .on_context_point(move |_, _| second.field_clicked())
         .on_key(move |key, modifiers, repeat| {
+            its.key_in_field();
             if key != RETURN {
                 its.other_key();
             }
@@ -777,9 +802,22 @@ impl Size {
         format!("{}…{end}", cut.trim_end())
     }
 
+    /// A text without a button around it, cut with `…` at this `width`.
+    pub fn cut_text(self, text: &str, width: u32) -> String {
+        self.cut(text, "", width + 5 * self.gap)
+    }
+
     /// What is left of the width beside the bar of an area.
     fn in_area(self) -> u32 {
         self.width.saturating_sub(BAR)
+    }
+
+    /// The same for all that is in it.
+    pub fn area(self) -> Size {
+        Size {
+            width: self.in_area(),
+            ..self
+        }
     }
 
     fn line(self) -> u32 {
@@ -819,7 +857,7 @@ impl Size {
     }
 
     /// So many rows of labels or buttons, with the gaps.
-    fn button_rows(self, rows: u32) -> u32 {
+    pub fn button_rows(self, rows: u32) -> u32 {
         rows.saturating_mul(self.line() + 3 * self.gap)
     }
 

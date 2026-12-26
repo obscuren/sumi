@@ -16,6 +16,7 @@ use sumi_ai::{
 };
 
 use crate::shown::{self, Choice, Goes, Identity, Part, Shown, Windows, identity};
+use crate::slip::{Saving, Slip};
 use crate::steps::{self, Did, Search, StepState, Then, Wants};
 use crate::text::{self, because, sentence};
 
@@ -28,12 +29,14 @@ const NO_ROOM: &str = "The model used up its room before it began to answer. Ask
                        ask for less.";
 const TAKEN_OUT: &str = "Characters that cannot be seen were taken out of your words.";
 
+/// The answer is on its way to the file that was offered, and a new question would end that.
+const ANSWER_FIRST: &str = "Sumi asks you about the file first. Nothing was sent.";
 const NO_CODE: &str = "The computer gave no random number. Without one your words cannot be told from \
                        the text of the windows.";
 
 /// Belongs to one [`Act`]. Its answer has to come with it, once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Ticket(u64);
+pub struct Ticket(pub(crate) u64);
 
 /// Something that the program has to do for [`Kokoro`]. The [crate] says how each is answered.
 pub enum Act {
@@ -170,6 +173,7 @@ pub struct Kokoro {
     /// or an answer has it. No person sees it.
     code: Option<Code>,
     pub(crate) random: Source,
+    pub(crate) saving: Saving,
     /// The question that nobody has [`taken`](Kokoro::taken) yet. It is the last one of the last turn.
     sent: Option<Ticket>,
     tickets: u64,
@@ -347,6 +351,10 @@ impl Kokoro {
         if text::is_blank(&self.words) || !matches!(self.doing(), Doing::Nothing | Doing::Looking) {
             return Vec::new();
         }
+        if self.saving.asks() {
+            self.say([ANSWER_FIRST.into()]);
+            return Vec::new();
+        }
         // The person has read the notice, and this Enter is the answer to it.
         self.news = News::default();
         self.said.clear();
@@ -404,6 +412,7 @@ impl Kokoro {
             _ => None,
         };
         self.away = true;
+        self.dont();
         self.behind();
         self.call_off();
         self.say([]);
@@ -703,6 +712,7 @@ impl Kokoro {
     fn follow(&mut self, mut next: Next) -> Vec<Act> {
         loop {
             let ticket = self.ticket();
+            let at = self.turns.len().saturating_sub(1);
             let (Step::Asked(asked), Some(turn)) = (&mut self.step, self.turns.last_mut()) else {
                 return Vec::new();
             };
@@ -726,7 +736,11 @@ impl Kokoro {
                 Next::Run { number, what } => {
                     let wrote = std::mem::take(&mut turn.answer);
                     asked.ticket = ticket;
-                    match search.begins(number, &what, &wrote, &mut turn.steps) {
+                    let then = search.begins(number, &what, &wrote, &mut turn.steps);
+                    if let Some(offer) = search.offered.take() {
+                        self.saving.slip = Some(Slip::new(ticket, at, offer));
+                    }
+                    match then {
                         Then::Goes(then) => next = then,
                         Then::Asks(what) => return vec![Act::Run { ticket, what }],
                         Then::Waits => return Vec::new(),
@@ -971,6 +985,10 @@ impl Kokoro {
         Some(tools.rules.clone())
     }
 
+    pub(crate) fn turn(&mut self, at: usize) -> Option<&mut Turn> {
+        self.turns.get_mut(at)
+    }
+
     fn runs_step(&self) -> bool {
         let step = self.turns.last().and_then(|turn| turn.steps.last());
         step.is_some_and(|step| step.state == StepState::Runs)
@@ -1125,8 +1143,11 @@ impl Kokoro {
             return Vec::new();
         };
         // With tools the context is empty.
-        let question = shown.context.question(&code, &words);
+        let mut question = shown.context.question(&code, &words);
         let tools = shown.tools.is_some();
+        if let Some(no) = self.saving.told().filter(|_| tools) {
+            question = format!("{no}\n{question}");
+        }
         let rules = match tools {
             true => steps::rules(&to, &code),
             false => RULES.with(&code),
@@ -1138,7 +1159,8 @@ impl Kokoro {
         };
         let (how, next) = if tools {
             let (to, code) = (to.clone(), code.clone());
-            let begun = Search::begin(conversation, to, code, &shown.windows, self.random);
+            let files = self.saving.files.clone();
+            let begun = Search::begin(conversation, to, code, &shown.windows, self.random, files);
             let Some((search, next)) = begun else {
                 self.say([NO_CODE.into(), NOTHING_SENT.into()]);
                 return Vec::new();
@@ -1148,6 +1170,8 @@ impl Kokoro {
             let hiding = Hiding::new(Some(code.clone()));
             (How::Plain(hiding), Next::Ask(conversation))
         };
+        let windows = shown.windows.clone();
+        self.begins_anew(|window| windows.is_out(window));
         let going = self.turns.iter_mut().filter(|turn| turn.goes);
         going.take(dropped).for_each(|turn| turn.goes = false);
         let shorter = "The oldest part of this conversation no longer goes along.";
@@ -1244,6 +1268,7 @@ impl Kokoro {
                 self.code = None;
             }
         }
+        self.tell_slip();
         self.step = Step::Idle;
     }
 

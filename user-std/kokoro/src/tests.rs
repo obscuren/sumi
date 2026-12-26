@@ -25,6 +25,7 @@ mod looks;
 mod news;
 mod panel;
 mod sending;
+mod slip;
 mod talking;
 mod tools;
 mod window;
@@ -49,6 +50,8 @@ struct Inside {
     long: usize,
     /// It has the order book of Print Shop, and its totals count this.
     book: Option<finds::Counts>,
+    /// The description calls this column of it private.
+    hides: Option<&'static str>,
 }
 
 impl Inside {
@@ -59,6 +62,7 @@ impl Inside {
             clock: "10:00".into(),
             long: 0,
             book: None,
+            hides: None,
         }
     }
 
@@ -105,6 +109,11 @@ impl Inside {
         }
         if let Some(counts) = self.book {
             s.nodes.extend(finds::described(counts));
+        }
+        for node in &mut s.nodes {
+            if self.hides.is_some_and(|title| node.label == title) {
+                *node = Node::private(node.id, node.parent, node.role);
+            }
         }
         s.fit();
         s.check().unwrap();

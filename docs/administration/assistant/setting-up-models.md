@@ -5,7 +5,7 @@ audience: administration
 subsystem: assistant
 topic: setting-up-models
 status: current
-verified_at: "260aaf9d0e56ac8a97ef0d41ebf8839582363fa6"
+verified_at: "3066bec45927e33dc5da187db9a98cf1bce7c7c1"
 order: 10
 sources:
   - user-std/llmd/src/models.rs
@@ -279,7 +279,9 @@ what happens. A program that offers no tools gets the same answers as before, wh
 gave back to the same server, with the next question. In Kokoro's window the model can look into every window that the
 person left in the label. Only the names of minimised windows and windows on other desktops can go.
 For a table in a window that the model can read, it can also ask for rows outside the view and totals
-over all rows. Check `place` and `address` again before you set `tools = true`.
+over all rows. Kokoro can keep search results in memory for later questions in the same conversation.
+The model can offer those rows as a new CSV file. Saving needs a press on **Save…** and confirmation in
+Sumi's own box. Check `place` and `address` again before you set `tools = true`.
 
 **Set it only if the server can do it.** It must know `tools` in the "chat completions" interface, and
 the model must be made for them. `llmd` does not try it out. A server that does not know them can

@@ -8,7 +8,7 @@ use crate::{Call, Request, Tools};
 const TABLE: u64 = 9;
 
 /// The order book of the trial, with the same 5,000 orders.
-struct Orders {
+pub(crate) struct Orders {
     /// Whether the app says what the totals are worth.
     amount: bool,
     /// The totals of these rows are not known.
@@ -17,7 +17,7 @@ struct Orders {
     worth: (u8, &'static str),
 }
 
-const BOOK: Orders = Orders {
+pub(crate) const BOOK: Orders = Orders {
     amount: true,
     unknown: 0..0,
     worth: (2, "EUR"),
@@ -126,7 +126,7 @@ fn looked<const N: usize>(windows: [&Snapshot; N]) -> (Tables, Names, String) {
 }
 
 /// A call as the model writes it.
-fn asked(table: &str, rest: &str) -> FindRequest {
+pub(crate) fn asked(table: &str, rest: &str) -> FindRequest {
     let call = Call {
         number: 1,
         name: "find".into(),
@@ -141,6 +141,17 @@ fn asked(table: &str, rest: &str) -> FindRequest {
 /// What a `find` in this book comes to, from the call to the words. The app looks at `rows` of its rows.
 fn find_some(book: &Orders, rest: &str, rows: usize) -> Outcome {
     changed(book, book, rest, rows)
+}
+
+/// The same, and the rows go here if the model asked for that.
+pub(crate) fn find_and_keep(book: &Orders, rest: &str, kept: &mut Kept) -> Outcome {
+    let (tables, names, name) = looked([&book.window()]);
+    let asked = asked(&name, rest);
+    let (_, query) = tables.query(&asked, &names).unwrap();
+    let place = |c: u64| (0..3).find(|at| id(*at) == c);
+    let mut engine = Engine::new(query, book, &place).unwrap();
+    engine.step(book, usize::MAX).unwrap();
+    tables.found(&asked, Ok(engine.end()), &names, &k7qd(), kept)
 }
 
 /// The same, but since the model looked the book is another one.
@@ -161,7 +172,7 @@ fn changed(then: &Orders, book: &Orders, rest: &str, rows: usize) -> Outcome {
     if let Ok(found) = &answer {
         assert_eq!((found.check(), found.answers(&query)), (Ok(()), Ok(())));
     }
-    tables.found(&asked, answer.as_ref(), &names, &k7qd())
+    tables.found(&asked, answer, &names, &k7qd(), &mut Kept::default())
 }
 
 fn find(book: &Orders, rest: &str) -> Outcome {
@@ -170,9 +181,10 @@ fn find(book: &Orders, rest: &str) -> Outcome {
 
 /// The lines of a good result, without those around its part.
 #[track_caller]
-fn lines(outcome: Outcome) -> Vec<String> {
-    let Outcome::Good(text) = outcome else {
-        panic!("{}", told(outcome));
+pub(crate) fn lines(outcome: Outcome) -> Vec<String> {
+    let text = match outcome {
+        Outcome::Good(text) | Outcome::Kept { text, .. } => text,
+        other => panic!("{}", told(other)),
     };
     let inside = text.strip_prefix("From outside K7QD:\n").unwrap();
     let inside = inside.strip_suffix("\nEnd of this part K7QD.").unwrap();
@@ -181,10 +193,13 @@ fn lines(outcome: Outcome) -> Vec<String> {
 
 /// What a model hears of a find that it has to ask in another way.
 #[track_caller]
-fn told(outcome: Outcome) -> String {
+pub(crate) fn told(outcome: Outcome) -> String {
     match outcome {
         Outcome::Bad(text) => text,
-        Outcome::Good(text) | Outcome::Silent(text) | Outcome::Offered(text) => {
+        Outcome::Good(text)
+        | Outcome::Kept { text, .. }
+        | Outcome::Silent(text)
+        | Outcome::Offered(text) => {
             panic!("not bad: {text}")
         }
     }
@@ -209,7 +224,7 @@ fn the_result_reads_as_tried() {
 
     let call = r#","group":"Customer","of":"Total","sort":"sum","down":true"#;
     let wanted = [
-        r#"5,000 rows, all match, in 6 groups, by "sum of Total", largest first. 1 row has the first place. Rows 1 to 6 of 6:"#,
+        r#"5,000 rows, all match, in 6 groups, by "sum of Total", largest first. 1 row has the first place. Kept as @rows1: 6 rows. Rows 1 to 6 of 6:"#,
         TOTAL,
         r#"columns: "Customer" (text), "rows" (number), "sum of Total" (amount in EUR), "smallest Total" (amount in EUR), "largest Total" (amount in EUR)"#,
         r#"  "West Print" "1,000" "315,058.50 EUR" "45.00 EUR" "4,980.00 EUR""#,
@@ -260,15 +275,15 @@ fn each_kind_of_find_has_its_line() {
         ),
         (
             r#","group":"Customer","sort":"Customer""#,
-            r#"5,000 rows, all match, in 6 groups, by the letters of "Customer". 1 row has the first place. Rows 1 to 6 of 6:"#,
+            r#"5,000 rows, all match, in 6 groups, by the letters of "Customer". 1 row has the first place. Kept as @rows1: 6 rows. Rows 1 to 6 of 6:"#,
         ),
         (
             r#","group":"Customer","sort":"rows","where":[{"column":"Order","test":"at_most","value":"1040"}]"#,
-            r#"5,000 rows, 1 match, in 1 group, by "rows", smallest first. 1 row has the first place. Rows 1 to 1 of 1:"#,
+            r#"5,000 rows, 1 match, in 1 group, by "rows", smallest first. 1 row has the first place. Kept as @rows1: 1 row. Rows 1 to 1 of 1:"#,
         ),
         (
             r#","group":"Total","of":"Order","sort":"largest Order","down":true,"first":1"#,
-            r#"5,000 rows, all match, in 8 groups, by "largest Order", largest first. 1 row has the first place. Rows 1 to 1 of 8:"#,
+            r#"5,000 rows, all match, in 8 groups, by "largest Order", largest first. 1 row has the first place. Kept as @rows1: 8 rows. Rows 1 to 1 of 8:"#,
         ),
     ] {
         assert_eq!(head(rest), says, "{rest}");
@@ -593,7 +608,7 @@ const NO_SENSE: &str =
 fn a_closed_table_is_told() {
     let (tables, names, name) = looked([&BOOK.window()]);
     let asked = asked(&name, r#","sort":"Customer","group":"Customer""#);
-    let refused = |why| tables.found(&asked, Err(&why), &names, &k7qd());
+    let refused = |why| tables.found(&asked, Err(why), &names, &k7qd(), &mut Kept::default());
     for (why, says) in [
         (
             Refused::NoTable,
@@ -696,7 +711,13 @@ fn no_text_of_a_table_can_leave_its_place() {
             ..Found::default()
         };
         assert_eq!(found.check(), Ok(()));
-        let good = lines(tables.found(&find, Ok(&found), &names, &k7qd()));
+        let good = lines(tables.found(
+            &find,
+            Ok(found.clone()),
+            &names,
+            &k7qd(),
+            &mut Kept::default(),
+        ));
         assert_eq!(good.len(), 5, "{good:?}");
         let starts = [
             "9 rows, 1 ",
@@ -711,7 +732,7 @@ fn no_text_of_a_table_can_leave_its_place() {
             assert!(!line.contains(['<', '\u{2028}', '\u{202e}', '\r']));
         }
         let why = Refused::NoWorth(id(2));
-        let why = told(tables.found(&find, Err(&why), &names, &k7qd()));
+        let why = told(tables.found(&find, Err(why), &names, &k7qd(), &mut Kept::default()));
         assert!(!why.contains(['\n', '\r', '\u{2028}', '<']), "{why}");
     }
 }
@@ -749,7 +770,13 @@ fn a_long_page_is_cut_at_a_line() {
         ..Found::default()
     };
     let find = asked(&name, r#","first":50"#);
-    let Outcome::Good(text) = tables.found(&find, Ok(&found), &names, &k7qd()) else {
+    let Outcome::Good(text) = tables.found(
+        &find,
+        Ok(found.clone()),
+        &names,
+        &k7qd(),
+        &mut Kept::default(),
+    ) else {
         panic!()
     };
     assert!(text.len() <= RESULT);
@@ -809,7 +836,13 @@ fn what_is_not_known_is_told_for_plain_numbers_too() {
     engine.step(&book, usize::MAX).unwrap();
     let mut found = engine.end();
     found.columns[2].name = "é".repeat(128);
-    let told = lines(tables.found(&long, Ok(&found), &names, &k7qd()));
+    let told = lines(tables.found(
+        &long,
+        Ok(found.clone()),
+        &names,
+        &k7qd(),
+        &mut Kept::default(),
+    ));
     assert!(told[1].ends_with(" is not known in 40 of 5,000 rows."));
 
     // Nobody asked for this column.
@@ -823,6 +856,25 @@ fn what_is_not_known_is_told_for_plain_numbers_too() {
     let told = lines(find(&euros, r#","sort":"Total""#));
     assert!(told[1].ends_with(". In 40 it is not known"));
     assert_eq!(lines(find(&euros, r#","group":"Total""#))[1], says);
+}
+
+/// Only in kept rows is it one of a group.
+#[test]
+fn a_column_of_an_app_can_begin_with_largest() {
+    let columns = |title: &str| {
+        let mut s = BOOK.window();
+        s.nodes[4].label = title.into();
+        let (tables, names, name) = looked([&s]);
+        let find = asked(&name, "");
+        let (_, query) = tables.query(&find, &names).unwrap();
+        let place = |c: u64| (0..3).find(|at| id(*at) == c);
+        let mut engine = Engine::new(query, &BOOK, &place).unwrap();
+        engine.step(&BOOK, usize::MAX).unwrap();
+        let mut found = engine.end();
+        found.columns[2].name = title.into();
+        lines(tables.found(&find, Ok(found), &names, &k7qd(), &mut Kept::default()))
+    };
+    assert!(columns("largest Order")[1].starts_with("\"largest Order\" over all 5,000 rows: sum "));
 }
 
 /// "200 EUR" is no question about yen, and 200 euros are not 200 cents.
@@ -912,17 +964,41 @@ fn an_answer_to_another_question_is_not_told() {
     engine.step(&BOOK, usize::MAX).unwrap();
     let found = engine.end();
     assert!(matches!(
-        tables.found(&first, Ok(&found), &names, &k7qd()),
+        tables.found(
+            &first,
+            Ok(found.clone()),
+            &names,
+            &k7qd(),
+            &mut Kept::default()
+        ),
         Outcome::Good(_)
     ));
     let no_sense = Outcome::Silent(NO_SENSE.into());
     let other = asked(&name, r#","sort":"Total","first":4"#);
-    assert_eq!(tables.found(&other, Ok(&found), &names, &k7qd()), no_sense);
+    assert_eq!(
+        tables.found(
+            &other,
+            Ok(found.clone()),
+            &names,
+            &k7qd(),
+            &mut Kept::default()
+        ),
+        no_sense
+    );
     let wrong = Found {
         matching: 6_000,
         ..found
     };
-    assert_eq!(tables.found(&first, Ok(&wrong), &names, &k7qd()), no_sense);
+    assert_eq!(
+        tables.found(
+            &first,
+            Ok(wrong.clone()),
+            &names,
+            &k7qd(),
+            &mut Kept::default()
+        ),
+        no_sense
+    );
 }
 
 /// What a person wants from it most often, as models write it.

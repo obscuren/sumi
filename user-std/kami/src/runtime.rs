@@ -14,8 +14,10 @@ mod describing;
 mod drag;
 #[cfg(any(test, target_os = "sumi"))]
 mod draw;
+mod exporting;
 #[cfg(any(test, target_os = "sumi"))]
 mod finding;
+pub use exporting::ExportRequest;
 pub(crate) mod line;
 #[cfg(any(test, target_os = "sumi"))]
 mod lost;
@@ -169,6 +171,7 @@ type ExportHandler = Box<dyn Fn() -> Option<Export>>;
 pub struct App {
     background: Option<background::Prepare>,
     export: Option<ExportHandler>,
+    saves: exporting::Offers,
     #[cfg(target_os = "sumi")]
     extra: Option<Extra>,
     exports: Exports,
@@ -190,6 +193,7 @@ impl App {
             extra: None,
             background: None,
             export: None,
+            saves: ExportRequest::default().into(),
             name: name.into(),
             size: (400, 200),
             closing: Closing::default(),
@@ -286,6 +290,12 @@ impl App {
     /// leaf in the user's documents directory. The desktop asks first.
     pub fn on_export(mut self, prepare: impl Fn() -> Option<Export> + 'static) -> Self {
         self.export = Some(Box::new(prepare));
+        self
+    }
+    /// A button or a command can offer a file to save too, with a clone of `request`. See [`ExportRequest`].
+    /// A later call takes the place of this one.
+    pub fn exports(mut self, request: ExportRequest) -> Self {
+        self.saves = request.into();
         self
     }
     /// Expose a scalar action explicitly declared in app.toml. Local commands
@@ -425,12 +435,13 @@ impl App {
                     self.tick,
                     self.sheet,
                     self.line,
+                    self.saves,
                 ),
             )
         }
         #[cfg(not(target_os = "sumi"))]
         {
-            let _ = (title, scene, self.tick, self.sheet, self.line);
+            let _ = (title, scene, self.tick, self.sheet, self.line, self.saves);
             Err(Error::Host)
         }
     }
@@ -1066,6 +1077,7 @@ mod guest {
     use super::{
         clipboard::{COPY, CUT, Clipboard, Desktop, Left, OPEN, Turn},
         describing::{Asked, Describing, Shown, Target},
+        exporting::{Save, Saving},
         finding::Finding,
         views::Views,
         *,
@@ -1092,10 +1104,6 @@ mod guest {
     const PICKER: u64 = 4;
     const PUBLISH: u64 = 5;
     const LINE: u64 = 6;
-    type PendingCopy = (
-        sumi::lifecycle::activation::Publication,
-        Box<dyn FnOnce(bool)>,
-    );
     const TIMEOUT: u64 = 10_000_000_000;
 
     impl From<sumi_rt::Error> for Error {
@@ -1172,7 +1180,7 @@ mod guest {
         pub(super) views: Views,
         picker: Option<sumi::lifecycle::activation::Picker>,
         pub(super) export: Option<ExportHandler>,
-        publishing: Option<PendingCopy>,
+        publishing: Saving<sumi::lifecycle::activation::Publication>,
         extra_key: u64,
         roots: BTreeMap<u64, Root>,
         clipboard: Clipboard<sumi::clipboard::Clipboard>,
@@ -1238,6 +1246,11 @@ mod guest {
                     }
                 }
             }
+            if let Some((save, gesture)) = self.views.save(clock_get())
+                && !prepared
+            {
+                self.publish(save, &gesture)
+            }
             let port = self.port();
             let mut closed = Vec::new();
             for (&key, root) in &mut self.roots {
@@ -1255,6 +1268,20 @@ mod guest {
             for key in closed {
                 self.remove_root(key);
             }
+        }
+
+        /// Nothing is saved while the desktop still owes an answer to a question of this app.
+        fn publish(&mut self, save: Save, gesture: &Gesture) {
+            let (picks, port) = (self.picker.is_some(), self.port());
+            let connection = &self.connection;
+            self.publishing.start(save, |name, bytes| {
+                let pending = (!picks)
+                    .then(|| connection.publish_copy(gesture, name, bytes).ok())
+                    .flatten()?;
+                let signals = SIG_READABLE | SIG_PEER_CLOSED;
+                wait_async(pending.handle(), signals, port, PUBLISH).ok()?;
+                Some(pending)
+            })
         }
 
         pub(super) fn take_line(&mut self, name: &str, line: Line) {
@@ -1335,6 +1362,7 @@ mod guest {
                     self.describing.deadline(),
                     self.finding.deadline(),
                     self.reader.deadline(ending),
+                    self.views.deadline(),
                 ])
                 .fold(WAIT_FOREVER, u64::min)
         }
@@ -1414,26 +1442,12 @@ mod guest {
                     }
                 }
                 Left::Key(_, g) => {
-                    if self.publishing.is_none()
+                    if !self.publishing.busy()
                         && self.picker.is_none()
-                        && let Some(request) = self.export.as_ref().and_then(|f| f())
+                        && let Some(export) = self.export.as_ref().and_then(|f| f())
                     {
-                        let pending =
-                            self.connection
-                                .publish_copy(&g, &request.name, &request.bytes);
-                        if let Ok(p) = pending
-                            && wait_async(
-                                p.handle(),
-                                SIG_READABLE | SIG_PEER_CLOSED,
-                                self.port(),
-                                PUBLISH,
-                            )
-                            .is_ok()
-                        {
-                            self.publishing = Some((p, request.completed));
-                        } else {
-                            (request.completed)(false);
-                        }
+                        self.views.forget();
+                        self.publish(export.into(), &g)
                     }
                 }
             }
@@ -1533,8 +1547,8 @@ mod guest {
                     }
                 }
                 PUBLISH => {
-                    if let Some((publication, notify)) = self.publishing.take() {
-                        notify(publication.finish().is_ok());
+                    if let Some((publication, answer)) = self.publishing.take() {
+                        answer.tell(publication.finish().is_ok());
                     }
                 }
                 LINE => self.line.receive(),
@@ -1655,6 +1669,7 @@ mod guest {
         size: (u32, u32),
         document: Option<super::DocumentHandler>,
         exports: Exports,
+        views: Views,
     ) -> Result<(Option<Broker>, Option<Window>, Launch)> {
         Ok(
             match (startup::take("application"), startup::take("window")) {
@@ -1683,10 +1698,10 @@ mod guest {
                         connection,
                         events: background::Events::new()?,
                         window_armed: false,
-                        views: Views::default(),
+                        views,
                         picker: None,
                         export: None,
-                        publishing: None,
+                        publishing: Saving::default(),
                         extra_key: LINE,
                         roots: Default::default(),
                         move_support: false,
@@ -1761,17 +1776,17 @@ fn run(
         Option<ticking::Tick>,
         Sheet,
         Option<(&'static str, Line)>,
+        exporting::Offers,
     ),
 ) -> Result<()> {
     use sumi::lifecycle::{Dispatcher, Event};
     use sumi_proto::window::{Configure, OFF_DESK, VISIBLE, desktop::chooser::TERMINAL};
     use sumi_window::{Event as Wire, Window};
-    let (mut broker, mut win, launch) = guest::start(title, size, document, services.0)?;
+    let opens = services.1.as_ref().map(|extra| extra.request.clone());
+    let views = views::Views::new(opens.unwrap_or_default(), services.8.request());
+    let (mut broker, mut win, launch) = guest::start(title, size, document, services.0, views)?;
     if let Some(b) = broker.as_mut() {
         b.export = services.2;
-        if let Some(extra) = &services.1 {
-            b.views = views::Views::new(extra.request.clone())
-        }
         b.reader = services.4.clone();
         if std::env::var_os("SUMI_SHEET").is_some() {
             services.6.takes_place()
@@ -1799,6 +1814,7 @@ fn run(
     let mut visibility = OFF_DESK;
     let mut text = false;
     loop {
+        services.8.tell();
         while let Some(event) = next_event(&mut app, &mut observer, &mut closing) {
             match event {
                 Event::DidFinishLaunching(_) if broker.is_none() => {
@@ -1895,6 +1911,9 @@ fn run(
                 b.advertise_drops(&scene);
             }
         }
+        if services.8.waits() {
+            tick = 0
+        }
         let event = if let Some(broker) = &mut broker {
             let shown = describing::Shown::new(config.as_ref(), visibility, false);
             match broker.wait(w, &mut app, &mut scene, shown, tick) {
@@ -1910,7 +1929,7 @@ fn run(
                 Err(error) => Err(error),
             }
         } else {
-            let told = services.4.deadline(app.prepared()) == 0;
+            let told = services.4.deadline(app.prepared()) == 0 || services.8.waits();
             let Some(event) = direct_event(&mut app, || {
                 if told {
                     // The app is told something first, and nothing else would end the wait.

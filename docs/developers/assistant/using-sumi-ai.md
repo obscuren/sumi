@@ -5,7 +5,7 @@ audience: developers
 subsystem: assistant
 topic: using-sumi-ai
 status: current
-verified_at: "6c5852337340d6c2672585e664e4750476802dd0"
+verified_at: "3066bec45927e33dc5da187db9a98cf1bce7c7c1"
 order: 10
 sources:
   - frameworks/Cargo.toml
@@ -18,6 +18,8 @@ sources:
   - user-std/kokoro/src/
   - user-std/sumi-exchange/src/semantics.rs
   - user-std/sumi-exchange/src/semantics/text.rs
+  - user-std/sumi-exchange/src/find.rs
+  - user-std/sumi-exchange/src/find/packed.rs
   - crates/sumi-proto/src/llm.rs
   - crates/sumi-config/src/session_view.rs
   - user-std/appd/src/terminal.rs
@@ -554,6 +556,7 @@ does, and it decides what a model may get.
 | `Tools::WINDOWS` | which windows are open | `Windows` |
 | `Tools::LOOK` | what is in one window | `Look { window }` |
 | `Tools::FIND` | which rows of a table fit, and what they add up to | `Find(FindRequest)` |
+| `Tools::SAVE` | a new file with rows that a `find` kept | `Save(SaveRequest)` |
 
 - **Let [`Looking`](#go-on-until-the-model-answers) do steps 3 to 5.** It runs no call that holds the
   code. `Request::read` does not know the code, and an app must never get it.
@@ -612,6 +615,7 @@ What came of a call is an `Outcome` with the text for the model:
 | `Outcome` | When | What follows |
 | --- | --- | --- |
 | `Good` | It was done. That nothing fits is a good result too. | The next call, or the next request |
+| `Kept` | The same, and `Kept` has all rows of a `find` now. It names the sets that had to go for them. | The same. What found those sets can be asked again. |
 | `Bad` | The model asked for something that there is not, such as a name it made up. | The same, and it counts as wrong. It is run again if the model asks again. |
 | `Silent` | An app did not answer in time. | The same. The model may try it once more. |
 | `Offered` | The person has to press something first. | The model may only answer |
@@ -630,6 +634,27 @@ What came of a call is an `Outcome` with the text for the model:
   refused, as it can be 1310 or 1.31. `Tables::found` makes the `Outcome` from the app's answer, and checks that it
   is one to this question. After `Refused::Changed`, read the window again and call `Tables::seen` before the next
   step: the column may count something else now.
+- **Have one `Kept` for a conversation.** `Tables::found` puts rows there if the model asked for that, and those of groups
+  always. The model gets a name such as `@rows1`, their number and the page, and not the rest. Give each `FindRequest`
+  to `Kept::find` first: it answers those in kept rows, and gives `None` for the table of an app. At most 20,000 rows and
+  1 MiB of memory are kept, and the oldest go first. One answer can have at most 100,000 cells, such as 7,142 rows with 14
+  columns: with more, only its page comes. The model is told which rows went, and `Looking` lets it ask for them again.
+  A `find` in kept rows takes up to 2.5 MiB more while it runs. Call `clear` when a new conversation begins, and `forget` for a
+  set that no later question may have, such as when the person has taken its window out.
+- **A `save` is only an offer.** `offer` makes the whole `.csv` file from kept rows and gives an `Offer` with its name, its
+  bytes, its titles and its first rows, or the sentence for `Bad`. Show it with something to press, and give
+  `Offer::told` to `Looking::ran`. The model can then only answer. After the person presses **Save…**, ask Sumi to
+  save those exact bytes. Sumi waits for a second confirmation in its own box before writing the file.
+  If the person dismisses the offer before pressing **Save…**, put `SAID_NO` on a line of its own before the
+  very next question in that conversation. If the next question has no tools, discard the line.
+  A failed save tells you too little to send that line. The model chooses the columns and suggests a name.
+  Allow at most 48 ASCII characters before `.csv` and reject a leading dot. A file has at most 96 KiB. An amount is a plain number, and
+  its title names the unit, as in `Total (EUR)`.
+- **Between the cells of a `.csv` file is a `,`, and no cell is a formula.** A `'` stands before `=`, `+`, `-` and `@` at
+  the start of a text, and after a `;`, a tab or a new line in it: a program with another region parts the file there,
+  even within quotes. To such a program two whole numbers side by side can also be one, or a sum: it reads `-5,3`
+  as -5.3 and can work `-5,-3` out as -8.3. Only numbers of the app can come together like that. A text behind them that
+  could go on with it gets a `'` too.
 - **Say which numbers the model worked out itself.** `unfounded` gives the numbers of an answer that stand in no
   result and in no words of the person, and are no sum, difference or share in percent of two that do. It is a help and
   no proof: a true number with a wrong name is not found, and with many numbers a wrong one can fit by chance.
@@ -639,11 +664,14 @@ What came of a call is an `Outcome` with the text for the model:
 
   It rather says nothing than something wrong. So these go unnoticed:
   - numbers up to 10, times and dates, and the place at the start of a line, such as `12. ` or `| 12 |`
-  - numbers with a word such as million, or as `15k`, and `24 hours`, `12 months` or `365 days`
+  - numbers with a word such as million, or as `15k` or `15 m`, and `24 hours`, `12 months` or `365 days`
   - numbers in a word or name, and two with a `-` or `/` between them that can be a date, years or a telephone number
   - `265,000` for any number that rounds to it
-  - many whole numbers below 100, as they are the share of something in percent
+  - many whole numbers up to some hundreds, as with many numbers told they are the sum, the difference or the share in
+    percent of two of them
   - a missing minus sign, as a loss can be told in words
+
+  `m` and `k` are units, and the number counts, if a result has a number with that unit.
 
   A number of more than 12 digits is only right if it stands there. "The other 4,999" of 5,000 gets a line, as a
   count that is wrong by one is what a model often gets wrong.

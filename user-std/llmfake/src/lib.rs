@@ -22,6 +22,8 @@
 //! - `call look WORD`: `windows`, and then `look` at the first `@name` in a line with `WORD`.
 //! - `call find WORD`: the same two, and then `find` in the first `@name` in a line with `WORD` of what
 //!   `look` gave. With `by COLUMN` after it, the largest there come first.
+//! - `call save WORD`: the same, but the `find` asks what each customer spent, as in the orders of Print Shop,
+//!   and then `save` offers those rows as a file.
 //! - `call wrong`: `nothing`, a tool that nobody has.
 //! - `call broken`: half a call, and then an error in the stream, as `mlx-vlm` does it.
 //! - `call again`: `windows`, after each result too, for ever.
@@ -41,7 +43,8 @@
 //! whole, before it answers. It never replaces a file. A question that it cannot keep is refused.
 //! The Kokoro of `cargo xtask kokoro-check` also sends what its window shows, one line after `Kokoro
 //! shows: `. That is no question of anybody. It goes to the end of `DIR/shown`, and has no number. The log
-//! counts how often Kokoro could not see a window just then, and says after how many steps an answer is over.
+//! counts how often Kokoro could not see a window just then, says after how many steps an answer is over, and counts the answers that are over
+//! with a file on offer.
 //!
 //! It logs no text of a question: its lines are awaited, and none may come from what was asked. If the
 //! request says how the model is to answer, such as `"top_k": 20`, the line of the answer has that. If it
@@ -51,7 +54,7 @@ use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -82,6 +85,8 @@ const UNSEEN: &str = " now, so only its name goes along.";
 const NO_LIST: &str = "Kokoro cannot look at the windows now.";
 /// The end of the line below an answer for which it looked things up. It comes when all of the answer is there.
 const OVER: &str = "Nothing was changed.";
+/// That line if the model has offered a file. What Kokoro shows of the file comes after it.
+const OFFERED: &str = "Nothing is saved yet.";
 
 /// After how many steps the answer is over, if what Kokoro shows ends with that.
 fn steps(shown: &str) -> Option<u32> {
@@ -103,6 +108,9 @@ pub struct Keep {
     last: AtomicUsize,
     /// How often Kokoro has shown that it could not see a window.
     unseen: AtomicUsize,
+    /// How many answers were over with a file on offer, and whether the last thing shown was such a one.
+    offers: AtomicUsize,
+    is_offered: AtomicBool,
 }
 impl Keep {
     /// Keeps the questions in `dir`, and makes it if it is not there.
@@ -112,6 +120,8 @@ impl Keep {
             dir,
             last: AtomicUsize::new(0),
             unseen: AtomicUsize::new(0),
+            offers: AtomicUsize::new(0),
+            is_offered: AtomicBool::new(false),
         })
     }
 
@@ -131,6 +141,13 @@ impl Keep {
             Some(n) => line += &format!("; an answer is over after {n} steps"),
             None => {}
         }
+        // It stays while other things change, and counts once.
+        let is_offered = shown.split(" | ").any(|part| part == OFFERED);
+        if is_offered && !self.is_offered.swap(is_offered, Ordering::Relaxed) {
+            let n = self.offers.fetch_add(1, Ordering::Relaxed) + 1;
+            line += &format!("; an answer is over with file {n} on offer");
+        }
+        self.is_offered.store(is_offered, Ordering::Relaxed);
         // Without a list the words about the window are those of the look before.
         if shown.contains(UNSEEN) && !shown.contains(NO_LIST) {
             let n = self.unseen.fetch_add(1, Ordering::Relaxed) + 1;
@@ -378,14 +395,27 @@ fn with_tools(question: &str, results: &[&str]) -> Option<Turn> {
         };
         ("find", call.to_string())
     };
+    let spent = |table| {
+        let call =
+            json!({"in": table, "group": "Customer", "of": "Total", "sort": "sum", "down": true});
+        ("find", call.to_string())
+    };
+    let kept = || name_beside("Kept as", results.last()?);
+    let save = |rows| {
+        let columns = ["Customer", "sum of Total"];
+        let call = json!({"rows": rows, "columns": columns, "name": "Spending by customer", "kind": "csv"});
+        ("save", call.to_string())
+    };
     let calls = match (what, results.len()) {
-        ("windows" | "look" | "find", 0) | ("again", _) => vec![windows()],
+        ("windows" | "look" | "find" | "save", 0) | ("again", _) => vec![windows()],
         ("many", 0) => vec![windows(); 5],
         ("wrong", 0) => vec![("nothing", "{}".to_owned())],
         ("broken", 0) => return Some(Turn::Broken),
-        ("look" | "find", 1) => named().map(look).into_iter().collect(),
+        ("look" | "find" | "save", 1) => named().map(look).into_iter().collect(),
         ("find", 2) => named().map(find).into_iter().collect(),
-        ("windows" | "look" | "find" | "many" | "wrong" | "broken", _) => Vec::new(),
+        ("save", 2) => named().map(spent).into_iter().collect(),
+        ("save", 3) => kept().map(save).into_iter().collect(),
+        ("windows" | "look" | "find" | "save" | "many" | "wrong" | "broken", _) => Vec::new(),
         _ => return None,
     };
     if calls.is_empty() {

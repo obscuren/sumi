@@ -6,7 +6,7 @@ use std::time::Duration;
 use kami::At::{Conversation as Talk, Runner};
 use kami::find::{By, Cell, FoundColumn, Test, Value};
 use kami::semantics::Worth;
-use sumi_ai::{Call, Entry, Names, Outcome, Request, Tables, Tools};
+use sumi_ai::{Call, Entry, Kept, Names, Outcome, Request, Tables, Tools};
 use sumi_exchange::find::{Engine, Rows};
 
 use super::looks::{asked, call, is_read, knows, lists, name, says, step};
@@ -20,7 +20,7 @@ use crate::{Did, StepState, Turn, did, worked_out};
 /// The digits and the unit.
 pub(super) type Counts = (u8, &'static str);
 
-const EUROS: Counts = (2, "EUR");
+pub(super) const EUROS: Counts = (2, "EUR");
 const TABLE: u64 = 900;
 const TOTAL: u64 = TABLE + 3;
 const TITLES: [&str; 3] = ["Order", "Customer", "Total"];
@@ -111,7 +111,7 @@ pub(super) fn answer(counts: Counts, query: &Query) -> Answer {
     Ok(engine.end())
 }
 
-fn orders(counts: Counts) -> Inside {
+pub(super) fn orders(counts: Counts) -> Inside {
     Inside {
         book: Some(counts),
         ..Inside::new()
@@ -119,7 +119,7 @@ fn orders(counts: Counts) -> Inside {
 }
 
 /// As [`desk`], and Print Shop has its order book.
-fn shop() -> Desk {
+pub(super) fn shop() -> Desk {
     let mut desk = desk();
     desk.set(1, Ok(orders(EUROS)));
     desk
@@ -137,7 +137,7 @@ fn said(turn: &Turn) -> crate::window::Said {
     }
 }
 
-fn find(table: &str, rest: &str) -> sumi_ai::Result<Piece> {
+pub(super) fn find(table: &str, rest: &str) -> sumi_ai::Result<Piece> {
     Ok(Piece::Call(Call {
         number: 1,
         name: "find".into(),
@@ -146,7 +146,7 @@ fn find(table: &str, rest: &str) -> sumi_ai::Result<Piece> {
 }
 
 /// The model has looked into Print Shop, and knows the name of its table.
-fn looked(desk: &mut Desk) -> (Ticket, String) {
+pub(super) fn looked(desk: &mut Desk) -> (Ticket, String) {
     let (ticket, list) = knows(desk);
     looks_at_shop(desk, ticket, &list)
 }
@@ -158,7 +158,7 @@ fn looks_at_shop(desk: &mut Desk, ticket: Ticket, list: &str) -> (Ticket, String
 }
 
 /// The act of a search, which nobody has answered yet.
-fn searches(acts: &[Act]) -> (Ticket, WindowRow, Query) {
+pub(super) fn searches(acts: &[Act]) -> (Ticket, WindowRow, Query) {
     match acts {
         [
             Act::Run {
@@ -192,7 +192,7 @@ fn finds(rest: &str, answer: &str) -> Desk {
 
 /// What a model says that has all ready up to its search. The names are the same in each first question here, as the
 /// numbers by chance are.
-fn scripted(rest: &str) -> [Vec<sumi_ai::Result<Piece>>; 3] {
+pub(super) fn scripted(rest: &str) -> [Vec<sumi_ai::Result<Piece>>; 3] {
     let mut desk = shop();
     let (ticket, list) = knows(&mut desk);
     let (_, table) = looks_at_shop(&mut desk, ticket, &list);
@@ -236,7 +236,7 @@ fn the_largest_order_from_question_to_answer() {
     assert_eq!(desk.read, [1, 1]);
     // The rules tell of the tool.
     let first = &desk.fake.asked()[0];
-    let tools = Tools::WINDOWS | Tools::LOOK | Tools::FIND;
+    let tools = Tools::WINDOWS | Tools::LOOK | Tools::FIND | Tools::SAVE;
     assert_eq!(crate::steps::tools(), tools);
     let (_, rules) = first.turns().next().unwrap();
     assert!(rules.contains("find"), "{rules}");
@@ -1105,7 +1105,8 @@ fn the_text_for_the_model_is_that_of_the_framework() {
     let Ok(Request::Find(request)) = Request::read(crate::steps::tools(), &call) else {
         panic!("no search")
     };
-    let Outcome::Good(its) = tables.found(&request, Ok(&found), &names, &code) else {
+    let mut kept = Kept::default();
+    let Outcome::Good(its) = tables.found(&request, Ok(found), &names, &code, &mut kept) else {
         panic!("nothing found")
     };
     assert_eq!(its, went);

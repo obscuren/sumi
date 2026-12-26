@@ -316,24 +316,51 @@ fn a_place_in_a_list_does_not_count() {
     }
 }
 
-/// Each part of a line is looked at a few times at most, whatever the model writes.
+/// Each part of a line is looked at a few times at most, whatever the model writes. So four times the length takes
+/// about four times as long, and not sixteen times. Seconds would say more about the Mac.
 #[test]
 fn a_long_line_takes_no_long_time() {
-    let gap = " ".repeat(48_000);
-    let start = std::time::Instant::now();
-    for line in [
-        [&gap, &*"1. ".repeat(16_000)].concat(),
-        [&gap, &*"-1 ".repeat(16_000)].concat(),
-        ["1 jan", &gap, &*"2000 ".repeat(16_000)].concat(),
-        "1-".repeat(40_000),
-        "1 000 ".repeat(20_000),
-        "100 ".repeat(20_000),
-        ["a".repeat(48_000), "1a ".repeat(16_000)].concat(),
-        "- ".repeat(20_000) + "11",
-    ] {
-        let _ = unfounded(&line, &[&line]);
+    let lines = |n: usize| {
+        let gap = " ".repeat(3 * n);
+        [
+            [&gap, &*"1. ".repeat(n)].concat(),
+            [&gap, &*"-1 ".repeat(n)].concat(),
+            ["1 jan", &gap, &*"2000 ".repeat(n)].concat(),
+            "1-".repeat(2 * n),
+            "1 000 ".repeat(n),
+            "100 ".repeat(n),
+            ["a".repeat(3 * n), "1a ".repeat(n)].concat(),
+            "- ".repeat(n) + "11",
+        ]
+    };
+    let time = |line: &str| {
+        let start = std::time::Instant::now();
+        let _ = unfounded(line, &[line]);
+        start.elapsed()
+    };
+    for (short, long) in lines(1_000).iter().zip(&lines(4_000)) {
+        // The shortest of some, as other programs run too. More of them if that does not do.
+        let mut least = [std::time::Duration::MAX; 2];
+        let is_fine = (1..=8).any(|round| {
+            least = [least[0].min(time(short)), least[1].min(time(long))];
+            round >= 3 && least[1] < least[0] * 8
+        });
+        assert!(is_fine, "{:?} {least:?}", &short[..short.len().min(9)]);
     }
-    assert!(start.elapsed().as_secs() < 3, "{:?}", start.elapsed());
+}
+
+/// `m` can be million and metre. It is a unit if the results have it as one.
+#[test]
+fn a_unit_of_one_letter_is_not_a_million() {
+    let told = [r#""Length" over all 2 rows: sum "97,000.000 m", largest "60,000.000 m""#];
+    assert_eq!(unfounded("98,000.000 m in all", &told), ["98,000.000"]);
+    assert!(unfounded("97,000.000 m, and 37,000.000 m less", &told).is_empty());
+    // It is no unit there, so this is about 12.5 million.
+    assert!(unfounded("€12.5 m, or 12.5 M", &["12,500,000 EUR"]).is_empty());
+    assert!(unfounded("98,000 k, or 15 M", &told).is_empty());
+    assert_eq!(unfounded("15 k", &["12 k"]), ["15"]);
+    // Neither is it one in a word.
+    assert!(unfounded("15 m", &["12 men, 12, m"]).is_empty());
 }
 
 #[test]

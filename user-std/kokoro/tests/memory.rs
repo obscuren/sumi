@@ -1,5 +1,5 @@
-//! How much memory the largest answer to a search takes, and an answer of the model after one. Kokoro has 22 MiB
-//! for everything.
+//! How much memory the largest answer to a search takes, also with all that can be kept, with a file from it, and with
+//! an answer of the model after it. Kokoro has 22 MiB for everything.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -41,6 +41,8 @@ unsafe impl GlobalAlloc for Counting {
 }
 
 const TABLE: u64 = 900;
+/// What all kept rows take at most, and the text of the last answer beside them.
+const KEPT: usize = (1 << 20) + (256 << 10);
 /// Half of what Kokoro may have, so that its window and its conversation have the rest.
 const HALF: usize = 11 << 20;
 
@@ -163,12 +165,12 @@ fn calls(kokoro: &mut Kokoro, ticket: Ticket, name: &str, arguments: String) -> 
     }
 }
 
-/// Kokoro waits for what the app finds.
-fn searches(rest: &str) -> (Kokoro, Ticket, Query) {
+/// Kokoro waits for what the app finds. The last one is the name of the table.
+fn searches(rest: &str) -> (Kokoro, Ticket, Query, String) {
     searches_for("Which is the largest?", rest)
 }
 
-fn searches_for(question: &str, rest: &str) -> (Kokoro, Ticket, Query) {
+fn searches_for(question: &str, rest: &str) -> (Kokoro, Ticket, Query, String) {
     let model = Model::new("mac", Place::Another("My Mac".into()), true);
     let models = Fake::new().with_tools().with_models(vec![model]);
     let mut kokoro = Kokoro::default();
@@ -200,18 +202,35 @@ fn searches_for(question: &str, rest: &str) -> (Kokoro, Ticket, Query) {
     let window = format!("{{\"window\": \"{}\"}}", name(&list, "Print Shop"));
     let (ticket, _) = calls(&mut kokoro, ticket, "look", window);
     let (ticket, inside) = asked(kokoro.read(ticket, Ok(inside)));
-    let find = format!("{{\"in\": \"{}\", {rest}}}", name(&inside, "rows"));
-    let (ticket, what) = calls(&mut kokoro, ticket, "find", find);
+    let table = name(&inside, "rows");
+    let (ticket, query) = finds(&mut kokoro, ticket, &table, rest);
+    (kokoro, ticket, query, table)
+}
+
+fn finds(kokoro: &mut Kokoro, ticket: Ticket, table: &str, rest: &str) -> (Ticket, Query) {
+    let find = format!("{{\"in\": \"{table}\", {rest}}}");
+    let (ticket, what) = calls(kokoro, ticket, "find", find);
     let Wants::Found(_, query) = what else {
         panic!("no search")
     };
-    (kokoro, ticket, query)
+    (ticket, query)
 }
 
-/// From the first part to the text for the model, on top of what was there. Then nothing of it is left.
+/// From the first part to the text for the model, on top of what was there. Then only what is kept of it is left.
 fn takes(kokoro: &mut Kokoro, ticket: Ticket, sent: &[Vec<u8>]) -> usize {
     let before = NOW.load(Relaxed);
     MOST.store(before, Relaxed);
+    let (_, told) = hears(kokoro, ticket, sent);
+    let most = MOST.load(Relaxed) - before;
+    let turn = kokoro.turns().last().unwrap();
+    assert_eq!(turn.steps.last().unwrap().state, StepState::Done, "{told}");
+    // The text stands in the conversation and for the person, and not much else.
+    let left = NOW.load(Relaxed).saturating_sub(before);
+    assert!(left < KEPT, "{left}");
+    most
+}
+
+fn hears(kokoro: &mut Kokoro, ticket: Ticket, sent: &[Vec<u8>]) -> (Ticket, String) {
     let mut whole = Assembler::new();
     let mut acts = Vec::new();
     for part in sent {
@@ -219,14 +238,81 @@ fn takes(kokoro: &mut Kokoro, ticket: Ticket, sent: &[Vec<u8>]) -> usize {
             acts = kokoro.found(ticket, Ok(answer));
         }
     }
-    let most = MOST.load(Relaxed) - before;
-    let (_, told) = asked(acts);
-    let turn = kokoro.turns().last().unwrap();
-    assert_eq!(turn.steps.last().unwrap().state, StepState::Done, "{told}");
-    // The text stands in the conversation and for the person, and not much else.
-    let left = NOW.load(Relaxed) - before;
-    assert!(left < 256 << 10, "{left}");
-    most
+    asked(acts)
+}
+
+const GROUPS: &str = r#""group": "A", "of": "B", "sort": "sum""#;
+
+/// The most that all of Kokoro has at any time, with rows that fill what can be kept, and then either one more
+/// answer of the largest kind or the largest file, and after it an answer of the model that is full of numbers. A question that comes later ends the file, so the two are never
+/// there together.
+#[test]
+fn full_rows_and_one_more_answer_or_a_file_take_less_than_half() {
+    const ALL: &str = r#""keep": true"#;
+    let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
+    let start = NOW.load(Relaxed);
+    let filled = |rows: usize| {
+        let long = Short { rows, long: 1_000 };
+        let (mut kokoro, ticket, query, table) = searches(ALL);
+        let (ticket, told) = hears(&mut kokoro, ticket, &sent(&long, &query).unwrap());
+        assert!(told.contains("Kept as @rows1"), "{told}");
+        (kokoro, ticket, table)
+    };
+    {
+        let (mut kokoro, ticket, table) = filled(940);
+        assert!(NOW.load(Relaxed) - start > 900 << 10);
+        let (ticket, query) = finds(&mut kokoro, ticket, &table, GROUPS);
+        let short = Short {
+            rows: 18_000,
+            long: 5,
+        };
+        let all = sent(&short, &query).unwrap();
+        // What the app holds is not Kokoro's.
+        let app: usize = all.iter().map(Vec::len).sum();
+        MOST.store(NOW.load(Relaxed), Relaxed);
+        let (ticket, _) = hears(&mut kokoro, ticket, &all);
+        let most = MOST.load(Relaxed) - start - app;
+        println!("one more answer: {most} bytes");
+        assert!(most < HALF, "{most}");
+        drop(all);
+        let most = said_whole(&mut kokoro, ticket, &"1 ".repeat(128 << 10)) - start;
+        println!("and the words of the model: {most} bytes");
+        assert!(most < HALF, "{most}");
+    }
+    let (mut kokoro, ticket, table) = filled(780);
+    let rest = r#""keep": true, "first": 1"#;
+    let (ticket, query) = finds(&mut kokoro, ticket, &table, rest);
+    let short = Short {
+        rows: 5_500,
+        long: 13,
+    };
+    let sent = sent(&short, &query).unwrap();
+    let (ticket, told) = hears(&mut kokoro, ticket, &sent);
+    assert!(
+        told.contains("Kept as @rows2") && !told.contains("not kept any more"),
+        "{told}"
+    );
+    drop(sent);
+    MOST.store(NOW.load(Relaxed), Relaxed);
+    let save = r#"{"rows": "@rows2", "columns": ["A", "B"], "name": "All", "kind": "csv"}"#;
+    let call = Call {
+        number: 1,
+        name: "save".into(),
+        arguments: save.into(),
+    };
+    kokoro.piece(ticket, Ok(Piece::Call(call)));
+    let (ticket, _) = asked(kokoro.piece(ticket, Ok(Piece::End { cut_short: false })));
+    let most = MOST.load(Relaxed);
+    let most = said_whole(&mut kokoro, ticket, &"1 ".repeat(128 << 10)).max(most);
+    let file = kokoro.save().unwrap();
+    let most = MOST.load(Relaxed).max(most) - start;
+    assert!(
+        (80 << 10..=96 << 10).contains(&file.bytes.len()),
+        "{}",
+        file.bytes.len()
+    );
+    println!("a file: {most} bytes");
+    assert!(most < HALF, "{most}");
 }
 
 /// There is one at a time: Kami asks an app one thing after the other, and Kokoro drops what was found as soon as
@@ -234,20 +320,19 @@ fn takes(kokoro: &mut Kokoro, ticket: Ticket, sent: &[Vec<u8>]) -> usize {
 #[test]
 fn the_largest_answer_takes_less_than_half() {
     let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
-    const GROUPS: &str = r#""group": "A", "of": "B", "sort": "sum""#;
-    let (_, _, query) = searches(GROUPS);
+    let (_, _, query, _) = searches(GROUPS);
     // Very many short groups take the most. Fewer long ones fill the answer too.
     for (long, least) in [(5, 18_000), (900, 500)] {
         let sizes = (1..=ROWS / 500).rev().map(|n| n * 500);
         let mut all = sizes.filter_map(|rows| Some((rows, sent(&Short { rows, long }, &query)?)));
         let (rows, sent) = all.next().unwrap();
         assert!(rows >= least, "{rows}");
-        let (mut kokoro, ticket, _) = searches(GROUPS);
+        let (mut kokoro, ticket, ..) = searches(GROUPS);
         let most = takes(&mut kokoro, ticket, &sent);
         println!("{rows} groups take {most} bytes");
         assert!(most < HALF, "{most}");
     }
-    let (mut kokoro, ticket, query) = searches(&format!("\"first\": {PAGE}"));
+    let (mut kokoro, ticket, query, _) = searches(&format!("\"first\": {PAGE}"));
     let rows = Short {
         rows: ROWS,
         long: 1024,
@@ -255,6 +340,18 @@ fn the_largest_answer_takes_less_than_half() {
     let most = takes(&mut kokoro, ticket, &sent(&rows, &query).unwrap());
     println!("a page takes {most} bytes");
     assert!(most < 1 << 20, "{most}");
+}
+
+/// The model says this, and that is all. The most that there was meanwhile.
+fn said_whole(kokoro: &mut Kokoro, ticket: Ticket, answer: &str) -> usize {
+    MOST.store(NOW.load(Relaxed), Relaxed);
+    for part in answer.as_bytes().chunks(1 << 10) {
+        let part = str::from_utf8(part).unwrap().into();
+        assert!(kokoro.piece(ticket, Ok(Piece::Text(part))).is_empty());
+    }
+    let end = Ok(Piece::End { cut_short: false });
+    assert!(kokoro.piece(ticket, end).is_empty());
+    MOST.load(Relaxed)
 }
 
 /// The numbers of the answer are compared with all that the model was told. A long list of them, of the model or of
@@ -277,7 +374,7 @@ fn an_answer_full_of_numbers_takes_little() {
         (&*many, short),
     ];
     for (question, answer) in answers {
-        let (mut kokoro, ticket, query) = searches_for(question, REST);
+        let (mut kokoro, ticket, query, _) = searches_for(question, REST);
         let rows = Short { rows: 10, long: 5 };
         let mut whole = Assembler::new();
         let mut acts = Vec::new();
@@ -289,17 +386,7 @@ fn an_answer_full_of_numbers_takes_little() {
         let (ticket, _) = asked(acts);
         let size = answer.len();
         let before = NOW.load(Relaxed);
-        MOST.store(before, Relaxed);
-        for part in answer.as_bytes().chunks(1 << 10) {
-            let part = str::from_utf8(part).unwrap().into();
-            assert!(kokoro.piece(ticket, Ok(Piece::Text(part))).is_empty());
-        }
-        assert!(
-            kokoro
-                .piece(ticket, Ok(Piece::End { cut_short: false }))
-                .is_empty()
-        );
-        let most = MOST.load(Relaxed) - before;
+        let most = said_whole(&mut kokoro, ticket, &answer) - before;
         println!("{} and {size} bytes take {most}", question.len());
         assert!(kokoro.turns().last().unwrap().did.is_some());
         assert!(most < 3 << 20, "{most}");

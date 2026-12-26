@@ -15,13 +15,18 @@ use super::*;
 use crate::semantics::Worth;
 use std::fmt;
 mod engine;
+mod packed;
 mod parts;
 #[cfg(test)]
 mod tests;
 pub use engine::Engine;
+pub use packed::Packed;
 pub use parts::{Assembler, PARTS, ROOM, parts};
 /// How many rows can be kept, how many groups there can be, and how far down a sorted list a page can end.
 pub const ROWS: usize = 20_000;
+/// How many cells all rows of an answer have at most. A [`Cell`] takes some 70 bytes of memory with its text, and an
+/// app has 22 MiB for all it does. All groups that there can be fit.
+pub const CELLS: usize = 5 * ROWS;
 /// How many rows a page has at most.
 pub const PAGE: u16 = 50;
 /// How many columns count, as in a table on the screen.
@@ -192,13 +197,14 @@ pub struct Found {
     /// Each with one cell for each column. All of them if `kept`, else the page.
     pub rows: Vec<Vec<Cell>>,
     /// `rows` are all that were found, in their order, and [`page`](Self::page) has those of the page.
-    /// It is so for groups, and with [`Query::keep`] if there are at most [`ROWS`] rows and they fit in [`ROOM`].
+    /// It is so for groups, and with [`Query::keep`] if there are at most [`ROWS`] rows and [`CELLS`] cells, and they fit in [`ROOM`].
     pub kept: bool,
 }
 impl Found {
     /// Whether it makes sense in itself.
     pub fn check(&self) -> Result<()> {
-        if self.columns.len() > COLUMNS || self.rows.len() > ROWS {
+        let cells = self.rows.len().saturating_mul(self.columns.len());
+        if self.columns.len() > COLUMNS || self.rows.len() > ROWS || cells > CELLS {
             return Err(Error::TooLarge);
         }
         for column in &self.columns {

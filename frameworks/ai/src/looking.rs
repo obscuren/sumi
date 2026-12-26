@@ -25,6 +25,7 @@ use sumi_proto::llm::{ARGUMENTS_MAX, CALLS_MAX};
 
 use crate::context::{BEGIN, END, short};
 use crate::conversation::{NO_SIGN, WithSigns, plain_name, readable, without_tool_signs};
+use crate::tools::ONLY_CSV;
 use crate::tools::json::{self, Json};
 use crate::{
     Call, Code, Conversation, Entry, Error, Hiding, Name, Names, Piece, Request, Result, Target,
@@ -151,7 +152,7 @@ pub struct Looking {
     finds: Vec<Name>,
     /// Each call of this question that was done, and in which answer the model was first told that it has
     /// the result. Another one can be made again: what was wrong may be right by now.
-    known: Vec<(String, Option<usize>)>,
+    known: Vec<Known>,
     /// How many answers in a row were wrong.
     wrong: usize,
     /// The bytes that this question has added to the conversation.
@@ -163,6 +164,14 @@ pub struct Looking {
     /// It has written a call as text.
     as_text: bool,
     no_time: bool,
+}
+
+/// A call that was done.
+struct Known {
+    call: String,
+    told: Option<usize>,
+    /// The name of the rows that it kept.
+    kept: Option<String>,
 }
 
 enum State {
@@ -215,6 +224,15 @@ pub enum Ended {
 pub enum Outcome {
     /// It was done. That no row fits is a good result too.
     Good(String),
+    /// The same, and all rows that were found are kept.
+    Kept {
+        /// For the model.
+        text: String,
+        /// The name of these rows.
+        name: String,
+        /// The names of those that are not kept any more. What found them can be asked again.
+        gone: Vec<String>,
+    },
     /// The model asked for something that there is not. It counts as wrong.
     Bad(String),
     /// Nobody answered in time. It is not the model's mistake, and it may try the same once more.
@@ -228,6 +246,7 @@ impl fmt::Debug for Outcome {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let (kind, text) = match self {
             Outcome::Good(text) => ("Good", text),
+            Outcome::Kept { text, .. } => ("Kept", text),
             Outcome::Bad(text) => ("Bad", text),
             Outcome::Silent(text) => ("Silent", text),
             Outcome::Offered(text) => ("Offered", text),
@@ -339,7 +358,15 @@ impl Looking {
         let text = match outcome {
             Outcome::Good(text) => {
                 self.good = true;
-                self.known.push((known, None));
+                self.knows(known, None);
+                text
+            }
+            Outcome::Kept { text, name, gone } => {
+                self.good = true;
+                let is_gone = |kept: &String| gone.contains(kept);
+                self.known
+                    .retain(|known| !known.kept.as_ref().is_some_and(is_gone));
+                self.knows(known, Some(name));
                 text
             }
             Outcome::Bad(text) => {
@@ -355,6 +382,14 @@ impl Looking {
         };
         self.result(number, &text);
         self.go_on()
+    }
+
+    fn knows(&mut self, call: String, kept: Option<String>) {
+        self.known.push(Known {
+            call,
+            told: None,
+            kept,
+        });
     }
 
     /// The time is over. A program calls this when its clock says so. With the next request the model is told
@@ -536,16 +571,21 @@ impl Looking {
             return Checked::Wrong(QUOTED.into());
         }
         let this = same(call);
-        if let Some((_, told)) = self.known.iter_mut().find(|(known, _)| *known == this) {
+        if let Some(known) = self.known.iter_mut().find(|known| known.call == this) {
             // In the same answer it could not know yet.
-            if told.is_some_and(|at| at < self.asked) {
+            if known.told.is_some_and(|at| at < self.asked) {
                 return Checked::Stuck;
             }
-            *told = Some(self.asked);
+            known.told = Some(self.asked);
             return Checked::Not(AGAIN);
         }
         let request = match Request::read(self.tools, call) {
             Ok(request) => request,
+            Err(why) if why == ONLY_CSV => {
+                // Told once, as anything that it has.
+                self.knows(this, None);
+                return Checked::Not(ONLY_CSV);
+            }
             Err(why) => return Checked::Wrong(why),
         };
         if let Request::Find(find) = &request {

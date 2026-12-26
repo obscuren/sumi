@@ -5,7 +5,7 @@ audience: users
 subsystem: assistant
 topic: asking-a-model
 status: current
-verified_at: "6c5852337340d6c2672585e664e4750476802dd0"
+verified_at: "3066bec45927e33dc5da187db9a98cf1bce7c7c1"
 order: 10
 sources:
   - user-std/tools/src/ask.rs
@@ -358,7 +358,8 @@ and why:
 ### A model that looks things up
 
 Some models can ask Sumi for what they need while they answer. Such a model can ask which windows are open, look
-into them, and have an app search a table in its window. It cannot search your files, change anything or save anything.
+into them, and have an app search a table in its window. It can also offer you what it found as a new file. It cannot search
+your files or change anything, and it saves nothing without you.
 
 **You see that you have such a model by the label.** There is only one, such as `5 windows ×`. It means that the model
 can look into five windows if your question needs it. If you see labels such as `Print Shop – Orders, 2 selected`
@@ -409,6 +410,8 @@ see each step:
 | "Print Shop: the window is closed" | Nothing. The same if the app "did not answer", if it "does not say what is in its window", or if the window "cannot be seen now", as when it is minimised. |
 | "Print Shop: too much was being read just then" | Nothing. Kokoro tried twice, a second apart. Ask again in a moment. |
 | "Looked for a window", "There is no such window here." | Nothing. The model made up a name. |
+| "Print Shop: searched the rows that were kept" | An answer from what an earlier search found. The app was not asked again. |
+| "Print Shop: offered you “Spending by customer.csv”" | That you see the file and decide. It does not say that anything is saved. |
 
 **Show** opens the very text that went to the model. `CODE` in it stands for a secret code, and `@` with
 letters and a number is a name that the model uses for a window. If the model wrote something before the step, it stands
@@ -438,11 +441,61 @@ Under that is a grey line. It comes from Sumi and not from the model, so go by i
 | "Nothing was looked up or changed." | No step was done. If the answer says something else, do not believe it. |
 | "2 steps: Print Shop. Nothing was changed." | The model looked something up, and was told what is in a window of Print Shop, or what is selected there. With more than one step, **Show the steps** opens them. A step that found out nothing or only a part is in view without it. |
 | "1 step. Nothing was changed." | It looked something up, such as the names of the windows, and was told nothing of what is in them. |
+| "Nothing is saved yet." | The model offers a file, and waits for you. If the answer says that it is saved, that is not so. |
+| "Saved in documents." | You said yes twice, and Sumi has written the file. |
+| "Nothing was saved." | You declined, or Kokoro received no confirmation. If you pressed **S**, check `documents` before trying again. |
 
 **If you go to another window while a step runs,** the step waits and says "Come back to the front to go on". It goes on
 when you come back. **Stop** ends the step and the answer.
 
-Your next question goes with your earlier questions and the answers, and without what the steps found.
+Your next question goes with your earlier questions and answers. The steps are left out. A model can
+ask again about rows that Kokoro kept in memory, even after you close their window. Choose **New conversation**
+to clear those rows.
+
+#### Save what the model found
+
+Ask, for example, "Save what each customer spent as a CSV file". **Check the preview before you save.**
+Text in a window can lead a model to offer something you did not ask for. The app supplies the rows.
+The model chooses which ones to include and suggests a name.
+
+Sumi needs your `documents` folder before it can ask for confirmation. If the folder is missing, open a
+terminal and run `mkdir -p ~/documents`. Leave an existing file named `documents` alone.
+
+1. Check the name, row and column counts, source window and app on the slip. In the panel it is on the
+   right. In a window it is below the answer. It lists the column titles and previews up to five rows
+   of the first three columns. Long titles and values may be shortened here. If the search stopped
+   early, Kokoro cannot offer that result as a file.
+2. If you want the file, click **Save…**, or go there with **Tab** and press **Enter**. **Space** does not count. If you do
+   not want it, choose **Don't**.
+3. Sumi asks once more, in a box of its own that names the file. Press **S** to save it, or **Escape** to save nothing. See
+   [When an app saves a file](../applications/open-files.md#when-an-app-saves-a-file-in-documents).
+
+![A Documents box for org.sumi.kokoro offers Cancel (Esc) and Save (S). The name in this box is Spending by customer 2.csv. The preview behind it still shows Spending by customer.csv.](assets/confirm-numbered-csv.png)
+
+**Figure 1. Sumi checks the name again.** The original file already exists, so Sumi adds a 2.
+Read the final name in the **Documents** box before pressing **S**. This picture uses the test model
+in the aarch64 `kokoro-check` build of 26 December 2026.
+
+The file is new, in your folder `documents`. If the name is taken, the new one gets a number, and nothing that you have is
+replaced. It is a `.csv` file, which a spreadsheet can open. It has what the slip was made from, also if the table has
+changed since.
+
+- **Leaving an offer unanswered declines it.** It goes when you ask something else, choose **New conversation**
+  or close Kokoro. If your very next question in that conversation uses tools, the model hears that you
+  declined. Otherwise Kokoro forgets the message. Nothing is sent for that alone.
+- **Once Sumi asks**, answer in its box. Closing the panel or starting a new conversation leaves that box open.
+  Press **Escape** there to cancel.
+- **If you took a window out**, its rows are forgotten with your next question, and no later file has them. A slip that is
+  there already stays until then, so choose **Don't** if you do not want that file any more.
+- **Columns that an app has marked as private** are in no search, and so in no file.
+
+| You see | What it means |
+| --- | --- |
+| "Press Return or click to save." | You pressed **Space**, which does not count here. |
+| "Save… counts once you see all of this." | A part of the slip is out of view. Make the panel or the window higher. |
+| **Save…** does nothing | The slip has to be there for half a second, and you must not have typed for half a second. Press again. |
+| "Sumi asks you now." | The box of Sumi is open. Answer that first. |
+| "Sumi asks you about the file first. Nothing was sent." | The same, and your question is still in the field. |
 
 | You see | What it means |
 | --- | --- |

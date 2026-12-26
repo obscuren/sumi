@@ -5,7 +5,7 @@ audience: reference
 subsystem: kami
 topic: description-limits
 status: current
-verified_at: "6c5852337340d6c2672585e664e4750476802dd0"
+verified_at: "3066bec45927e33dc5da187db9a98cf1bce7c7c1"
 order: 10
 sources:
   - user-std/sumi-exchange/src/semantics.rs
@@ -23,6 +23,7 @@ sources:
   - user-std/kami/src/runtime/describing/tests.rs
   - user-std/kami/src/runtime/finding.rs
   - user-std/sumi-exchange/src/find.rs
+  - user-std/sumi-exchange/src/find/engine.rs
   - user-std/sumi-exchange/src/find/parts.rs
   - user-std/appd/src/driver/desktop/clients.rs
   - user-std/suzuri/src/describe.rs
@@ -211,9 +212,10 @@ does, `appd` makes `NoAnswer` of it.
 | Text in a condition | 256 bytes | The question is refused |
 | Rows of a page | 50 | The question is refused |
 | Rows that are sorted, down to the end of the page | 20,000 | The question is refused |
+| Lower-case text held to sort rows | 2 MiB | Only the page is given. If the rows through that page still exceed the limit, `complete` is false and no rows or totals are returned |
 | Rows that are looked at | All that the table has, also more than can be reached on the screen | After 2.5 seconds the answer says that it is not complete |
 | Columns | The first 16 | They are left out |
-| Rows in an answer with `keep` | 20,000, and 1 MiB with all else | Only the page is given |
+| Rows in an answer with `keep` | 20,000 rows, 100,000 cells and 1 MiB with all else | Only the page is given |
 | Groups | 20,000, and 1 MiB with all else | `TooManyGroups` |
 | Text of a cell | 1024 bytes | The end is cut |
 

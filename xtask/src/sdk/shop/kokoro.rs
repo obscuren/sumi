@@ -100,12 +100,53 @@ const SAW: &str = "\
 /// and it is out of view.
 const FIND: &str = "call find Orders by Total";
 /// Typed after that answer. The third request has what the model saw of the window, without that order. The fourth
-/// has it from the search. The model named no number of its own.
+/// has it from the search. The model named no number of its own. Prepare the disposable
+/// account's documents folder before the first offer so the broker can open it.
 const FOUND: &str = "\
     until grep '3 steps: Print Shop. Nothing was changed.' /tmp/asked/shown; do sleep 1; done; \
     test ! -e /tmp/asked/12 && ! grep 4711 /tmp/asked/10 && \
     grep '5,000 rows, all match' /tmp/asked/11 && grep '4711.*4,980.00' /tmp/asked/11 && \
-    ! grep 'Worked out' /tmp/asked/shown && /sys/share/test/signal 400 300\n";
+    ! grep 'Worked out' /tmp/asked/shown && mkdir -p ~/documents && /sys/share/test/signal 400 300\n";
+
+/// What the person asks five times after that. The model has Print Shop add up what each customer spent, and offers
+/// that as a file. Nothing is written before the person presses **Save…** and then S in the box of Sumi.
+const OFFER: &str = "call save Orders";
+/// The person said no in that box, so there is no file. Return was held down from the question on, and no box
+/// came from that.
+const NO_FILE: &str = "\
+    until tail -n 1 /tmp/asked/shown | grep 'Nothing was saved'; do sleep 1; done; \
+    ! ls ~/documents | grep Spending && /sys/share/test/signal 410 310\n";
+/// The person said yes. The largest group comes first. A copy is kept, to see later that the file stays as it is.
+const FILE: &str = "\
+    until test -e ~/documents/'Spending by customer.csv'; do sleep 1; done; cd ~/documents; \
+    head -n 2 *.csv | grep 'Customer,sum of Total .EUR.' && \
+    head -n 2 *.csv | grep '^West Print,315058.50' && \
+    cp 'Spending by customer.csv' /tmp/first && /sys/share/test/signal 420 320\n";
+/// The name was taken, so the second file has a number. Both are the same, and nothing else is there. Then a
+/// folder has the name, and no file.
+const NUMBERED: &str = "\
+    until test -e 'Spending by customer 2.csv'; do sleep 1; done; \
+    test \"$(cat /tmp/first)\" = \"$(cat 'Spending by customer.csv')\" && \
+    test \"$(cat /tmp/first)\" = \"$(cat 'Spending by customer 2.csv')\" && \
+    test $(ls | grep -c Spending) = 2 && rm *.csv && mkdir 'Spending by customer.csv' && \
+    /sys/share/test/signal 430 330\n";
+/// The file got a number again, and the folder is empty. Then nothing is there any more. The next line is typed
+/// ahead: once Sumi asks, and has found the name free, it takes the name. Whoever says yes then agreed to a new
+/// file, so nothing may be written.
+const FOLDER: &str = "\
+    until test -e 'Spending by customer 2.csv'; do sleep 1; done; \
+    test -d 'Spending by customer.csv' && test -z \"$(ls 'Spending by customer.csv')\" && \
+    rm -r *.csv && /sys/share/test/signal 440 340\n";
+const TAKES: &str = "\
+    until tail -n 1 /tmp/asked/shown | grep 'Sumi asks you now'; do sleep 1; done; sleep 5; \
+    echo mine > 'Spending by customer.csv' && \
+    tail -n 1 /tmp/asked/shown | grep 'Sumi asks you now' > /tmp/claimed\n";
+/// Once the panel has closed, the signal window can open at its full height.
+const TAKEN: &str = "\
+    until tail -n 1 /tmp/asked/shown | grep 'Nothing was saved'; do sleep 1; done; \
+    grep 'Sumi asks you now' /tmp/claimed && \
+    test \"$(cat *.csv)\" = mine && test $(ls | grep -c Spending) = 1 && \
+    /sys/share/test/signal 450 350\n";
 
 /// [`MODELS`] with the other default.
 fn calls_chosen() -> String {
@@ -115,7 +156,7 @@ fn calls_chosen() -> String {
 ///
 /// If Kokoro cannot read a window at the first try, it tries again by itself, and the shell sees only that
 /// all is well. So `llmfake` counts those tries in the log. On a slow machine one can fail. But Kokoro comes
-/// to the front six times before anything is asked in it, and four times after. With six such lines most
+/// to the front six times before anything is asked in it, and nine times after. With six such lines most
 /// first tries failed, and a machine that is too slow for that fails too.
 const FAIL_ON: [(&str, &str); 3] = [
     ("llmfake", "llmfake: FAIL "),
@@ -179,14 +220,33 @@ fn with(kokoro: Vec<u8>, llmfake: Vec<u8>, probe: Vec<SysFile>) -> Added {
     }
 }
 
+/// Seconds for the five files on top of [`LIMIT`].
+const SAVES: u64 = 300;
 /// Milliseconds without a key after a window went. The clock of a guest on a busy host runs at half speed.
 const REST: u64 = 1200;
+/// For so long Return is held down.
+const HELD: u64 = 3000;
+/// What `llmfake` says when each of the five answers is over.
+const OVER: [&str; 5] = [
+    "an answer is over with file 1 on offer",
+    "an answer is over with file 2 on offer",
+    "an answer is over with file 3 on offer",
+    "an answer is over with file 4 on offer",
+    "an answer is over with file 5 on offer",
+];
+/// What `dispd` says once the person can see its box.
+const BOX: &str = "protected review shown";
 /// Kokoro as one line at the top, over the whole width of [`SMALL`].
 const RUNNER: &str = "size=1280x65 serial=";
 /// The same with one line above the field: the model is another one, and the earlier part goes to it too.
 const NOTICE: &str = "size=1280x87 serial=";
 /// The same with room to read. It opens like that only if there is an answer that the person has not seen.
 const TALK: &str = "size=1280x222 serial=";
+/// The same with a file on offer. The panel comes down by itself so that all of it is in view.
+const SLIP: &str = "size=1280x447 serial=";
+/// **Save…** on that, and the ground of the slip above it.
+const SAVE: (i32, i32) = (975, 357);
+const ON_SLIP: (i32, i32) = (1230, 340);
 /// In the lower edge of that, which the person can drag, and where it is let go so that Kokoro closes.
 const EDGE: (i32, i32) = (640, 216);
 const SHUT: (i32, i32) = (640, 8);
@@ -327,6 +387,7 @@ fn walk() -> Vec<Act> {
     acts.extend(looks_up());
     acts.extend(looks_into());
     acts.extend(searches());
+    acts.extend(saves());
     acts
 }
 
@@ -460,8 +521,8 @@ fn looks_up() -> Vec<Act> {
         ),
         key("sendkey ret"),
         log(TALK),
-        llmfake("answered a call, 3 tools, 0 results"),
-        llmfake("answered a result, 3 tools, 1 results"),
+        llmfake("answered a call, 4 tools, 0 results"),
+        llmfake("answered a result, 4 tools, 1 results"),
         // Kokoro has all of it.
         llmfake("an answer is over after 1 step"),
         pause(REST),
@@ -511,8 +572,8 @@ fn looks_into() -> Vec<Act> {
         key("sendkey ret"),
         log(TALK),
         // No answer before had so many results.
-        llmfake("answered a call, 3 tools, 1 results"),
-        llmfake("answered a result, 3 tools, 2 results"),
+        llmfake("answered a call, 4 tools, 1 results"),
+        llmfake("answered a result, 4 tools, 2 results"),
         llmfake("an answer is over after 2 steps"),
         pause(REST),
         See("looked-into", vec![Colour(at((10, 200)), SHEET)]),
@@ -556,8 +617,8 @@ fn searches() -> Vec<Act> {
         See("find-asked", vec![Colour(at((10, 32)), SHEET)]),
         key("sendkey ret"),
         log(TALK),
-        llmfake("answered a call, 3 tools, 2 results"),
-        llmfake("answered a result, 3 tools, 3 results"),
+        llmfake("answered a call, 4 tools, 2 results"),
+        llmfake("answered a result, 4 tools, 3 results"),
         llmfake("an answer is over after 3 steps"),
         pause(REST),
         See("found", vec![Colour(at((10, 200)), SHEET)]),
@@ -577,6 +638,97 @@ fn searches() -> Vec<Act> {
     ]
 }
 
+/// The person asks for a file, from the terminal in front, and presses **Save…**. After that Sumi's box is there.
+/// `over` is what `llmfake` says when Kokoro has all of that answer.
+fn wants_a_file(asks: Act, over: &'static str, [slip, asked]: [&'static str; 2]) -> Vec<Act> {
+    let place = &SMALL;
+    let at = |point| place.point(point);
+    let mut acts = vec![
+        pause(REST),
+        key("sendkey meta_l-spc"),
+        log(RUNNER),
+        pause(2 * REST),
+        Do(Step::Type(OFFER)),
+        pause(REST),
+        asks,
+        log(TALK),
+        log(SLIP),
+        // The slip can come before the end of the answer.
+        Do(Step::Await {
+            tag: "llmfake",
+            text: over,
+        }),
+        // A Return that is held is let go in this time. It is in the field, so no box may come.
+        Do(Step::Forbid {
+            tag: "dispd",
+            text: BOX,
+        }),
+        pause(HELD + REST),
+        See(slip, vec![Colour(at(ON_SLIP), WELL)]),
+        Do(Step::Allow {
+            tag: "dispd",
+            text: BOX,
+        }),
+        Corner,
+    ];
+    acts.extend(click(at(SAVE)));
+    acts.extend([
+        Do(Step::Expect {
+            tag: "dispd",
+            text: BOX,
+        }),
+        // Only for the person who looks at the pictures.
+        See(asked, vec![]),
+        pause(REST),
+    ]);
+    acts
+}
+
+/// Ends the box with this key. The completed offer disappears. Its place belongs to
+/// the panel again, which stays open until the person closes it.
+fn ends_the_box(with: &'static str, [after, closed]: [&'static str; 2]) -> Vec<Act> {
+    let place = &SMALL;
+    vec![
+        key(with),
+        See(
+            after,
+            vec![
+                Colour(place.point(ON_SLIP), SHEET),
+                Colour(place.point((10, 200)), SHEET),
+            ],
+        ),
+        pause(REST),
+        key("sendkey esc"),
+        See(closed, vec![place.terminal()]),
+        pause(REST),
+    ]
+}
+
+/// The model offers a file, and the person decides.
+fn saves() -> Vec<Act> {
+    let signals = |line, size| [Do(Step::Type(line)), log(size), log("retired launch")];
+    let ask = || key("sendkey ret");
+    let mut acts = wants_a_file(key("sendkey ret 3000"), OVER[0], ["offered", "box"]);
+    acts.extend(ends_the_box("sendkey esc", ["box-no", "no-closed"]));
+    acts.extend(signals(NO_FILE, "size=410x310 serial=1"));
+    acts.extend(wants_a_file(ask(), OVER[1], ["offered-2", "box-2"]));
+    acts.extend(ends_the_box("sendkey s", ["saved", "saved-closed"]));
+    acts.extend(signals(FILE, "size=420x320 serial=1"));
+    acts.extend(wants_a_file(ask(), OVER[2], ["offered-3", "box-3"]));
+    acts.extend(ends_the_box("sendkey s", ["numbered", "numbered-closed"]));
+    acts.extend(signals(NUMBERED, "size=430x330 serial=1"));
+    acts.extend(wants_a_file(ask(), OVER[3], ["offered-4", "box-4"]));
+    acts.extend(ends_the_box("sendkey s", ["folder", "folder-closed"]));
+    acts.extend(signals(FOLDER, "size=440x340 serial=1"));
+    acts.extend([pause(REST), Do(Step::Type(TAKES))]);
+    acts.extend(wants_a_file(ask(), OVER[4], ["offered-5", "box-5"]));
+    // Until the terminal has taken the name. The box waits for two minutes.
+    acts.push(pause(20_000));
+    acts.extend(ends_the_box("sendkey s", ["taken", "taken-closed"]));
+    acts.extend(signals(TAKEN, "size=450x350 serial=1"));
+    acts
+}
+
 pub(crate) fn check(root: &Path, guest: Guest) -> Result<(), String> {
     let shots = shots(root, guest, "kokoro", &SMALL)?;
     println!("xtask: pictures of Kokoro: {}", shots.display());
@@ -587,7 +739,7 @@ pub(crate) fn check(root: &Path, guest: Guest) -> Result<(), String> {
         SMALL.screen,
         added(root, guest)?,
         &steps(&words),
-        LIMIT,
+        LIMIT + SAVES,
     );
     tidy(&words);
     ran
@@ -614,7 +766,8 @@ mod tests {
                 clicks.push(at);
             }
         }
-        assert_eq!(clicks, [NAME, EDGE]);
+        assert_eq!(clicks[..2], [NAME, EDGE]);
+        assert_eq!(clicks[2..], [SAVE; 5]);
     }
 
     #[test]
@@ -714,6 +867,18 @@ mod tests {
                 include_str!("../../../../user-std/llmfake/src/lib.rs"),
                 "const OVER: &str = \"Nothing was changed.\";",
             ),
+            (
+                include_str!("../../../../user-std/llmfake/src/lib.rs"),
+                "; an answer is over with file {n} on offer",
+            ),
+            (
+                include_str!("../../../../user-std/llmfake/src/lib.rs"),
+                "const OFFERED: &str = \"Nothing is saved yet.\";",
+            ),
+            (
+                include_str!("../../../../user-std/kokoro/src/steps.rs"),
+                "Did::Offered => return Some(\"Nothing is saved yet.\".into()),",
+            ),
             // The model that looks things up.
             (
                 include_str!("../../../../user-std/llmfake/src/lib.rs"),
@@ -746,6 +911,35 @@ mod tests {
             (
                 include_str!("../../../../apps/Shop/src/lib.rs"),
                 "const NAME: &str = \"Print Shop\";",
+            ),
+            // The file.
+            (
+                include_str!("../../../../user-std/kokoro/src/tests/slip.rs"),
+                "assert_eq!(high, 447);",
+            ),
+            (
+                include_str!("../../../../user-std/kokoro/src/tests/slip.rs"),
+                "assert_eq!(middle, (975, 357));",
+            ),
+            (
+                include_str!("../../../../user-std/kokoro/src/slip.rs"),
+                "Sumi asks you now",
+            ),
+            (
+                include_str!("../../../../user-std/kokoro/src/slip.rs"),
+                "Nothing was saved",
+            ),
+            (
+                include_str!("../../../../user-std/dispd/src/program.rs"),
+                "\"protected review shown\"",
+            ),
+            (
+                include_str!("../../../../user-std/dispd/src/state/consent.rs"),
+                "(\"Save (S)\", Choice::Once, 0x16)",
+            ),
+            (
+                include_str!("../../../../user-std/llmfake/src/lib.rs"),
+                "\"name\": \"Spending by customer\", \"kind\": \"csv\"",
             ),
             // What a look into the terminal says.
             (
@@ -813,8 +1007,8 @@ mod tests {
             gone(),
             frame("1280x87"),
             frame("1280x222"),
-            "75.100  llmfake  llmfake: answered a call, 3 tools, 0 results".to_string(),
-            "75.300  llmfake  llmfake: answered a result, 3 tools, 1 results".to_string(),
+            "75.100  llmfake  llmfake: answered a call, 4 tools, 0 results".to_string(),
+            "75.300  llmfake  llmfake: answered a result, 4 tools, 1 results".to_string(),
             over("75.500", "1 step"),
             frame("380x280"),
             gone(),
@@ -822,19 +1016,32 @@ mod tests {
             frame("1272x738").replace("serial=1", "serial=5"),
             frame("1280x65").replace("serial=1", "serial=25"),
             frame("1280x222").replace("serial=1", "serial=26"),
-            "85.100  llmfake  llmfake: answered a call, 3 tools, 1 results".to_string(),
-            "85.300  llmfake  llmfake: answered a result, 3 tools, 2 results".to_string(),
+            "85.100  llmfake  llmfake: answered a call, 4 tools, 1 results".to_string(),
+            "85.300  llmfake  llmfake: answered a result, 4 tools, 2 results".to_string(),
             over("85.500", "2 steps"),
             frame("390x290"),
             gone(),
             frame("1280x65").replace("serial=1", "serial=37"),
             frame("1280x222").replace("serial=1", "serial=38"),
-            "95.100  llmfake  llmfake: answered a call, 3 tools, 2 results".to_string(),
-            "95.300  llmfake  llmfake: answered a result, 3 tools, 3 results".to_string(),
+            "95.100  llmfake  llmfake: answered a call, 4 tools, 2 results".to_string(),
+            "95.300  llmfake  llmfake: answered a result, 4 tools, 3 results".to_string(),
             over("95.500", "3 steps"),
             frame("400x300"),
             gone(),
         ];
+        let mut lines = lines.to_vec();
+        let sizes = ["410x310", "420x320", "430x330", "440x340", "450x350"];
+        for (size, over) in sizes.iter().zip(OVER) {
+            let serials = ["41", "42", "43"].map(|n| format!("serial={n}"));
+            for (high, serial) in ["1280x65", "1280x222", "1280x447"].iter().zip(serials) {
+                lines.push(frame(high).replace("serial=1", &serial));
+            }
+            lines.push(format!(
+                "98.900  llmfake  llmfake: kept what Kokoro shows; {over}"
+            ));
+            lines.push("99.100  dispd  protected review shown".into());
+            lines.extend([frame(size), gone()]);
+        }
         let all: Vec<_> = lines.iter().map(String::as_str).collect();
         assert_eq!(qemu::replay(&steps, &FAIL_ON, &all), Ok(true));
         for missing in 0..all.len() {
@@ -890,7 +1097,7 @@ mod tests {
                 "44.1  llmfake  llmfake: kept what Kokoro shows; windows it could not see so far: {n}"
             )
         };
-        let mut seldom = lines.to_vec();
+        let mut seldom = lines.clone();
         seldom.splice(6..6, (1..times).map(blind));
         let seldom: Vec<_> = seldom.iter().map(String::as_str).collect();
         assert_eq!(qemu::replay(&steps, &FAIL_ON, &seldom), Ok(true));
@@ -972,6 +1179,17 @@ mod tests {
             SAW,
             FIND,
             FOUND,
+            OFFER,
+            NO_FILE,
+            OFFER,
+            FILE,
+            OFFER,
+            NUMBERED,
+            OFFER,
+            FOLDER,
+            TAKES,
+            OFFER,
+            TAKEN,
         ] = typed[..]
         else {
             panic!("{typed:?}")
@@ -989,9 +1207,9 @@ mod tests {
         assert!(OPENED[1].contains("asked/shown") && AGAIN[1].contains("/tmp/asked/shown"));
         assert!(before.contains("test ! -e /tmp/asked/1 && /sys/share/test/signal"));
         assert!(ASKED.starts_with("test ! -e /tmp/asked/1 && ask hello && test -e /tmp/asked/1 "));
-        // One Return is for the menu of Kokoro, and four ask.
+        // One Return is for the menu of Kokoro, and eight ask. One more is held down.
         let returns = |act: &Act| matches!(act, Do(Step::Monitor("sendkey ret")));
-        assert_eq!(walk().iter().filter(|act| returns(act)).count(), 5);
+        assert_eq!(walk().iter().filter(|act| returns(act)).count(), 9);
     }
 
     /// The first request has no window in it, and the second one has their names and nothing else. What must
@@ -1025,5 +1243,52 @@ mod tests {
                 .unwrap()
         };
         assert!(at(SHOP) < at(CALLS) && at(CALLS) < at(CALL) && at(CALL) < at(LOOKED));
+    }
+
+    /// Of five boxes one ends with a no and one comes to a taken name, and each needs its own press before it. While
+    /// Return is held down no box may come, and nothing is typed into a window that has just come.
+    #[test]
+    fn a_file_needs_two_presses() {
+        // The broker requires an existing documents folder before it can show the first box.
+        assert!(FOUND.contains("mkdir -p ~/documents && /sys/share/test/signal 400 300"));
+        assert!(!NO_FILE.contains("mkdir"));
+        let acts = saves();
+        let at = |wanted: &dyn Fn(&Step) -> bool| -> Vec<usize> {
+            let is = |act: &Act| matches!(act, Do(step) if wanted(step));
+            (0..acts.len()).filter(|n| is(&acts[*n])).collect()
+        };
+        let keys = |line| at(&move |step| matches!(step, Step::Monitor(key) if *key == line));
+        let boxes = at(&|step| matches!(step, Step::Expect { text: BOX, .. }));
+        let forbids = at(&|step| matches!(step, Step::Forbid { text: BOX, .. }));
+        let allows = at(&|step| matches!(step, Step::Allow { text: BOX, .. }));
+        assert_eq!([boxes.len(), forbids.len(), allows.len()], [5; 3]);
+        for ((from, to), its) in forbids.iter().zip(&allows).zip(&boxes) {
+            assert!(from < to && to < its);
+        }
+        let held = keys("sendkey ret 3000");
+        assert_eq!((held.len(), HELD), (1, 3000));
+        assert!(held[0] < forbids[0]);
+        assert!(matches!(acts[forbids[0] + 1], Do(Step::Pause(ms)) if ms > HELD));
+        // Each box closes with one key, after a rest.
+        let yes = keys("sendkey s");
+        assert_eq!(yes.len(), 4);
+        for key in yes.iter().chain(&keys("sendkey esc")) {
+            assert!(matches!(acts[key - 1], Do(Step::Pause(ms)) if ms >= REST));
+        }
+        // The name is taken after the box has found it free, and long before the box is over.
+        assert!(TAKES.find("Sumi asks you now").unwrap() < TAKES.find("echo mine").unwrap());
+        assert!(!TAKES.contains("/signal"));
+        assert!(TAKES.ends_with("grep 'Sumi asks you now' > /tmp/claimed\n"));
+        assert!(TAKEN.contains("grep 'Sumi asks you now' /tmp/claimed && "));
+        let closed = acts
+            .iter()
+            .position(|act| matches!(act, See("taken-closed", _)))
+            .unwrap();
+        let signals =
+            at(&|step| matches!(step, Step::Type(line) if line.contains("/signal 450 350")));
+        assert_eq!(signals.len(), 1);
+        assert!(signals[0] > closed);
+        let waits = at(&|step| matches!(step, Step::Pause(20_000)));
+        assert!(waits[0] > boxes[4] && waits[0] < yes[3]);
     }
 }

@@ -5,7 +5,7 @@ audience: developers
 subsystem: kami
 topic: reading-windows
 status: current
-verified_at: "6c5852337340d6c2672585e664e4750476802dd0"
+verified_at: "3066bec45927e33dc5da187db9a98cf1bce7c7c1"
 order: 22
 sources:
   - user-std/kami/src/runtime/reading.rs
@@ -14,6 +14,8 @@ sources:
   - user-std/sumi-exchange/src/wire.rs
   - user-std/sumi-exchange/src/semantics.rs
   - user-std/sumi-exchange/src/find.rs
+  - user-std/sumi-exchange/src/find/engine.rs
+  - user-std/sumi-exchange/src/find/tests/walks.rs
   - user-std/appd/src/reads.rs
   - user-std/appd/src/system.rs
   - user-std/kokoro/src/main.rs
@@ -139,13 +141,16 @@ says what its numbers count. A column without one can only be searched for words
 with a number takes that `worth` along: `Value::Amount(20_000, worth)` is 200 euros if the column has 2 digits.
 
 A `Query` can have four conditions, all of which must hold. It can sort, make one row for each customer with
-sums (`group`), and give at most 50 rows at a time (`first`, `skip`). With `keep` you get all rows found, if they
-are not too many.
+sums (`group`), and give at most 50 rows at a time (`first`, `skip`). With `keep` you can get all matching
+rows. Check `Found::kept` before using the result as a complete set. At most 20,000 rows, 100,000 cells
+and 1 MiB fit in an answer. For example, with 16 columns even 6,251 rows exceed the cell limit.
+In that case you get a page and `kept` is false. An interrupted search never gives a set to keep.
 
 Three things decide whether what you say is true:
 
-- **`complete`.** The app stops after 2.5 seconds. If it is false, there is no largest row and no sum in the answer,
-  as the rest could change each of them.
+- **`complete`.** The app stops after 2.5 seconds. A text sort can also stop early if the keys for
+  the page and the rows before it need more than 2 MiB. In either case `complete` is false. There
+  is no largest row or sum, as the rest could change both. Try a narrower filter or a smaller `skip`.
 - **`unknown`.** So many rows have no known amount where a condition asks for one. They could match or not. **Tell
   the person whenever it is not 0.** Each of the `totals` has an `unknown` of its own.
 - **`shares_first`.** How many rows are as good as the first. "The largest" is right only if it is 1.

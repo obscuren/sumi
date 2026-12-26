@@ -244,6 +244,34 @@ fn a_kept_proof_ends_with_its_time_the_focus_and_the_bound() {
     let good = all.iter().map(|q| k.exchange(*q, 50 * MS).is_ok());
     assert!(good.eq((0..20).map(|i| i >= 12)), "the last eight");
 }
+/// A button of a Kami app saves a file with such a press. The tests of Kami copy this rule, in `takes` of
+/// `runtime/clipboard/tests/views.rs`, so change it there too.
+#[test]
+fn a_file_is_saved_for_return_a_click_or_super_s_and_not_for_space() {
+    let click = |code, mods| LocalInput {
+        code,
+        mods,
+        ..middle(10)
+    };
+    for (e, saves) in [
+        (at(10, 0x28, 0), true),
+        (click(1, 0), true),
+        (at(10, 0x16, mods::SUPER), true),
+        (at(10, 0x2c, 0), false),
+        (at(10, 0x28, mods::SHIFT), false),
+        (click(1, mods::SHIFT), false),
+        (click(2, 0), false),
+        (at(10, 0x12, mods::SUPER), false),
+    ] {
+        let mut k = Keyboard::default();
+        let what = format!("{e:?}");
+        let q = admission::Evidence {
+            purpose: admission::Purpose::SaveAs,
+            ..press(&mut k, e)
+        };
+        assert_eq!(k.exchange(q, 30 * MS).is_ok(), saves, "{what}");
+    }
+}
 #[test]
 fn only_clipboard_presses_outlive_the_next_press() {
     use admission::{Evidence, Purpose::*};

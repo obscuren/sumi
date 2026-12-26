@@ -11,17 +11,18 @@ use std::time::{Duration, Instant};
 
 use kami::find::{self, Refused};
 use kami::semantics::Snapshot;
-use kami::{At, ReadError, Sheet, State, Unasked, WindowRow};
+use kami::{At, Export, ReadError, Sheet, State, Unasked, WindowRow};
 use sumi::lifecycle::Event;
 use sumi_ai::{Context, Error, Listing, Model, Piece};
 
 use crate::apps::{Apps, Did, NO_LIST, Row, What as Means};
+use crate::slip::Card;
 use crate::state::{AGAIN, Missing};
 use crate::steps::{Step, did, worked_out};
 use crate::text::is_blank;
 use crate::view::ASK;
 use crate::work::{Heard, Job, What, Work};
-use crate::{Act, Doing, Goes, Kokoro, Other, Part, Ticket};
+use crate::{Act, Doing, File, Goes, Kokoro, Other, Part, Ticket};
 
 /// So much is shown of one text. More would take long to lay out, and Kami shows no more.
 const SHOWN: usize = 256 * 1024;
@@ -88,6 +89,10 @@ impl PartialEq for Label {
 #[derive(PartialEq)]
 pub(crate) struct Face {
     pub turns: Vec<Said>,
+    /// The file that is offered, or what became of it.
+    pub slip: Option<Card>,
+    /// What the next question tells the model before the words of the person.
+    pub tells: Option<&'static str>,
     pub notice: Rc<str>,
     pub labels: Vec<Label>,
     /// For a model with tools these are the windows that it can look into.
@@ -127,6 +132,7 @@ pub(crate) struct Found {
 }
 
 type Look = Box<dyn Fn(&Window, Act)>;
+type Saves = Box<dyn Fn(Export)>;
 
 /// Kokoro's window. All clones are the same one.
 ///
@@ -150,6 +156,18 @@ enum Second {
 struct Inner {
     kokoro: RefCell<Kokoro>,
     look: Look,
+    /// Has the system ask whether a file may be saved.
+    saves: RefCell<Option<Saves>>,
+    /// Goes up with each key in the field while a slip is there.
+    keyed: State<u64>,
+    /// The words in the last picture with a slip, and how often they were others.
+    words: RefCell<(String, u64)>,
+    /// The person pressed Space on **Save…**.
+    hints: State<bool>,
+    /// How high the panel has to be for the slip with this ticket.
+    wants: Cell<Option<(Ticket, u32)>>,
+    /// The slip for which it came down further, and from which height to which.
+    raised: Cell<Option<(Ticket, u32, u32)>>,
     /// If the desktop lets Kokoro open apps.
     apps: RefCell<Option<Apps>>,
     found: RefCell<Found>,
@@ -241,6 +259,12 @@ impl Window {
         let window = Window(Rc::new(Inner {
             kokoro: RefCell::new(kokoro),
             look: Box::new(look),
+            saves: RefCell::default(),
+            keyed: State::new(0),
+            words: RefCell::default(),
+            hints: State::new(false),
+            wants: Cell::new(None),
+            raised: Cell::new(None),
             apps: RefCell::default(),
             found: RefCell::default(),
             finds: State::new(0),
@@ -296,6 +320,14 @@ impl Window {
         self
     }
 
+    /// The same, and a file that a model offers can be saved. `save` gets it in the turn of a press, and has the
+    /// system ask the person, as [`ExportRequest::ask`](kami::ExportRequest::ask) does.
+    #[must_use]
+    pub fn with_files(self, save: impl Fn(Export) + 'static) -> Window {
+        self.0.saves.replace(Some(Box::new(save)));
+        self
+    }
+
     /// What the desktop says of the apps. `None` is that it says no more.
     pub fn apps_say(&self, message: Option<&[u8]>) {
         if message.is_some() && self.0.apps.borrow().is_some() {
@@ -317,6 +349,12 @@ impl Window {
             // The desktop says it again after each word on the height of the runner.
             At::Closed if was == At::Closed => {}
             At::Closed => {
+                // Only the slip needed more room than the person had chosen.
+                if let Some((_, before, high)) = self.0.raised.take()
+                    && self.0.reading.get() == high
+                {
+                    self.0.reading.set(before);
+                }
                 self.put_words_away();
                 let failed = self.0.failed.get();
                 let unseen = self.0.unseen.get();
@@ -400,6 +438,7 @@ impl Window {
         if !self.0.sheet.moving() {
             if let At::Conversation(height) = self.0.sheet.at() {
                 self.0.reading.set(height);
+                self.makes_room(height);
             }
             if self.0.unseen.get() && self.talks(self.0.face.get().open) {
                 self.0.unseen.set(false);
@@ -496,11 +535,15 @@ impl Window {
         let labels = face.labels.iter().map(|label| &*label.text);
         let last = face.turns.last();
         let below = last.map(|turn| [&turn.numbers, &turn.did]);
+        let at = face.turns.len().saturating_sub(1) as u64;
+        let slip = face.slip.as_ref().filter(|slip| slip.is_at(at, face.runs));
+        let slip = slip.map(Card::line);
         [&*face.to]
             .into_iter()
             .chain(labels)
             .chain([&*face.notice])
             .chain(below.into_iter().flatten().flatten().map(String::as_str))
+            .chain(slip.as_deref())
             .collect::<Vec<_>>()
             .join(" | ")
     }
@@ -872,6 +915,64 @@ impl Window {
         self.0.seconds.get()
     }
 
+    /// **Save…**, by Return or a click. What comes back can come at once, so nothing of Kokoro is held then.
+    pub(crate) fn save(&self) {
+        if self.moves() {
+            return;
+        }
+        self.act(|_| Vec::new());
+        let file = self.0.kokoro.borrow_mut().save();
+        let Some(File {
+            ticket,
+            name,
+            bytes,
+        }) = file
+        else {
+            return;
+        };
+        // It says that Sumi asks.
+        self.call(|_| Vec::new());
+        let its = Rc::downgrade(&self.0);
+        let completed = move |yes| {
+            // It only tells. Another file offered from here would never end.
+            if let Some(its) = its.upgrade() {
+                Window(its).call(|kokoro| {
+                    kokoro.saved(ticket, yes);
+                    Vec::new()
+                });
+            }
+        };
+        match &*self.0.saves.borrow() {
+            Some(save) => save(Export {
+                name,
+                bytes,
+                completed: Box::new(completed),
+            }),
+            None => completed(false),
+        }
+    }
+
+    /// Space on **Save…**. The desktop proves no Space to the system, so it says what counts.
+    pub(crate) fn hint(&self) {
+        self.act(|_| Vec::new());
+        self.0.hints.set(true);
+    }
+
+    /// **Don't**.
+    pub(crate) fn dont(&self) {
+        self.act(|kokoro| {
+            kokoro.dont();
+            Vec::new()
+        });
+    }
+
+    /// Any key in the field. What the person types there is not for a slip that has just come.
+    pub(crate) fn key_in_field(&self) {
+        if self.0.face.get().slip.is_some() {
+            self.0.keyed.update(|keyed| *keyed += 1);
+        }
+    }
+
     /// Takes away what this label stands for, wherever it is by now.
     pub(crate) fn remove(&self, part: Part) {
         self.act(|kokoro| {
@@ -887,12 +988,50 @@ impl Window {
         self.0.remark.set("");
         self.0.failed.set("");
         self.0.came.take();
+        if self.0.hints.get() {
+            self.0.hints.set(false);
+        }
         self.call(what);
     }
 }
 
 /// For the picture.
 impl Window {
+    /// Another one whenever the person has to look at the slip for its time again.
+    pub(crate) fn slip_version(&self, ticket: Ticket) -> u64 {
+        let words = self.0.field.get();
+        let mut last = self.0.words.borrow_mut();
+        if last.0 != words {
+            *last = (words, last.1 + 1);
+        }
+        let typed = last.1 + self.0.keyed.get();
+        ticket.0 + typed + self.0.layouts.get() + self.0.sheet.rests()
+    }
+
+    /// The last thing that the person did with the slip was a Space.
+    pub(crate) fn hints(&self) -> bool {
+        self.0.hints.get()
+    }
+
+    /// The panel shows all of this slip if it is so high.
+    pub(crate) fn wants(&self, slip: Option<(Ticket, u32)>) {
+        self.0.wants.set(slip);
+    }
+
+    /// A slip that has just come gets its room, once. After that the person can pull the panel up again.
+    fn makes_room(&self, now: u32) {
+        let Some((ticket, high)) = self.0.wants.get() else {
+            return;
+        };
+        let raised = self.0.raised.get();
+        if raised.is_some_and(|(its, ..)| its == ticket) || now >= high {
+            return;
+        }
+        let before = raised.map_or(now, |(_, before, _)| before);
+        self.0.raised.set(Some((ticket, before, high)));
+        self.0.sheet.go(At::Conversation(high));
+    }
+
     /// What the words in the field find, with at most so many apps. Ask for it before the
     /// [`version`](Window::version).
     pub(crate) fn found(&self, most: usize) -> Found {
@@ -1251,6 +1390,8 @@ impl Face {
             // An empty one is not on the screen, and nobody can agree to it.
             consent: !notice.is_empty() && (kokoro.needs_consent() || notice.contains(AGAIN)),
             turns: turns.collect(),
+            slip: kokoro.slip(),
+            tells: kokoro.saving.told(),
             notice: notice.into(),
             labels,
             rules: kokoro.rules(),

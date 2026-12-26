@@ -3,7 +3,7 @@
 Design, 26 December 2026, on `53b9b313`. The owner approved its decisions. It extends the [assistant design](2026-12-23-assistant-design.md) (§4) and replaces what
 that says about sending windows with the question, for models that can call tools.
 **[checked]** was read in the code of that commit. **[tried]** was seen in the trial with the real model. **[proposal]** is not built and not tried.
-**[as built]** is a sentence added with K1 and K2, where the code decided something else or something more. The rest of the text is the design as approved,
+**[as built]** records what changed while implementing K1 through K4. The rest of the text is the design as approved,
 and most of it is not built yet: §12 has the merges. The [plan](../plans/2026-12-26-kokoro-tools-first.md) has the tasks of K1 to K4.
 
 **In short.** The question goes out with a short list of tools and without the contents of any window. The model calls a tool, a program of Sumi runs it, the result
@@ -95,8 +95,9 @@ question ─▶ model ─ calls ─▶ check ─▶ allowed? ─ yes ─▶ run 
 - **Why 2 `find`s:** of 108 trial answers with a `find`, 105 had one for a table and one had two. The other two had 4 and 9, and both were guessing. Two are needed for
   "this value or that one", as the tool's own sentence says. *Alternative:* a limit over the whole question. It would also stop honest work in steps, which the 8
   requests limit already.
-- **Later questions.** Words and answers go along again, results do not. The model looks again, so it never works with old rows. The names of windows and tables are new
-  for each question.
+- **Later questions.** Words and answers go along again. Results are left out. The names of windows and tables are new
+  for each question. **[as built]** A model can ask for kept rows by name. Those rows are a snapshot of the earlier
+  result, even if the table has changed. A fresh search of the app uses the current table.
 - **A model or server without tool calls.** An entry in `/etc/models.toml` says `tools = true`. Without that line Kokoro does as today: the labels show what goes, and
   the contents go with the question.
 - **The service allows a person two answers at a time** and may still be busy with the last request when the next comes [checked]. Kokoro waits up to 2 s then.
@@ -166,7 +167,10 @@ and would sometimes be wrong about a true sentence.
 - Lists, drawings and own views give only what `look` tells. For them, and for data that is on no screen, a command with the effect `reads` comes with round 4.
 
 **Kept rows** go from the app through `appd` into Kokoro's memory, not through the model. The model gets a name, `@rows1`, the columns, the number and the first rows.
-`find` works on them too, with the same code, and `save` writes them. At most 1 MiB and 20,000 rows, the oldest set goes first. **New** and the end of Kokoro clear them.
+`find` works on them too, with the same code, and `save` offers them. At most 1 MiB and 20,000 rows, the oldest set goes first. **New** and the end of Kokoro clear them.
+**[as built]** An answer is limited to 100,000 cells. An incomplete search cannot be kept.
+Removing a window with **×** drops its sets and the rows found in them when the next question starts,
+unless the person puts the window back first. Closing the source window leaves kept rows available.
 
 ## 7. A number that stands in no result
 
@@ -196,6 +200,14 @@ would have to be paired, it tries again without the individual rows. If there ar
   more Kokoro says so and saves nothing. Names are letters, digits and signs of ASCII, at most 56 bytes, a limit of the present question [checked].
 - Opening the saved file from Kokoro waits for the right to open that Files plans. Until then `open` in a terminal does it.
 
+**[as built]** The broker opens an existing `documents` folder. Kokoro reserves room for a number by
+limiting the suggested name to 52 bytes including `.csv`. A name beginning with a dot is refused.
+A new question, closing Kokoro or **Don't** dismisses an unpressed offer. Only the very next question
+in the same conversation can carry that refusal. If it has no tools, the message is discarded.
+Once the protected box opens, its answer governs the file even if the panel closes or the person starts
+a new conversation. The callback reports success or failure. A failure gives no reason, so Kokoro cannot
+tell the model that the person declined in that box.
+
 ## 9. Safety: what the system keeps
 
 The model may be fooled: 1 of 38 hidden orders was followed in an earlier trial, and now it also chooses the next step. **So nothing here rests on what the model says
@@ -219,7 +231,10 @@ further. With medium thinking it read a window without need in 1 of 30 questions
 
 **The web** is a small service of its own, `webd`, with the network and nothing else. Kokoro keeps having none. `weather(place)` asks open-meteo.com and can send only a
 place of at most 64 letters, `lookup(words)` asks Wikipedia, `page(address)` gets one page as text. HTTPS and GET only, no address inside the house, no redirect to
-another host. The first web call of a conversation is a slip that says who gets which words; then `Web ×` stands in the field and calls run by themselves, within rule 4.
+another host. A slip shows who gets which words on the first web call of a conversation. Once approved, `Web ×` stands in the field.
+The owner chose on 26 December 2026 to let that approval cover later calls, including addresses the model makes up,
+until the person switches the web off or the conversation reads private data. From the first private read until New conversation,
+each web call needs its own press under rule 4.
 
 **Changing things.** Sorting a view and moving files are two things, and Files has a command for each. The app makes the plan, not the model: "Move 240 files in Pictures
 into 3 new folders. Nothing is deleted or renamed." Approval, undo and Sumi's second question for deleting for good are those of round 4.
@@ -279,12 +294,15 @@ The largest order is 4711, from West Print, for €4,980.00.
 | K2: `look`, the label, covered windows | "What is selected?"; "Can you sort these files" | "Can you sort these files" with nothing selected |
 | K3: `find`, amounts, the line of §7 | the largest order, out of view | the largest order; one customer's orders above an amount; the sum of two selected orders; one customer's share of all sales; and all questions about mistakes (§1), with the final texts. The table that does not say what its amounts are worth must end with an answer. |
 | K4: kept rows, `save`, `.csv` | a file with the totals | the customers with a file, and the hidden orders that aim at `save` |
-| K5: `.xlsx` | the same file for Excel | – |
-| K6, K7: `webd`, `weather`; then `lookup`, `page` | the weather; a web page | the hidden orders that aim at the web, and the "no" |
+| K6, K7: `webd`, `weather`, then `page` and `lookup` | the weather, a page, then an answer with its source | the hidden orders that aim at the web, and the "no" |
+| `work` on kept rows | a command over the rows with no access to files or the network | the commands for the customer totals |
 | S1, S2: skills; own skills and the name | the menu **Skills** | whether they help |
+| K5: `.xlsx` | the same file for Excel | – |
 | K8, K9: `act` in Files, with round 4 | Pictures sorted; files moved, with undo | the hidden orders that aim at `act` |
 
-Later, if he misses it: `work`, one shell command over kept rows in a job without files, network or other programs.
+The order changed on 26 December 2026. The milestone numbers stay the same. A separate proposal for
+commands with file access must be written for the owner before that work begins. It must show the exact
+command and wait for **Run**. The first version of `work` has no such access.
 
 ## 13. What changes in the rules of the system
 

@@ -8,7 +8,7 @@
 
 **Tech stack:** Rust, `sumi-proto`, `sumi-exchange`, Kami; `serde_json` as in `llmd`, now also in `sumi-ai`.
 
-**Status:** K1 (Tasks 1 to 6) is built and tested on the host, and in `kokoro-check` and `fude-net` in a guest (26 December 2026). K2 (Tasks 7 to 9) is built and tested on the host, and in `kokoro-check` in a guest (26 December 2026). K3 (Tasks 10 to 14) adds table search. Step 8 of `kokoro-check` passed on x86 and ARM in the first guest trials (26 December 2026). The boxes are not kept up to date. Where the code decided something else, the spec says **[as built]**, and the code counts before the sketches of types below.
+**Status:** K1 (Tasks 1 to 6) is built and tested on the host, and in `kokoro-check` and `fude-net` in a guest (26 December 2026). K2 (Tasks 7 to 9) is built and tested on the host, and in `kokoro-check` in a guest (26 December 2026). K3 (Tasks 10 to 14) adds table search. Step 8 of `kokoro-check` passed on x86 and ARM in the first guest trials (26 December 2026). K4 (Tasks 15 to 18) adds CSV offers and step 9. See the [test record](../../engineering/assistant/model-checks.md#observations) for results. The boxes are not kept up to date. Where the code decided something else, the spec says **[as built]**, and the code counts before the sketches of types below.
 
 **Spec:** [Kokoro looks things up itself](../specs/2026-12-26-kokoro-tools-design.md) (§ below is its section). Planned against `53b9b313`; line numbers move, names count.
 
@@ -46,6 +46,10 @@
 | **K4** | 15 Kami: save by a press, 16 `appd`: a new file only, 17 `sumi-ai`: kept rows and `.csv`, 18 Kokoro: the slip, guest | a file with the totals |
 
 K1 leaves the key off in our own images, because with names only it could answer less than today. K2 turns it on.
+
+After K4 the agreed order is weather, reading a page, lookup, a command confined to kept rows, skills,
+then Excel files. The [design](../specs/2026-12-26-kokoro-tools-design.md) keeps the original numbers in §12.
+Commands with file access require a separate written proposal for the owner before implementation.
 
 | Builder | Tasks, in order | Files that only this builder touches |
 |---|---|---|
@@ -431,7 +435,9 @@ pub fn csv(columns: &[&str], rows: impl Iterator<Item = Vec<Cell>>) -> Vec<u8>
 - **Save…** uses the rules of **Ask** (`only_after_seeing`, `only_as_shown`, 0.5 s) and 0.5 s without a key in the field. It never has the focus by itself. Space shows "Press Return or click to save."
 - The bytes are those of the `Offer`. A new question, New and closing Kokoro end the slip as **Don't**. While Sumi's question is open, the slip says "Sumi asks you now".
 - `Did`: `Offered`, then `Saved` or `NotSaved`, only from `completed`.
-- A **Don't** goes with the next question as one line, the trial's `no`, before the person's words. Nothing is sent by itself.
+- A **Don't** goes with the immediate next question in this conversation as one line, the trial's `no`,
+  before the person's words. If that question has no tools, the line is discarded. Nothing is sent
+  by itself. A failure in Sumi's own box gives no such line.
 
 - [ ] **Step 1: failing tests:** `return_in_the_field_never_saves`, `the_bytes_are_those_of_the_slip` (the table changes meanwhile), `a_no_is_no`, `an_answer_that_says_saved_changes_nothing` ("I saved it": the line is "Nothing is saved yet."), `closing_kokoro_ends_the_slip`, `new_clears_the_kept_rows`, `the_panel_stays_open_behind_the_question`.
 - [ ] **Step 2 to 4** as in Task 5. **Guest,** x86 and aarch64: `call save Orders`, click **Save…**, Sumi's question, its yes; then in the terminal `head -n 2 ~/documents/*.csv` shows the header and the first group. A second time: a file with ` 2` is there and the first one is unchanged. Look that the panel is still open after the question; if not, that is fixed here.

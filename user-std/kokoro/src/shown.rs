@@ -282,6 +282,11 @@ impl Windows {
         rows.filter(|row| !self.choice.is_out(identity(row)))
     }
 
+    /// Whether the person has taken this window away.
+    pub fn is_out(&self, window: Identity) -> bool {
+        self.choice.is_out(window)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.rows.is_empty()
     }

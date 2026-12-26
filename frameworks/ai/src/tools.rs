@@ -36,6 +36,9 @@ impl Tools {
     pub const LOOK: Tools = Tools(2);
     /// Finds rows in a table.
     pub const FIND: Tools = Tools(4);
+    /// Offers a new file with rows that a [`find`](Tools::FIND) kept. A person has to agree, so offer it only with
+    /// something to press.
+    pub const SAVE: Tools = Tools(8);
 
     /// Whether there is none.
     #[must_use]
@@ -65,7 +68,7 @@ impl Tools {
     /// The tools as they go to the model.
     #[must_use]
     pub fn list(self) -> Vec<Tool> {
-        self.specs().map(ToolSpec::offer).collect()
+        self.specs().map(|spec| spec.offer(self)).collect()
     }
 
     fn specs(self) -> impl Iterator<Item = &'static ToolSpec> {
@@ -84,13 +87,13 @@ impl BitOr for Tools {
 /// For a line that is not about one tool.
 const EVERY: Tools = Tools(0);
 
-/// Asked to sort a list, a model said "Done. The table is now sorted" after a `find`. A tool that changes
-/// something needs other words here.
-const ONLY_READS: &str = "- Your tools only read. You cannot sort, select, open or change anything in a window, so \
+/// Asked to sort a list, a model said "Done. The table is now sorted" after a `find`. Even with `save`,
+/// the tools can only read windows.
+const ONLY_READS: &str = "- Windows are read-only. You cannot sort, select, open or change anything in a window, so \
                           never offer it, and never say that it is done. A sorted result changes no window.";
 
-/// The rules after the first paragraph, and the tool without which a line does not go. A line on the web,
-/// on `act` or on `save` comes with that tool.
+/// The rules after the first paragraph, and the tool without which a line does not go. A line on the web
+/// or on `act` comes with that tool.
 const RULES: &[(Tools, &str)] = &[
     (
         EVERY,
@@ -113,7 +116,7 @@ const RULES: &[(Tools, &str)] = &[
     ),
     (
         Tools::FIND,
-        "- One find can filter, group, add up and sort, over all rows. Let it do all sums; never add up in \
+        "- One find can filter, group, add up, sort and keep, over all rows. Let it do all sums; never add up in \
          your head.",
     ),
     (
@@ -133,6 +136,11 @@ const RULES: &[(Tools, &str)] = &[
     (
         EVERY,
         "- Leave no rows out by yourself. If one looks odd, say so in a few words.",
+    ),
+    (
+        Tools::SAVE,
+        "- Use save only if the user asked for that. The tool save only offers a file and the user must approve it twice. \
+         Never say that the file has been saved.",
     ),
     (
         EVERY,
@@ -171,6 +179,8 @@ enum Kind {
         least: u64,
         most: Option<u64>,
     },
+    /// A list of texts.
+    Texts,
     /// A list of objects.
     Parts {
         most: usize,
@@ -200,6 +210,14 @@ const fn needed(name: &'static str, kind: Kind, text: &'static str) -> Argument 
 const TESTS: &[&str] = &["is", "contains", "above", "at_least", "below", "at_most"];
 /// So many rows a `find` shows if the call does not say.
 const FIRST: u16 = 10;
+/// Where the name of kept rows comes from.
+pub(crate) const KEEP_FIRST: &str = "Call find with \"keep\": true first; it gives the name.";
+/// The kinds of file that can be written.
+const KINDS: &[&str] = &["csv"];
+/// For the one that people ask for most. It is no mistake of the model.
+pub(crate) const ONLY_CSV: &str = "Sumi: Only csv can be written yet. Excel opens it too.";
+/// What `keep` is for, with [`Tools::SAVE`] and without.
+const TO_KEEP_FOR: [&str; 2] = ["for save or another find", "for another find"];
 
 const TABLE: &[ToolSpec] = &[
     ToolSpec {
@@ -222,10 +240,14 @@ const TABLE: &[ToolSpec] = &[
     ToolSpec {
         tool: Tools::FIND,
         name: "find",
-        text: "Finds rows in a table. It goes through all rows, also those out of view. One call can do all at \
-               once: filter by several columns, group, add up and sort. Numbers and amounts are compared by their worth, not as text.",
+        text: "Finds rows in a table or in kept rows. It goes through all rows, also those out of view. One call can do all at \
+               once: filter by several columns, group, add up, sort and keep. Numbers and amounts are compared by their worth, not as text.",
         arguments: &[
-            needed("in", Kind::Text, "The name of the table."),
+            needed(
+                "in",
+                Kind::Text,
+                "The name of the table or of kept rows, such as @rows1.",
+            ),
             argument(
                 "where",
                 Kind::Parts {
@@ -247,7 +269,8 @@ const TABLE: &[ToolSpec] = &[
             argument(
                 "group",
                 Kind::Text,
-                "A column: gives one row for each different value in it, with the number of rows.",
+                "A column: gives one row for each different value in it, with the number of rows. These \
+                 rows are always kept.",
             ),
             argument(
                 "of",
@@ -272,16 +295,45 @@ const TABLE: &[ToolSpec] = &[
                 },
                 "How many rows to leave out before them.",
             ),
+            argument(
+                "keep",
+                Kind::YesNo,
+                "true: keeps all rows found under a name, for save or another find.",
+            ),
+        ],
+    },
+    ToolSpec {
+        tool: Tools::SAVE,
+        name: "save",
+        text: "Offers to write kept rows into a new file in documents. The person is asked first.",
+        arguments: &[
+            needed(
+                "rows",
+                Kind::Text,
+                "The name of the kept rows, such as @rows1.",
+            ),
+            needed(
+                "columns",
+                Kind::Texts,
+                "The titles of the columns, in order.",
+            ),
+            needed("name", Kind::Text, "The file's name, without its ending."),
+            needed("kind", Kind::OneOf(KINDS), "The kind of file."),
         ],
     },
 ];
 
 impl ToolSpec {
-    fn offer(&self) -> Tool {
+    fn offer(&self, tools: Tools) -> Tool {
+        let mut schema = schema(self.arguments).to_string();
+        if !tools.has(Tools::SAVE) {
+            let [with, without] = TO_KEEP_FOR;
+            schema = schema.replace(with, without);
+        }
         Tool {
             name: self.name.into(),
             text: self.text.into(),
-            schema: schema(self.arguments).to_string(),
+            schema,
         }
     }
 }
@@ -312,6 +364,7 @@ impl Argument {
             Kind::Number { least, most } => {
                 json!({"type": "integer", "minimum": least, "maximum": most})
             }
+            Kind::Texts => json!({"type": "array", "items": {"type": "string"}}),
             Kind::Parts { most, each } => {
                 json!({"type": "array", "maxItems": most, "items": schema(each)})
             }
@@ -327,6 +380,17 @@ impl Argument {
         match (&self.kind, value) {
             (Kind::Text, Json::Text(_)) | (Kind::YesNo, Json::YesNo(_)) => Ok(()),
             (Kind::OneOf(all), Json::Text(text)) if all.contains(&text.as_str()) => Ok(()),
+            // As it is offered in `save` alone, so for all of them.
+            (Kind::OneOf(all), Json::Text(text)) if *all == KINDS && text == "xlsx" => {
+                Err(ONLY_CSV.into())
+            }
+            (Kind::Texts, Json::List(all)) => {
+                let is_text = |part: &Json| matches!(part, Json::Text(_));
+                match all.iter().all(is_text) {
+                    true => Ok(()),
+                    false => Err(format!("Sumi: Each part of \"{name}\" has to be text.")),
+                }
+            }
             (Kind::Number { least, most }, Json::Number(number)) => {
                 let fits = |n: u64| n >= *least && most.is_none_or(|most| n <= most);
                 match (number.as_u64(), most) {
@@ -351,7 +415,7 @@ impl Argument {
             (Kind::OneOf(all), _) => has_to_be(&format!("one of: {}", all.join(", "))),
             (Kind::YesNo, _) => has_to_be("true or false"),
             (Kind::Number { .. }, _) => has_to_be("a whole number"),
-            (Kind::Parts { .. }, _) => has_to_be("a list, and not in quotes"),
+            (Kind::Parts { .. } | Kind::Texts, _) => has_to_be("a list, and not in quotes"),
         }
     }
 }
@@ -462,7 +526,7 @@ impl fmt::Debug for Filter {
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct FindRequest {
-    /// The table.
+    /// The table, or rows that were [kept](crate::Kept).
     pub table: Name,
     /// All of these have to hold. At most four.
     pub filters: Vec<Filter>,
@@ -478,11 +542,31 @@ pub struct FindRequest {
     pub first: u16,
     /// So many rows to leave out before them.
     pub skip: u32,
+    /// Keep all rows found, for `save` or another find.
+    pub keep: bool,
 }
 
 impl fmt::Debug for FindRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FindRequest").finish_non_exhaustive()
+    }
+}
+
+/// A `save` as the model asked for it. [`offer`](crate::offer) makes the file. The kind is always `csv`.
+#[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SaveRequest {
+    /// The name of the kept rows.
+    pub rows: Name,
+    /// The titles of the columns, in the order of the file.
+    pub columns: Vec<String>,
+    /// The name of the file as the model wrote it.
+    pub name: String,
+}
+
+impl fmt::Debug for SaveRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SaveRequest").finish_non_exhaustive()
     }
 }
 
@@ -498,8 +582,11 @@ pub enum Request {
         /// The window.
         window: Name,
     },
-    /// Which rows are there? [`Tables`](crate::Tables) makes the question for the app, and writes the answer.
+    /// Which rows are there? Ask [`Kept::find`](crate::Kept::find) first. If the rows are not kept ones,
+    /// [`Tables`](crate::Tables) makes the question for the app, and writes the answer.
     Find(FindRequest),
+    /// May these rows go into a new file? [`offer`](crate::offer) makes it. Write nothing before the person agrees.
+    Save(SaveRequest),
 }
 
 impl Request {
@@ -527,6 +614,7 @@ impl Request {
                 window: Name::read(given.text("window"), "Call windows first.")?,
             }),
             Tools::FIND => given.find().map(Request::Find),
+            Tools::SAVE => given.save().map(Request::Save),
             _ => Ok(Request::Windows),
         }
     }
@@ -585,6 +673,23 @@ impl Given<'_> {
             skip: self
                 .number("skip")
                 .map_or(0, |n| n.try_into().unwrap_or(u32::MAX)),
+            keep: self.is("keep"),
+        })
+    }
+
+    fn save(&self) -> Result<SaveRequest, String> {
+        let columns = match self.get("columns") {
+            Some(Json::List(columns)) => columns.iter(),
+            _ => [].iter(),
+        };
+        let columns = columns.filter_map(|column| match column {
+            Json::Text(title) => Some(with_signs(title)),
+            _ => None,
+        });
+        Ok(SaveRequest {
+            rows: Name::read(self.text("rows"), KEEP_FIRST)?,
+            columns: columns.collect(),
+            name: self.text("name").into(),
         })
     }
 }

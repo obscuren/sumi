@@ -5,7 +5,7 @@ audience: users
 subsystem: applications
 topic: open-files
 status: current
-verified_at: "7b6089816d59d4a351db4679db2cdcb0628aade7"
+verified_at: "3066bec45927e33dc5da187db9a98cf1bce7c7c1"
 order: 20
 sources:
   - user-std/tools/src/open.rs
@@ -18,6 +18,11 @@ sources:
   - user-std/appd/src/choices.rs
   - user-std/appd/src/policy.rs
   - user-std/appd/src/files.rs
+  - user-std/appd/src/picker.rs
+  - user-std/appd/src/driver/picker.rs
+  - user-std/appd/src/saving.rs
+  - user-std/appd/src/system.rs
+  - user-std/dispd/src/state/consent.rs
   - user-std/appd/data/types.toml
   - user-std/sumi-bundle/src/types.rs
   - fude/src/desktop.rs
@@ -163,6 +168,25 @@ file opens in that app.
   back, your choice counts again.
 - For a type that only an installed app defines, your choice also depends on
   that app. If you remove it, the type is gone.
+
+## When an app saves a file in documents
+
+An app cannot write into your `documents` folder by itself. If it wants to save a file there,
+Sumi asks you first, in a box of its own with the name of the file. The folder must already exist.
+If it is missing, run `mkdir -p ~/documents` in a terminal and ask the app to save again.
+
+- **Save a new file:** press **S**, or click **Save (S)**. To save nothing, press **Escape**.
+- **Replace this existing file?** There is a file with that name already. If you press **R**, what
+  is in it now is replaced. You can get it back only if Sumi saved an earlier version that has it:
+  see [Get an earlier copy of a file](../kurafs/file-recovery.md). Sumi does not save a version at
+  every change, so your newest text can be in none. Press **Escape** to keep the file.
+
+Without an answer nothing is saved. After two minutes the box closes.
+
+**Kokoro can only make new files.** If the name is taken, Sumi adds a number before it asks, as in
+`Spending by customer 2.csv`. So look at the name in the box: the file gets exactly that one. If
+something else gets the name while the box is open, nothing is saved. Kokoro itself asks first, as
+[a model that offers a file](../assistant/asking-a-model.md#save-what-the-model-found) shows.
 
 ## If a file does not open
 

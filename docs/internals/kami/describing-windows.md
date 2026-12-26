@@ -5,7 +5,7 @@ audience: internals
 subsystem: kami
 topic: describing-windows
 status: current
-verified_at: "6c5852337340d6c2672585e664e4750476802dd0"
+verified_at: "3066bec45927e33dc5da187db9a98cf1bce7c7c1"
 order: 20
 sources:
   - user-std/kami/src/describe.rs
@@ -535,6 +535,12 @@ place.
 
 The search itself is `Engine` in `user-std/sumi-exchange/src/find/engine.rs`. It knows nothing of windows. Text is never read as a
 number: only the app can say what a cell is worth (`Rows::amount`), and what it does not say is counted as unknown.
+
+Sorting a column of text can cost more memory than the whole table. A table can make each cell only
+when asked, and a letter can grow when put in lower case. The engine allows 2 MiB for the lower-case
+keys it keeps to sort rows. If collecting all matches would pass that limit, it gives up `keep` and
+retains only the best rows through the end of the requested page. Even that can be too much when
+`skip` is large. Then the search stops as it would at the time limit, without a sorted page or totals.
 
 ### Texts
 

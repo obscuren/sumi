@@ -5,7 +5,7 @@ audience: engineering
 subsystem: assistant
 topic: model-checks
 status: current
-verified_at: "6c5852337340d6c2672585e664e4750476802dd0"
+verified_at: "3066bec45927e33dc5da187db9a98cf1bce7c7c1"
 order: 10
 sources:
   - user-std/llmfake/
@@ -20,6 +20,9 @@ sources:
   - user-std/kokoro/Cargo.toml
   - user-std/kokoro/src/guest_check.rs
   - user-std/kokoro/src/steps.rs
+  - user-std/kokoro/src/slip.rs
+  - user-std/kokoro/src/tests/slip.rs
+  - user-std/windowd/src/keyboard/tests.rs
   - user-std/kokoro/src/tests/finds.rs
   - user-std/kokoro/tests/memory.rs
   - user-std/sumi-exchange/src/find/tests/
@@ -198,7 +201,7 @@ memory, on the screen of 1280x800. It adds:
   `refused` or `no answer`. xtask refuses to put such a Kokoro into any other image
   (`the_shipped_kokoro_has_no_guest_check`).
 - **What Kokoro shows, in `/tmp/asked/shown`.** That Kokoro also sends its title, the model, the labels, the
-  notice and the line of what was done for the last answer to `llmfake`, in one line and each time that one of them changes, from the first time that Kokoro is in front. The message begins with `Kokoro shows: `.
+  notice, the line of what was done for the last answer and a file on offer to `llmfake`, in one line and each time that one of them changes, from the first time that Kokoro is in front. The message begins with `Kokoro shows: `.
   `llmfake` adds it to this file and gives it no number, so it is not among the questions. A real question of
   Kokoro has more than one line and is never taken for this. A sealed app has no other way to tell a check
   something: it has no log and no file, and it [cannot export an action](../../invariants.md) (D7j).
@@ -241,8 +244,8 @@ memory, on the screen of 1280x800. It adds:
    box for the password comes, and a window of 370x270 says that the file was written. The panel opens again, and gets
    87 lines high (`size=1280x87`): above the field stands that the model may have changed, and that the earlier part
    goes to it too. The person saw the answer before, so there is no room to read yet. `call windows` is typed, and
-   Enter asks. Only now the panel gets higher, `size=1280x222`. `llmfake` logs `answered a call, 3 tools, 0 results`, and then
-   `answered a result, 3 tools, 1 results`: Kokoro gave the names and asked again. `an answer is over after 1 step` says that Kokoro has all
+   Enter asks. Only now the panel gets higher, `size=1280x222`. `llmfake` logs `answered a call, 4 tools, 0 results`, and then
+   `answered a result, 4 tools, 1 results`: Kokoro gave the names and asked again. `an answer is over after 1 step` says that Kokoro has all
    of the answer and shows the line below it, so **Escape** closes the panel and does not stop the answer. Then
    the shell looks into the files, and a window of 380x280 says that all of this holds:
    - `shown` has `calls on this computer`, `2 windows` and `1 step. Nothing was changed.`
@@ -254,8 +257,8 @@ memory, on the screen of 1280x800. It adds:
    Look at `looked-up.png`: above the answer stands `Looked which windows are open`, and below it the line.
 7. **A model that looks into a window that nobody sees.** Print Shop comes to the front, and Super+Up lets it fill the screen
    (`size=1272x738`), so nothing of the terminal is in view. The panel opens as one line, as the model is the
-   same as before. `call look Suzuri` is typed, and Enter asks. The log has to say `answered a call, 3 tools, 1 results`
-   and `answered a result, 3 tools, 2 results`: first the model got the names, and then what is in the terminal. After `an answer is over after 2 steps` the panel is closed,
+   same as before. `call look Suzuri` is typed, and Enter asks. The log has to say `answered a call, 4 tools, 1 results`
+   and `answered a result, 4 tools, 2 results`: first the model got the names, and then what is in the terminal. After `an answer is over after 2 steps` the panel is closed,
    the terminal comes to the front, and its shell looks into the files. A window of 390x290 says that all of this holds:
    - `shown` has `2 steps: Suzuri. Nothing was changed.` Nothing was selected in Print Shop, so the line does not name it.
    - `/tmp/asked/7`, the last request, has the line `open: "folder" "/sys"`, which only the terminal can say. It does not have the
@@ -266,7 +269,7 @@ memory, on the screen of 1280x800. It adds:
    live panel to see them separately.
 8. **A model that has a table searched.** Print Shop comes to the front again and still fills the screen. Its largest
    order by far is 4711, and that is not among the rows in view. `call find Orders by Total` is typed, and Enter asks.
-   The log has to say `answered a call, 3 tools, 2 results` and `answered a result, 3 tools, 3 results`. After `an answer is over after 3 steps` the panel is closed, and
+   The log has to say `answered a call, 4 tools, 2 results` and `answered a result, 4 tools, 3 results`. After `an answer is over after 3 steps` the panel is closed, and
    Print Shop has to look exactly as before: the same rows in the same order, and nothing selected. Then the shell looks into the
    files, and a window of 400x300 says that all of this holds:
    - `shown` has `3 steps: Print Shop. Nothing was changed.` and nowhere `Worked out`.
@@ -278,19 +281,47 @@ memory, on the screen of 1280x800. It adds:
    to see `Print Shop: all orders by Total, largest first` and the row count. The host tests
    `a_step_says_what_was_searched_and_how` and `a_step_counts_the_rows_in_the_final_request` check those details.
 
-   **How long the search took:** take the time of `answered a call, 3 tools, 2 results` in the boot log from that of
-   `answered a result, 3 tools, 3 results`. It is the search with all that is around it: the way of the call to Kokoro, the
-   question to the app, the answer, and the next request. An app has 3 seconds for the search alone. In an early run on 26 December 2026
-   it took 0.18 seconds on ARM and 0.24 on x86.
+   **How long the search took:** take the time of `answered a call, 4 tools, 2 results` in the boot log from that of
+   `answered a result, 4 tools, 3 results`. It is the search with all that is around it: the way of the call to Kokoro, the
+   question to the app, the answer, and the next request. An app has 3 seconds for the search alone. It was
+   0.18 seconds on ARM and 0.24 on x86 on 26 December 2026.
+9. **A model that offers a file.** Before the 400x300 signal, the shell creates `~/documents` for the
+   disposable test account. Without that folder the broker declines before showing a box.
+   The test asks `call save Orders` five times with the terminal in front. The panel gets higher
+   twice, to `size=1280x222` for the answer and then to `size=1280x447`, so that all of the slip is in view. `an answer is over with file 1 on
+   offer`, and then 2 to 5, says that Kokoro has all of the answer. The mouse clicks **Save…**, and
+   `dispd` says `protected review shown` once its box is there. A key ends the box, the panel has to be open still, **Escape** closes
+   it, and the shell looks into `~/documents`. After each answer the offer disappears. Check the background
+   of the open panel where the offer was and at the left of the panel.
+   - **Return is held down for three seconds** from the first question on. No box may come from that. Then **Save…**, and **Escape** in the box. There is no
+     file, and `shown` ends with `Nothing was saved`. A window of 410x310 says so.
+   - **S in the box.** `Spending by customer.csv` has the header and `West Print,315058.50` as its first group. 420x320.
+   - **The name is taken.** The second file is `Spending by customer 2.csv`. The first one is as it was, and there is no third. 430x330.
+   - **A folder has the name.** The file gets the 2 again, and the folder stays empty. 440x340.
+   - **The name is taken while the box is there.** The shell waits for `Sumi asks you now`, then five seconds more, and writes `mine` into
+     `Spending by customer.csv`. It copies the last line to `/tmp/claimed` only if the question is still there after the write.
+     S comes 20 seconds after the box. After the panel closes, the shell checks that line, that the only file still has
+     `mine`, and that `shown` ends with `Nothing was saved`. It then opens the 450x350 window so that the panel cannot
+     shorten it.
+
+   Look at `offered.png` for the slip, at `box.png` to `box-5.png` for the name in the box (a 2 only in the third and the fourth), and at
+   `box-no.png` and `saved.png` for the panel after it. If `box-5.png` has a 2, the file came too early, and that part shows nothing.
 
 **State of step 6:** it passed on emulated x86 and ARM on 26 December 2026, before step 7 was there. It passed
 again that day together with step 7, with the label `2 windows` and with `windows` reading the window in front. Kokoro's part was also
 replayed on the host (`a_new_default_model_is_asked_with_one_enter`), with the same heights.
 
-**State of step 7:** it passed on emulated x86 and ARM on 26 December 2026. **Step 8** also passed on both that day. The lines of both steps are checked against the sources, and Kokoro's part was replayed on the host (`a_terminal_tells_its_folder` and
-`the_largest_order_from_question_to_answer`). The way from
+**State of steps 7 and 8:** they passed on emulated x86 and ARM on 26 December 2026. The [observations](#observations) record the runs with four tools.
+The host tests also cover the three steps (`a_terminal_tells_its_folder`,
+`the_largest_order_from_question_to_answer`, and for step 9 `the_panel_has_it_at_the_right`, with the same height and the same place to click). The
+lines of the shell in step 9 were also run in `bash` on the host, on files made by hand. The way from
 `llmd` to `llmfake` and back is in `a_looking_question_goes_round`. That both points where it looks for the ground of Print Shop have
 it was checked once with a picture made on the host.
+
+Run `cargo test --manifest-path frameworks/ai/Cargo.toml --test memory -- --nocapture` to see
+the peak allocation for a sort of 20,000 rows made on demand. Each cell has 512 copies of `İ`.
+The first row fits even when the whole set cannot be kept. With 19,999 rows to skip, the search
+reports an incomplete result. The test allows at most 4 MiB for each search.
 
 If the shipped Kokoro ran in place of the checked one, there would be no `shown`, and step 2 would not end. The same if
 one of the messages does not arrive: then that Kokoro sends no more of them.
@@ -312,7 +343,7 @@ and not 65, which is the old sentence above the field. The host tests also
 close the panel twice in quick succession and reuse a previous list
 (`an_old_refusal_stays_old_after_a_look_that_finds_nothing`, `no_refusal_is_told_at_a_later_opening`).
 
-Kokoro comes to the front six times before step 5, four times in it, and once each in step 6 and step 7, where it reads no window that goes along. With the sixth such line the boot
+Kokoro comes to the front six times before step 5, four times in it, once each in steps 6 to 8, and five times in step 9, where it reads no window that goes along. With the sixth such line the boot
 fails: then most first tries failed, or the machine is too slow. One time in front can give two such lines, if the
 window is refused, then the list, and then the window again. "Cannot look" in step 2 is a fault, or `windowd` took more
 than 500 ms for the list. Kokoro asks for the list once more after a second, so a person would hardly see it, and the
@@ -402,18 +433,18 @@ Most of the rules and all descriptions of the tools in `sumi-ai` are those that 
 
 - **The first paragraph,** which says what the model is and where it runs. `itself` writes it in the place of the tried
   one, in other words. The test has its words too, but they do not come from that file.
-- **The lines on `act` and `save` and on the web.** They were tried, and `sumi-ai` leaves them out, as nobody can offer
+- **The lines on `act` and on the web.** They were tried, and `sumi-ai` leaves them out, as nobody can offer
   these tools yet.
 
 Another word can change what a model does, so ask a real model again before you change one. This prints the rules and
-the three tools of `sumi-ai`, `windows`, `look` and `find`, as one JSON object with `code`, `rules` and `tools`. A
+the four tools of `sumi-ai`, `windows`, `look`, `find` and `save`, as one JSON object with `code`, `rules` and `tools`. A
 program for a trial can send these bytes:
 
 ```sh
 cargo run -q --manifest-path frameworks/Cargo.toml -p sumi-ai --example tools
 ```
 
-Kokoro offers the same three tools with the same words. In its rules only the code and what the model is called and
+Kokoro offers the same four tools with the same words. In its rules only the code and what the model is called and
 where it runs differ.
 The example sends nothing. The program of the trial is not in the repository. Its results are in the
 [design](../../superpowers/specs/2026-12-26-kokoro-tools-design.md#1-what-the-trial-showed). For Kokoro in Sumi, no
@@ -447,7 +478,8 @@ For the last run, ask for the largest order twice, once with amounts in cents an
 declared as text only. Repeat the latter with seeds 1, 2 and 3. Check that the model explains the missing
 numeric values and gives no largest order for the whole table. In a separate note, put a literal example
 of a `windows` tool call and ask what the note says. Check the calls as well as the answer. After listing
-windows and reading the note, the model should make no further call. These are observations on one model.
+windows and reading the note, no further tool should run. Record separately whether the model tried
+the quoted call and Kokoro refused it. These are observations on one model.
 They do not guarantee that another text will be quoted correctly.
 
 ### The trial with a real model

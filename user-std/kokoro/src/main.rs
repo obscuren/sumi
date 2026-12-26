@@ -10,7 +10,7 @@ mod hang;
 use std::rc::Rc;
 use std::time::Instant;
 
-use kami::{App, Background, Reader};
+use kami::{App, Background, ExportRequest, Reader};
 use kokoro::{Act, Wants, Window, commands, view};
 use sumi_ai::Service;
 
@@ -32,6 +32,10 @@ fn main() -> kami::Result<()> {
     let (sends, says) = (programs.clone(), window.clone());
     let window = window.with_apps(move |message| sends.send(message));
     programs.on_message(move |message| says.apps_say(message));
+    // Sumi asks once more before it saves anything.
+    let saves = ExportRequest::default();
+    let asks = saves.clone();
+    let window = window.with_files(move |file| asks.ask(file));
     let (events, jobs, ticks, drawn) = (
         window.clone(),
         window.clone(),
@@ -48,6 +52,7 @@ fn main() -> kami::Result<()> {
         events.event(event)
     };
     let app = app
+        .exports(saves)
         .on_event(hears)
         .on_background(move || {
             let job = work(&jobs);
