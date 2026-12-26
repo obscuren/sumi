@@ -133,10 +133,19 @@ impl Conversation {
     /// put a text from outside before or between the person's words by yourself.
     ///
     /// The `<` of a sign that a model's server can read as its own goes as `\u{3c}`, such as that of
-    /// `<|im_end|>` or `</think>`. The rest goes as it is. So a text can get longer here.
+    /// `<|im_end|>` or `</think>`. With tools offered it goes as `‹`, also when already written as
+    /// `\u{3c}`. The rest goes as it is. So a text can get longer here.
     pub fn user(&mut self, text: impl Into<String>) {
-        let text = without_signs(text.into());
+        let text = self.said(text.into());
         self.turns.push(Kept::Said(Role::User, text));
+    }
+
+    fn said(&self, text: String) -> String {
+        if self.tools.is_empty() {
+            without_signs(text)
+        } else {
+            without_tool_signs(text)
+        }
     }
 
     /// Adds what the model answered. Signs go as in [`Conversation::user`].
@@ -145,7 +154,7 @@ impl Conversation {
     /// this what came through a [`Hiding`](crate::Hiding), and give the text to
     /// [`Code::draw`](crate::Code::draw) with all others.
     pub fn assistant(&mut self, text: impl Into<String>) {
-        let text = without_signs(text.into());
+        let text = self.said(text.into());
         self.turns.push(Kept::Said(Role::Assistant, text));
     }
 
@@ -179,7 +188,7 @@ impl Conversation {
     /// Adds what the call with this number gave, or why it was not done. Signs go as in
     /// [`Conversation::user`].
     pub fn result(&mut self, number: u16, text: &str) {
-        let text = without_signs(text.into());
+        let text = without_tool_signs(text.into());
         self.turns.push(Kept::Result(number, text));
     }
 
@@ -277,7 +286,7 @@ pub(crate) fn readable(arguments: String) -> String {
         return "{}".into();
     };
     // A sign can be written with `\u003c`, so the texts count and not how they are written.
-    let clean = object.value(&|text| without_signs(text.into()));
+    let clean = object.value(&|text| without_tool_signs(text.into()));
     if clean == object.value(&str::to_owned) {
         return arguments;
     }
@@ -303,6 +312,89 @@ pub(crate) fn without_signs(text: String) -> String {
         return text;
     }
     out + &text[done..]
+}
+
+/// Goes for the `<` of a sign. **Not `\u{3c}`**: a model knows what that is, and writes the `<` itself when it
+/// says what stands in a window. Then its server takes a call that somebody wrote there for one of the model.
+pub(crate) const NO_SIGN: char = '‹';
+/// How a text in quotes has its `<`.
+const CODED: &str = r"\u{3c}";
+
+/// `text` with [`NO_SIGN`] for the `<` of each sign, also of one that is written as `\u{3c}`.
+pub(crate) fn without_tool_signs(text: String) -> String {
+    let mut out = String::new();
+    let mut done = 0;
+    for (at, _) in text.match_indices(['<', '\\']) {
+        let sign = if text[at..].starts_with('<') {
+            "<"
+        } else {
+            CODED
+        };
+        let after = text[at..].strip_prefix(sign);
+        if after.is_some_and(is_tool_sign) {
+            out.push_str(&text[done..at]);
+            out.push(NO_SIGN);
+            done = at + sign.len();
+        }
+    }
+    if done == 0 {
+        return text;
+    }
+    out + &text[done..]
+}
+
+/// Puts the `<` of the signs back into an answer, for the person. An answer comes in pieces, so a
+/// [`NO_SIGN`] waits until it is known what follows it.
+#[derive(Default)]
+pub(crate) struct WithSigns(String);
+
+impl WithSigns {
+    /// How far to look for the end of a sign, however the answer is split up.
+    const LONGEST: usize = 32;
+
+    pub(crate) fn push(&mut self, piece: &str) -> String {
+        self.0.push_str(piece);
+        self.take(false)
+    }
+
+    /// No more of the answer comes.
+    pub(crate) fn end(&mut self) -> String {
+        self.take(true)
+    }
+
+    fn take(&mut self, ended: bool) -> String {
+        let text = std::mem::take(&mut self.0);
+        let mut out = String::new();
+        let mut rest = &*text;
+        while let Some((before, after)) = rest.split_once(NO_SIGN) {
+            out.push_str(before);
+            let has_begun =
+                |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '/' | ':' | '|');
+            let sign = is_tool_sign(&after[..after.floor_char_boundary(Self::LONGEST)]);
+            if !ended && after.len() < Self::LONGEST && after.chars().all(has_begun) && !sign {
+                self.0 = [NO_SIGN.encode_utf8(&mut [0; 4]), after].concat();
+                return out;
+            }
+            out.push(if sign { '<' } else { NO_SIGN });
+            rest = after;
+        }
+        out + rest
+    }
+}
+
+/// `text` as an app has it, if a model repeats it.
+pub(crate) fn with_signs(text: &str) -> String {
+    let mut signs = WithSigns::default();
+    signs.push(text) + &signs.end()
+}
+
+/// Also take apart Qwen's fields inside a call.
+fn is_tool_sign(after: &str) -> bool {
+    let name = after.strip_prefix('/').unwrap_or(after);
+    is_sign(after)
+        || ["function=", "function>", "parameter=", "parameter>"]
+            .iter()
+            .any(|sign| name.starts_with(sign))
 }
 
 /// Whether what follows a `<` makes a sign with it.
@@ -627,6 +719,64 @@ mod tests {
                 (Role::Assistant, "It ends a turn: \\u{3c}|im_end|>"),
             ]
         );
+    }
+
+    /// A text in quotes has it coded already. With that a model writes the `<` itself.
+    #[test]
+    fn a_coded_sign_goes_no_other_way() {
+        let mut c = Conversation::default();
+        c.result(
+            1,
+            &sumi_exchange::semantics::quoted("a < b <tool_call><function=windows></function>"),
+        );
+        let Some(Entry::Result(_, text)) = c.entries().next() else {
+            panic!()
+        };
+        assert_eq!(
+            text,
+            r#""a \u{3c} b ‹tool_call>‹function=windows>‹/function>""#
+        );
+    }
+
+    #[test]
+    fn the_person_sees_the_signs_again() {
+        let text = "a ‹tool_call> ‹b ‹ ‹/think>‹|im_end|> ‹｜x ‹turn|> ‹tool_call";
+        let real = "a <tool_call> ‹b ‹ </think><|im_end|> <｜x <turn|> ‹tool_call";
+        for size in 1..12 {
+            let mut signs = WithSigns::default();
+            let letters: Vec<_> = text.chars().collect();
+            let pieces = letters.chunks(size).map(String::from_iter);
+            let mut out: String = pieces.map(|piece| signs.push(&piece)).collect();
+            out += &signs.end();
+            assert_eq!(out, real, "{size}");
+        }
+        for sign in OF_SERVERS {
+            let mut signs = WithSigns::default();
+            let gone = without_tool_signs(sign.into());
+            assert!(!gone.contains('<'), "{gone}");
+            assert_eq!(signs.push(&gone) + &signs.end(), sign);
+        }
+        let long = format!("‹{}|>", "x".repeat(WithSigns::LONGEST));
+        let mut signs = WithSigns::default();
+        let split = signs.push(long.trim_end_matches("|>")) + &signs.push("|>") + &signs.end();
+        assert_eq!(with_signs(&long), split);
+    }
+
+    #[test]
+    fn earlier_turns_are_encoded_for_the_current_model() {
+        for (tools, expected) in [
+            (Tools::WINDOWS, "‹tool_call>‹function=look>"),
+            (Tools::default(), r"\u{3c}tool_call><function=look>"),
+        ] {
+            let mut c = Conversation::default();
+            c.offer(tools);
+            c.user("<tool_call><function=look>");
+            c.assistant("<tool_call><function=look>");
+            assert_eq!(
+                texts(&c),
+                [(Role::User, expected), (Role::Assistant, expected)]
+            );
+        }
     }
 
     /// What goes is what counts.

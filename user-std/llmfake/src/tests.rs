@@ -520,6 +520,21 @@ fn what_kokoro_shows_is_no_question() {
             "kept what Kokoro shows",
         ),
         ("Shop, nothing selected", "kept what Kokoro shows"),
+        // Below an answer, so all of it is there.
+        (
+            "Shop | 1 step. Nothing was changed.",
+            "kept what Kokoro shows; an answer is over after 1 step",
+        ),
+        (
+            "Shop | Worked out: 7. | 3 steps: Shop. Nothing was changed.",
+            "kept what Kokoro shows; an answer is over after 3 steps",
+        ),
+        ("Shop | 2 windows", "kept what Kokoro shows"),
+        // A name is no number, and does not get into the log.
+        (
+            "Shop | all steps: Shop. Nothing was changed.",
+            "kept what Kokoro shows",
+        ),
         (
             blind,
             "kept what Kokoro shows; windows it could not see so far: 2",
@@ -694,6 +709,16 @@ fn a_question_can_ask_for_a_call() {
             "call find Orders",
             &[WINDOWS, LOOK],
             find,
+            "",
+            "a call, 2 tools, 2 results",
+        ),
+        (
+            "call find Orders by Total",
+            &[WINDOWS, LOOK],
+            made(
+                "find",
+                "{\"down\":true,\"in\":\"@orders3\",\"sort\":\"Total\"}",
+            ),
             "",
             "a call, 2 tools, 2 results",
         ),

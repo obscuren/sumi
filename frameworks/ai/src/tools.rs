@@ -15,6 +15,7 @@ use serde_json::{Map, Value, json};
 use sumi_exchange::semantics::quoted;
 use sumi_proto::llm::seen;
 
+use crate::conversation::with_signs;
 use crate::itself::{About, itself};
 use crate::{Call, Code, Tool};
 
@@ -83,6 +84,11 @@ impl BitOr for Tools {
 /// For a line that is not about one tool.
 const EVERY: Tools = Tools(0);
 
+/// Asked to sort a list, a model said "Done. The table is now sorted" after a `find`. A tool that changes
+/// something needs other words here.
+const ONLY_READS: &str = "- Your tools only read. You cannot sort, select, open or change anything in a window, so \
+                          never offer it, and never say that it is done. A sorted result changes no window.";
+
 /// The rules after the first paragraph, and the tool without which a line does not go. A line on the web,
 /// on `act` or on `save` comes with that tool.
 const RULES: &[(Tools, &str)] = &[
@@ -107,8 +113,8 @@ const RULES: &[(Tools, &str)] = &[
     ),
     (
         Tools::FIND,
-        "- One find can filter, group, add up, sort and keep, over all rows. Let it do all sums; never add up \
-         in your head.",
+        "- One find can filter, group, add up and sort, over all rows. Let it do all sums; never add up in \
+         your head.",
     ),
     (
         EVERY,
@@ -121,8 +127,9 @@ const RULES: &[(Tools, &str)] = &[
     ),
     (
         EVERY,
-        "- If more than one thing can be meant, ask, and name the choices. Sorting a view moves nothing.",
+        "- If more than one thing can be meant, ask, and name the choices.",
     ),
+    (EVERY, ONLY_READS),
     (
         EVERY,
         "- Leave no rows out by yourself. If one looks odd, say so in a few words.",
@@ -169,8 +176,6 @@ enum Kind {
         most: usize,
         each: &'static [Argument],
     },
-    /// An object that the table does not know.
-    Anything,
 }
 
 const fn argument(name: &'static str, kind: Kind, text: &'static str) -> Argument {
@@ -217,15 +222,10 @@ const TABLE: &[ToolSpec] = &[
     ToolSpec {
         tool: Tools::FIND,
         name: "find",
-        text: "Finds rows in a table, in what a command that reads gives, or in kept rows. It goes through \
-               all rows, also those out of view. One call can do all at once: filter by several columns, \
-               group, add up, sort and keep. Numbers and amounts are compared by their worth, not as text.",
+        text: "Finds rows in a table. It goes through all rows, also those out of view. One call can do all at \
+               once: filter by several columns, group, add up and sort. Numbers and amounts are compared by their worth, not as text.",
         arguments: &[
-            needed(
-                "in",
-                Kind::Text,
-                "The name of the table, of the command, or of kept rows, such as @rows1.",
-            ),
+            needed("in", Kind::Text, "The name of the table."),
             argument(
                 "where",
                 Kind::Parts {
@@ -247,8 +247,7 @@ const TABLE: &[ToolSpec] = &[
             argument(
                 "group",
                 Kind::Text,
-                "A column: gives one row for each different value in it, with the number of rows. These \
-                 rows are always kept.",
+                "A column: gives one row for each different value in it, with the number of rows.",
             ),
             argument(
                 "of",
@@ -272,12 +271,6 @@ const TABLE: &[ToolSpec] = &[
                     most: None,
                 },
                 "How many rows to leave out before them.",
-            ),
-            argument("with", Kind::Anything, "The arguments, if it is a command."),
-            argument(
-                "keep",
-                Kind::YesNo,
-                "true: keeps all rows found under a name, for save or another find.",
             ),
         ],
     },
@@ -322,7 +315,6 @@ impl Argument {
             Kind::Parts { most, each } => {
                 json!({"type": "array", "maxItems": most, "items": schema(each)})
             }
-            Kind::Anything => json!({"type": "object"}),
         };
         schema["description"] = self.text.into();
         schema
@@ -355,16 +347,11 @@ impl Argument {
                     )),
                 })
             }
-            (Kind::Anything, Json::Object(_)) => match value.twice() {
-                Some(key) => Err(given_twice(name, key)),
-                None => Ok(()),
-            },
             (Kind::Text, _) => has_to_be("text"),
             (Kind::OneOf(all), _) => has_to_be(&format!("one of: {}", all.join(", "))),
             (Kind::YesNo, _) => has_to_be("true or false"),
             (Kind::Number { .. }, _) => has_to_be("a whole number"),
             (Kind::Parts { .. }, _) => has_to_be("a list, and not in quotes"),
-            (Kind::Anything, _) => has_to_be("an object, and not in quotes"),
         }
     }
 }
@@ -409,7 +396,7 @@ fn word(text: &str) -> String {
 }
 
 /// The same, in quotes in any case.
-fn in_quotes(text: &str) -> String {
+pub(crate) fn in_quotes(text: &str) -> String {
     let mut letters = seen(text);
     let mut some: String = letters.by_ref().take(32).collect();
     if letters.next().is_some() {
@@ -491,8 +478,6 @@ pub struct FindRequest {
     pub first: u16,
     /// So many rows to leave out before them.
     pub skip: u32,
-    /// Keep the rows under a name.
-    pub keep: bool,
 }
 
 impl fmt::Debug for FindRequest {
@@ -513,7 +498,7 @@ pub enum Request {
         /// The window.
         window: Name,
     },
-    /// Which rows are there?
+    /// Which rows are there? [`Tables`](crate::Tables) makes the question for the app, and writes the answer.
     Find(FindRequest),
 }
 
@@ -582,16 +567,11 @@ impl Given<'_> {
     fn find(&self) -> Result<FindRequest, String> {
         let hint = "Call look with the window first; it shows the names.";
         let table = Name::read(self.text("in"), hint)?;
-        // Only a command takes any, and no command can be called yet.
-        if matches!(self.get("with"), Some(Json::Object(with)) if !with.is_empty()) {
-            let table = table.as_str();
-            return Err(format!("Sumi: {table} takes no \"with\". Leave it out."));
-        }
         let filters = match self.get("where") {
             Some(Json::List(filters)) => filters.iter().filter_map(filter).collect(),
             _ => Vec::new(),
         };
-        let owned = |name| self.some_text(name).map(str::to_owned);
+        let owned = |name| self.some_text(name).map(with_signs);
         let first = self.number("first").and_then(|n| n.try_into().ok());
         Ok(FindRequest {
             table,
@@ -605,7 +585,6 @@ impl Given<'_> {
             skip: self
                 .number("skip")
                 .map_or(0, |n| n.try_into().unwrap_or(u32::MAX)),
-            keep: self.is("keep"),
         })
     }
 }
@@ -616,9 +595,9 @@ fn filter(part: &Json) -> Option<Filter> {
     };
     let part = Given(part);
     Some(Filter {
-        column: part.text("column").into(),
+        column: with_signs(part.text("column")),
         test: TESTS.iter().find(|test| **test == part.text("test"))?,
-        value: part.text("value").into(),
+        value: with_signs(part.text("value")),
     })
 }
 

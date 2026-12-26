@@ -269,6 +269,13 @@ impl Rig {
                 let inside = inside.unwrap().1.clone();
                 self.window.read(ticket, inside.map(|i| i.snapshot(&row)));
             }
+            Act::Run {
+                ticket,
+                what: Wants::Found(row, query),
+            } => {
+                let found = self.desk.finds(&row, &query);
+                self.window.searched(ticket, found);
+            }
             _ => panic!("a look is only for windows"),
         }
         true
@@ -3560,7 +3567,7 @@ fn a_box_stays_as_it_was_clicked_while_kokoro_looks() {
 }
 
 const MAIN: &str = include_str!("../main.rs");
-const SOURCES: [&str; 9] = [
+const SOURCES: [&str; 10] = [
     MAIN,
     include_str!("../lib.rs"),
     include_str!("../shown.rs"),
@@ -3569,6 +3576,7 @@ const SOURCES: [&str; 9] = [
     include_str!("../window.rs"),
     include_str!("../work.rs"),
     include_str!("../steps.rs"),
+    include_str!("../finding.rs"),
     include_str!("../trail.rs"),
 ];
 
@@ -3628,12 +3636,13 @@ fn only_the_desktop_says_what_the_windows_are() {
         "Act::Read(ticket, row) => reader.read(&row, move |inside| window.read(ticket, inside)),",
         "Wants::Windows => look(reader, &window, Act::ListWindows(ticket)),",
         "Wants::Inside(row) => look(reader, &window, Act::Read(ticket, row)),",
+        "reader.find(&row, query, move |found| window.searched(ticket, found));",
     ] {
         assert_eq!(main.matches(act).count(), 1, "{act}");
     }
     assert!(!main.contains("ReadError") && !main.contains("Err("));
     let all = SOURCES.map(code).concat();
-    assert_eq!(all.matches("reader.").count(), 2);
+    assert_eq!(all.matches("reader.").count(), 3);
 }
 
 /// The log, a panic and a `Debug` output are for others than the person.

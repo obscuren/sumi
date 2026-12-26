@@ -5,7 +5,7 @@ use crate::table::{Amount, Picked, RowData, Sort, Version};
 use std::cell::Cell;
 use sumi_exchange::{
     find::{Assembler, By, Filter, Found, Test, Value},
-    semantics::{Role, Snapshot, Surface},
+    semantics::{Role, Snapshot, Surface, Worth},
 };
 
 const MS: u64 = 1_000_000;
@@ -555,7 +555,7 @@ fn a_question_that_has_no_answer_is_refused_in_one_go() {
         filters: vec![Filter {
             column: number,
             test: Test::Above,
-            value: Value::Amount(7),
+            value: Value::Amount(7, Worth::default()),
         }],
         ..q.clone()
     };

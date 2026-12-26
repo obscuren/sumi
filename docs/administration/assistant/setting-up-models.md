@@ -5,7 +5,7 @@ audience: administration
 subsystem: assistant
 topic: setting-up-models
 status: current
-verified_at: "b6dcf4fc6dd4e3b9fba0e2bad595c80c05777a2f"
+verified_at: "260aaf9d0e56ac8a97ef0d41ebf8839582363fa6"
 order: 10
 sources:
   - user-std/llmd/src/models.rs
@@ -277,8 +277,9 @@ what happens. A program that offers no tools gets the same answers as before, wh
 
 **With tools, more can leave this computer, and a question can become several requests.** The program sends what each call
 gave back to the same server, with the next question. In Kokoro's window the model can look into every window that the
-person has open and did not take out before the question, and not only into the one in front. Look at `place` and
-`address` again before you set `tools = true`.
+person left in the label. Only the names of minimised windows and windows on other desktops can go.
+For a table in a window that the model can read, it can also ask for rows outside the view and totals
+over all rows. Check `place` and `address` again before you set `tools = true`.
 
 **Set it only if the server can do it.** It must know `tools` in the "chat completions" interface, and
 the model must be made for them. `llmd` does not try it out. A server that does not know them can

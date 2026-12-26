@@ -158,6 +158,8 @@ and would sometimes be wrong about a true sentence.
   number, as "€ 900.00" does, sorting is refused: by the letters €900 comes after €1,310. Sums and `above` to `at_most` are always refused.
 - **The refusal says what to do next** [proposal, for the failure of §1]: "The app does not say what “Total” is worth, only how it is written. So it cannot be sorted,
   compared or added up, and more finds will not change that. Read the rows with look, or tell the user that this column can't be sorted by value."
+- **[as built]** When the app provides only the spelling of an amount, the refusal asks the model to explain
+  that it cannot tell the answer and to stop. Grouping by text can count labels, but cannot establish their value.
 - **Private.** Nothing of a private part is found or counted. A single column can be private: its name and values are in no description and no result, and nothing can be
   filtered, sorted or grouped by it.
 - **A widened promise.** The page for developers says that rows out of view are not told. It becomes "What a person can scroll to, Kokoro can find."
@@ -175,6 +177,8 @@ person's words. What is missing it tries as a sum or difference of two numbers t
 
 It never holds an answer back and asks the model nothing. It does not see a true number with a false name, so no line is no promise, and the page for users says so. It
 is only there if something was looked up: without a result every year in an answer about history would get it.
+**[as built]** Kokoro checks at most 400 numbers in the answer and lists at most 20. When more than 400 values
+would have to be paired, it tries again without the individual rows. If there are still too many, it omits the line.
 
 ## 8. Writing a file
 

@@ -21,7 +21,7 @@
 //! - `call windows`: `windows`.
 //! - `call look WORD`: `windows`, and then `look` at the first `@name` in a line with `WORD`.
 //! - `call find WORD`: the same two, and then `find` in the first `@name` in a line with `WORD` of what
-//!   `look` gave.
+//!   `look` gave. With `by COLUMN` after it, the largest there come first.
 //! - `call wrong`: `nothing`, a tool that nobody has.
 //! - `call broken`: half a call, and then an error in the stream, as `mlx-vlm` does it.
 //! - `call again`: `windows`, after each result too, for ever.
@@ -41,7 +41,7 @@
 //! whole, before it answers. It never replaces a file. A question that it cannot keep is refused.
 //! The Kokoro of `cargo xtask kokoro-check` also sends what its window shows, one line after `Kokoro
 //! shows: `. That is no question of anybody. It goes to the end of `DIR/shown`, and has no number. The log
-//! counts how often Kokoro could not see a window just then.
+//! counts how often Kokoro could not see a window just then, and says after how many steps an answer is over.
 //!
 //! It logs no text of a question: its lines are awaited, and none may come from what was asked. If the
 //! request says how the model is to answer, such as `"top_k": 20`, the line of the answer has that. If it
@@ -80,6 +80,15 @@ const SHOWS: &str = "Kokoro shows: ";
 /// In the notice of Kokoro if a window could not be read for now, and if there is no list for now.
 const UNSEEN: &str = " now, so only its name goes along.";
 const NO_LIST: &str = "Kokoro cannot look at the windows now.";
+/// The end of the line below an answer for which it looked things up. It comes when all of the answer is there.
+const OVER: &str = "Nothing was changed.";
+
+/// After how many steps the answer is over, if what Kokoro shows ends with that.
+fn steps(shown: &str) -> Option<u32> {
+    let line = shown.rsplit(" | ").next()?;
+    line.ends_with(OVER)
+        .then(|| line.split(' ').next()?.parse().ok())?
+}
 
 fn is_users(line: &str) -> bool {
     let code = line
@@ -117,6 +126,11 @@ impl Keep {
             .open(self.dir.join("shown"))?;
         file.write_all(format!("{shown}\n").as_bytes())?;
         let mut line = "kept what Kokoro shows".to_string();
+        match steps(shown) {
+            Some(1) => line += "; an answer is over after 1 step",
+            Some(n) => line += &format!("; an answer is over after {n} steps"),
+            None => {}
+        }
         // Without a list the words about the window are those of the look before.
         if shown.contains(UNSEEN) && !shown.contains(NO_LIST) {
             let n = self.unseen.fetch_add(1, Ordering::Relaxed) + 1;
@@ -351,19 +365,26 @@ fn with_tools(question: &str, results: &[&str]) -> Option<Turn> {
         return None;
     }
     let (what, word) = (words.next()?, words.next());
+    let column = words.next().filter(|word| *word == "by");
+    let column = column.and_then(|_| words.next());
     let windows = || ("windows", "{}".to_owned());
-    // Calls `tool` with what the last result names for the word, as `key`.
-    let named = |tool, key: &str| {
-        let name = name_beside(word?, results.last()?)?;
-        Some((tool, json!({key: name}).to_string()))
+    // What the last result names for the word.
+    let named = || name_beside(word?, results.last()?);
+    let look = |window| ("look", json!({"window": window}).to_string());
+    let find = |table| {
+        let call = match column {
+            Some(column) => json!({"in": table, "sort": column, "down": true}),
+            None => json!({"in": table}),
+        };
+        ("find", call.to_string())
     };
     let calls = match (what, results.len()) {
         ("windows" | "look" | "find", 0) | ("again", _) => vec![windows()],
         ("many", 0) => vec![windows(); 5],
         ("wrong", 0) => vec![("nothing", "{}".to_owned())],
         ("broken", 0) => return Some(Turn::Broken),
-        ("look" | "find", 1) => named("look", "window").into_iter().collect(),
-        ("find", 2) => named("find", "in").into_iter().collect(),
+        ("look" | "find", 1) => named().map(look).into_iter().collect(),
+        ("find", 2) => named().map(find).into_iter().collect(),
         ("windows" | "look" | "find" | "many" | "wrong" | "broken", _) => Vec::new(),
         _ => return None,
     };

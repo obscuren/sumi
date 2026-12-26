@@ -5,7 +5,7 @@ audience: internals
 subsystem: desktop
 topic: reading-a-window
 status: current
-verified_at: "b6dcf4fc6dd4e3b9fba0e2bad595c80c05777a2f"
+verified_at: "260aaf9d0e56ac8a97ef0d41ebf8839582363fa6"
 order: 10
 sources:
   - user-std/appd/src/reads.rs
@@ -58,7 +58,7 @@ tests on the host. In a guest (`kokoro-check`, on x86 and aarch64) Kokoro has as
 the terminal's window, again after it came back to the front. In step 7 of `kokoro-check` (x86 and aarch64, 26 December 2026) it also
 asked Print Shop, a Kami app, for what is selected. The check does not look at that answer.
 `appd` can also pass on [a search in a table](#a-search-in-a-table). Every Kami app answers
-one, but so far that has run on the host only, and Kokoro does not ask yet. That a model has Kokoro
+one for its tables. In step 8 Kokoro asked Print Shop to find the largest order among 5,000 on both architectures. That a model has Kokoro
 [look into a window](#which-windows-kokoro-reads-and-when) ran in `kokoro-check` too, on 26 December 2026: into a terminal that
 another window covers.
 
@@ -125,7 +125,13 @@ then. This goes for the list and for each window: before a window is read, `appd
 front. So Kokoro can have the list and then hear `NotNow` about a window that is in full view. The answer does not
 say which of the two it was, and Kokoro's words fit both.
 
-Kokoro says so at once. If it is still in front a second later, it looks once more by itself. It does so once for the
+If Kokoro has left the front by then, as when it closes because the person opened an app in it, that is why it was
+refused. Then it says nothing and keeps what it showed (`refused_behind`). If it hears of the refusal first and closes after
+that, the words are gone at the next opening (`forget_refusals`), also if the look of that opening finds nothing.
+**The limit:** as an ordinary window Kokoro does not close when another one takes the front. If it hears of the refusal before
+it hears that, the words stay until the next look, as a window that is really out of view looks the same to it.
+
+Else Kokoro says so at once. If it is still in front a second later, it looks once more by itself. It does so once for the
 list and once for a window, as the look that gets the list can fail at the window. After that it
 waits for the person, or until it comes to the front again. It does not do this after a question, as the look
 would take away what the window says of that question.
@@ -157,6 +163,11 @@ person asks "Which of these is paid?" with two orders selected:
    `sumi_ai::look` makes of the description. A name that is in no result of this question finds no window, so nothing
    is read.
 
+3. For "Which is the largest?" it calls `find` with the name of the table that `look` gave. `sumi_ai::Tables` makes the
+   question for the app from the last description of that window, and Kokoro has [the table searched](#a-search-in-a-table).
+   If the app says `Changed`, the description is old. Kokoro reads the window again before it tells the model, or the
+   same call would be refused each time.
+
 So the reader is Kokoro, but the choice is made by a model that has read texts from other windows, and one of
 them can tell it to look into another. That is why the person sets the limit before the question, and not the model:
 a window that was taken out, or that opened later, has no name. `appd` does not know of this limit. It lets Kokoro read
@@ -168,7 +179,7 @@ A step hears `NotNow` if the person has gone to another window. Then it waits fo
 the next `DidBecomeActive`. While Kokoro is in front, `NotNow` can mean a lock, a slow desktop or a window that is
 minimised, and Kokoro asks three times at most, a second apart. After `Busy` it asks once more, a second later. Every other
 word is final, and goes to the model in a sentence (`sumi_ai::why`). The tests are in
-`user-std/kokoro/src/tests/tools.rs` and `looks.rs` beside it.
+`user-std/kokoro/src/tests/tools.rs`, and `looks.rs` and `finds.rs` beside it.
 
 ### One read, step by step
 

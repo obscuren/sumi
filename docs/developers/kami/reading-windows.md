@@ -5,7 +5,7 @@ audience: developers
 subsystem: kami
 topic: reading-windows
 status: current
-verified_at: "b6dcf4fc6dd4e3b9fba0e2bad595c80c05777a2f"
+verified_at: "260aaf9d0e56ac8a97ef0d41ebf8839582363fa6"
 order: 22
 sources:
   - user-std/kami/src/runtime/reading.rs
@@ -135,7 +135,8 @@ fn largest(reader: &Reader, window: &WindowRow, table: u64, total: u64) {
 ```
 
 `read` the window first. The numbers of its `Table` and `Header` nodes are what you ask with. The `worth` of a header
-says what its numbers count. A column without one can only be searched for words, and sorted by letters.
+says what its numbers count. A column without one can only be searched for words, and sorted by letters. A condition
+with a number takes that `worth` along: `Value::Amount(20_000, worth)` is 200 euros if the column has 2 digits.
 
 A `Query` can have four conditions, all of which must hold. It can sort, make one row for each customer with
 sums (`group`), and give at most 50 rows at a time (`first`, `skip`). With `keep` you get all rows found, if they
@@ -157,7 +158,7 @@ Three things decide whether what you say is true:
 | `Letters` | By letters, a column of numbers would be in the wrong order | Say that you cannot sort by it |
 | `TooManyGroups` | There are more than 20,000 different values, or they need more than 1 MiB | Ask for fewer rows |
 | `Private` | The table is in a part that has become private | Say that you may not see it |
-| `Changed` | The app changed its rows during the search | Ask again, once |
+| `Changed` | The app changed its rows during the search, or a column of a condition counts something else than your question says | Read the window again, then ask once more |
 
 ## When there is no answer
 

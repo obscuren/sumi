@@ -68,9 +68,10 @@ impl Query {
                     b.push(0);
                     write_bytes(b, text.as_bytes())?
                 }
-                Value::Amount(amount) => {
+                Value::Amount(amount, worth) => {
                     b.push(1);
-                    b.extend(amount.to_le_bytes())
+                    b.extend(amount.to_le_bytes());
+                    worth.write(b)?
                 }
             }
         }
@@ -104,7 +105,7 @@ impl Query {
                 column,
                 test: test.ok_or(Error::Invalid)?,
                 value: if flag(b)? {
-                    Value::Amount(i64(b)?)
+                    Value::Amount(i64(b)?, Worth::read(b)?)
                 } else {
                     Value::Text(text(b, VALUE)?)
                 },

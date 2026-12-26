@@ -6,7 +6,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use sumi_exchange::semantics::{self, Item, Node, Role, Snapshot, Subject, Thing, quoted, state};
+use sumi_exchange::semantics::{
+    self, Item, Node, Role, Snapshot, Subject, Thing, Worth, quoted, state,
+};
 use sumi_exchange::wire::ReadError;
 use sumi_proto::llm::seen;
 
@@ -167,9 +169,7 @@ fn inside(app: &str, title: &str, window: usize, what: &Snapshot, names: &mut Na
     if has_commands {
         out.push_str(COMMANDS);
     }
-    // `Table::write` says that for all rows. Here the columns are gone anyway.
-    let lines = text.contents.lines().skip(1);
-    for line in lines.filter(|line| line.trim_start() != semantics::COLUMNS_MISSING) {
+    for line in text.contents.lines().skip(1) {
         // The first level needs no spaces, as nothing stands over it.
         let line = line.strip_prefix("  ").unwrap_or(line);
         let last = line.rsplit(' ').next().unwrap_or_default();
@@ -186,19 +186,21 @@ fn inside(app: &str, title: &str, window: usize, what: &Snapshot, names: &mut Na
 }
 
 /// A table, with what stands directly in it.
-struct Table<'a> {
-    node: &'a Node,
+pub(crate) struct Table<'a> {
+    pub(crate) node: &'a Node,
     /// In the order of the cells.
-    columns: Vec<&'a Node>,
+    pub(crate) columns: Vec<&'a Node>,
     rows: Vec<&'a Node>,
     /// There are others in view: those with something in them, those in a part of the table, and private ones.
     has_more_rows: bool,
     /// Of the row in view that has the most.
     cells: usize,
+    /// Of the window. In one that is whole the app gives no more columns than these.
+    is_cut_short: bool,
 }
 
 /// The tables by their numbers. A row that has other things in it stays where it is, and so does a private one.
-fn tables(what: &Snapshot) -> BTreeMap<u64, Table<'_>> {
+pub(crate) fn tables(what: &Snapshot) -> BTreeMap<u64, Table<'_>> {
     let parents: BTreeSet<_> = what.nodes.iter().filter_map(|n| n.parent).collect();
     let mut tables = BTreeMap::new();
     // The table that each node belongs to. A parent comes before what is in it.
@@ -211,6 +213,7 @@ fn tables(what: &Snapshot) -> BTreeMap<u64, Table<'_>> {
                 rows: Vec::new(),
                 has_more_rows: false,
                 cells: 0,
+                is_cut_short: what.cut_short,
             };
             tables.insert(node.id, table);
         }
@@ -240,7 +243,7 @@ fn tables(what: &Snapshot) -> BTreeMap<u64, Table<'_>> {
     tables
 }
 
-fn is_private(n: &Node) -> bool {
+pub(crate) fn is_private(n: &Node) -> bool {
     n.states & state::PRIVATE != 0
 }
 
@@ -314,7 +317,7 @@ impl Table<'_> {
     /// Whether there are more cells than columns. Then a cell can be of another column than the one at its place.
     /// The end of a very long window is cut, and there stand the columns that are out of sight.
     fn lacks_columns(&self) -> bool {
-        !self.columns.is_empty() && self.cells > self.columns.len()
+        self.is_cut_short && !self.columns.is_empty() && self.cells > self.columns.len()
     }
 
     /// The cells, in the order of the columns. `name` is for a row without any.
@@ -421,12 +424,32 @@ fn column(n: &Node) -> String {
     if is_private(n) {
         return PRIVATE.into();
     }
-    let title = said(&n.label);
-    match n.states & (state::SORTED_UP | state::SORTED_DOWN) {
-        state::SORTED_UP => title + " (sorted up)",
-        state::SORTED_DOWN => title + " (sorted down)",
-        _ => title,
-    }
+    let sorted = match n.states & (state::SORTED_UP | state::SORTED_DOWN) {
+        state::SORTED_UP => Some("sorted up"),
+        state::SORTED_DOWN => Some("sorted down"),
+        _ => None,
+    };
+    said_column(&n.label, n.worth.as_ref(), sorted)
+}
+
+/// A column with what its cells are worth, such as `"Total" (amount in EUR)`. `more` stands behind that.
+pub(crate) fn said_column(title: &str, worth: Option<&Worth>, more: Option<&str>) -> String {
+    let what = match worth {
+        None => "text".into(),
+        Some(worth) if worth.unit.is_empty() => "number".into(),
+        Some(worth) => {
+            // Letters of other scripts can look like a space, or like nothing.
+            let is_plain = worth.unit.bytes().all(|b| b.is_ascii_alphabetic());
+            let unit = if is_plain {
+                worth.unit.clone()
+            } else {
+                said(&worth.unit)
+            };
+            ["amount in ", &unit].concat()
+        }
+    };
+    let more = more.map(|more| [", ", more].concat()).unwrap_or_default();
+    [&said(title), " (", &what, &more, ")"].concat()
 }
 
 fn not_given(out: &mut String, spaces: &str, n: u64) {
@@ -455,18 +478,18 @@ fn in_view(what: &Snapshot) -> Snapshot {
 }
 
 /// A text from an app. What a person cannot see is left out.
-fn said(text: &str) -> String {
+pub(crate) fn said(text: &str) -> String {
     quoted(&seen(text).collect::<String>())
 }
 
 /// Such as `1 row` and `5,000 rows`.
-fn number_of(n: u64, what: &str) -> String {
+pub(crate) fn number_of(n: u64, what: &str) -> String {
     let s = if n == 1 { "" } else { "s" };
     [&grouped(n), " ", what, s].concat()
 }
 
 /// With a comma for each thousand.
-fn grouped(n: u64) -> String {
+pub(crate) fn grouped(n: u64) -> String {
     let digits = n.to_string();
     let parts = digits.as_bytes().rchunks(3).rev();
     let parts: Vec<_> = parts.map(String::from_utf8_lossy).collect();
@@ -474,4 +497,4 @@ fn grouped(n: u64) -> String {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

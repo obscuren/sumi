@@ -96,6 +96,16 @@ const SAW: &str = "\
     test ! -e /tmp/asked/8 && ! grep 'open: ' /tmp/asked/6 && \
     grep 'open: \"folder\" \"/sys\"' /tmp/asked/7 && \
     ! grep signal /tmp/asked/7 && /sys/share/test/signal 390 290\n";
+/// What the person asks after that, about the table of Print Shop. Order 4711 is the largest of the 5,000 by far,
+/// and it is out of view.
+const FIND: &str = "call find Orders by Total";
+/// Typed after that answer. The third request has what the model saw of the window, without that order. The fourth
+/// has it from the search. The model named no number of its own.
+const FOUND: &str = "\
+    until grep '3 steps: Print Shop. Nothing was changed.' /tmp/asked/shown; do sleep 1; done; \
+    test ! -e /tmp/asked/12 && ! grep 4711 /tmp/asked/10 && \
+    grep '5,000 rows, all match' /tmp/asked/11 && grep '4711.*4,980.00' /tmp/asked/11 && \
+    ! grep 'Worked out' /tmp/asked/shown && /sys/share/test/signal 400 300\n";
 
 /// [`MODELS`] with the other default.
 fn calls_chosen() -> String {
@@ -316,6 +326,7 @@ fn walk() -> Vec<Act> {
     acts.extend(question());
     acts.extend(looks_up());
     acts.extend(looks_into());
+    acts.extend(searches());
     acts
 }
 
@@ -331,8 +342,19 @@ fn question() -> Vec<Act> {
         // The rows as a person sees them who types slowly. With one app it is 139 lines high, and higher if
         // more have the first letter. The lowest ten are its shadow. After the question there would be a
         // conversation too.
+        //
+        // The panel closed a moment ago while Kokoro looked, as it opened an app. That it was refused then is no
+        // news, so its first picture has no line above the field.
+        Do(Step::Forbid {
+            tag: "windowd",
+            text: NOTICE,
+        }),
         key("sendkey meta_l-spc"),
         log(RUNNER),
+        Do(Step::Allow {
+            tag: "windowd",
+            text: NOTICE,
+        }),
         key("sendkey t"),
         pause(REST),
         key("sendkey e"),
@@ -387,7 +409,7 @@ fn question() -> Vec<Act> {
 
 /// The person asks a model with tools, in the panel, with Print Shop and the terminal open. The model asks
 /// which windows there are, and Kokoro sends their names and asks again. After that the model
-/// [looks into one](looks_into).
+/// [looks into one](looks_into), and then [searches a table](searches).
 fn looks_up() -> Vec<Act> {
     let place = &SMALL;
     let at = |point| place.point(point);
@@ -438,8 +460,10 @@ fn looks_up() -> Vec<Act> {
         ),
         key("sendkey ret"),
         log(TALK),
-        llmfake("answered a call, 2 tools, 0 results"),
-        llmfake("answered a result, 2 tools, 1 results"),
+        llmfake("answered a call, 3 tools, 0 results"),
+        llmfake("answered a result, 3 tools, 1 results"),
+        // Kokoro has all of it.
+        llmfake("an answer is over after 1 step"),
         pause(REST),
         See("looked-up", vec![Colour(at((10, 200)), SHEET)]),
         // The answer is over, so this closes.
@@ -487,8 +511,9 @@ fn looks_into() -> Vec<Act> {
         key("sendkey ret"),
         log(TALK),
         // No answer before had so many results.
-        llmfake("answered a call, 2 tools, 1 results"),
-        llmfake("answered a result, 2 tools, 2 results"),
+        llmfake("answered a call, 3 tools, 1 results"),
+        llmfake("answered a result, 3 tools, 2 results"),
+        llmfake("an answer is over after 2 steps"),
         pause(REST),
         See("looked-into", vec![Colour(at((10, 200)), SHEET)]),
         key("sendkey esc"),
@@ -502,6 +527,52 @@ fn looks_into() -> Vec<Act> {
         pause(REST),
         Do(Step::Type(SAW)),
         log("size=390x290 serial=1"),
+        log("retired launch"),
+    ]
+}
+
+/// The model has Print Shop search all its orders, and nothing changes in that window. The time between the last two
+/// lines of `llmfake` is that of the search with all that is around it.
+fn searches() -> Vec<Act> {
+    let place = &SMALL;
+    let at = |point| place.point(point);
+    let llmfake = |text| {
+        Do(Step::Await {
+            tag: "llmfake",
+            text,
+        })
+    };
+    vec![
+        pause(REST),
+        key("sendkey meta_l-tab"),
+        // It still fills the screen.
+        See("before-find", vec![Colour(at((304, 158)), PAPER)]),
+        pause(REST),
+        key("sendkey meta_l-spc"),
+        log(RUNNER),
+        pause(2 * REST),
+        Do(Step::Type(FIND)),
+        pause(REST),
+        See("find-asked", vec![Colour(at((10, 32)), SHEET)]),
+        key("sendkey ret"),
+        log(TALK),
+        llmfake("answered a call, 3 tools, 2 results"),
+        llmfake("answered a result, 3 tools, 3 results"),
+        llmfake("an answer is over after 3 steps"),
+        pause(REST),
+        See("found", vec![Colour(at((10, 200)), SHEET)]),
+        key("sendkey esc"),
+        // The rows in view, their order and what is selected.
+        See(
+            "find-closed",
+            vec![As("before-find", at((10, 60)), (1200, 560))],
+        ),
+        pause(REST),
+        key("sendkey meta_l-tab"),
+        See("terminal-sixth", vec![place.terminal()]),
+        pause(REST),
+        Do(Step::Type(FOUND)),
+        log("size=400x300 serial=1"),
         log("retired launch"),
     ]
 }
@@ -635,6 +706,14 @@ mod tests {
                 include_str!("../../../../user-std/llmfake/src/lib.rs"),
                 "windows it could not see so far: {n}",
             ),
+            (
+                include_str!("../../../../user-std/llmfake/src/lib.rs"),
+                "; an answer is over after {n} steps",
+            ),
+            (
+                include_str!("../../../../user-std/llmfake/src/lib.rs"),
+                "const OVER: &str = \"Nothing was changed.\";",
+            ),
             // The model that looks things up.
             (
                 include_str!("../../../../user-std/llmfake/src/lib.rs"),
@@ -692,6 +771,11 @@ mod tests {
             )
         };
         let gone = || "27.100  windowd  retired launch 3 (closed its window)".to_string();
+        let over = |at, steps| {
+            format!(
+                "{at}  llmfake  llmfake: kept what Kokoro shows; an answer is over after {steps}"
+            )
+        };
         let shown = || "27.200  windowd  sheet shown after 210 ms".to_string();
         let lines = [
             "4.100  llmfake  llmfake: ready".to_string(),
@@ -729,17 +813,26 @@ mod tests {
             gone(),
             frame("1280x87"),
             frame("1280x222"),
-            "75.100  llmfake  llmfake: answered a call, 2 tools, 0 results".to_string(),
-            "75.300  llmfake  llmfake: answered a result, 2 tools, 1 results".to_string(),
+            "75.100  llmfake  llmfake: answered a call, 3 tools, 0 results".to_string(),
+            "75.300  llmfake  llmfake: answered a result, 3 tools, 1 results".to_string(),
+            over("75.500", "1 step"),
             frame("380x280"),
             gone(),
             // The third size of a window that is open. The panel gave it two.
             frame("1272x738").replace("serial=1", "serial=5"),
             frame("1280x65").replace("serial=1", "serial=25"),
             frame("1280x222").replace("serial=1", "serial=26"),
-            "85.100  llmfake  llmfake: answered a call, 2 tools, 1 results".to_string(),
-            "85.300  llmfake  llmfake: answered a result, 2 tools, 2 results".to_string(),
+            "85.100  llmfake  llmfake: answered a call, 3 tools, 1 results".to_string(),
+            "85.300  llmfake  llmfake: answered a result, 3 tools, 2 results".to_string(),
+            over("85.500", "2 steps"),
             frame("390x290"),
+            gone(),
+            frame("1280x65").replace("serial=1", "serial=37"),
+            frame("1280x222").replace("serial=1", "serial=38"),
+            "95.100  llmfake  llmfake: answered a call, 3 tools, 2 results".to_string(),
+            "95.300  llmfake  llmfake: answered a result, 3 tools, 3 results".to_string(),
+            over("95.500", "3 steps"),
+            frame("400x300"),
             gone(),
         ];
         let all: Vec<_> = lines.iter().map(String::as_str).collect();
@@ -747,11 +840,9 @@ mod tests {
         for missing in 0..all.len() {
             let mut fewer = all.clone();
             fewer.remove(missing);
-            assert_eq!(
-                qemu::replay(&steps, &FAIL_ON, &fewer),
-                Ok(false),
-                "without line {missing}"
-            );
+            let ends = qemu::replay(&steps, &FAIL_ON, &fewer);
+            // It waits for ever, or goes on so late that it meets what must not come.
+            assert_ne!(ends, Ok(true), "without line {missing}");
         }
         // As Sumi does it: the panel opens low, and gets higher only by the question. A step that waits for more
         // before that never ends.
@@ -775,6 +866,23 @@ mod tests {
         let picture = early.remove(high.unwrap());
         early.insert(high.unwrap() + 2, picture);
         assert_eq!(qemu::replay(&steps, &FAIL_ON, &early), Ok(true));
+        // An old refusal is in the first picture of the next opening, and not in a later one.
+        let low = lines
+            .iter()
+            .position(|line| *line == frame("1280x222"))
+            .unwrap()
+            - 2;
+        assert_eq!(
+            (&lines[low], &lines[low + 1]),
+            (&frame("1280x65"), &frame("1280x65"))
+        );
+        let refused = frame("1280x87");
+        let mut old = all.clone();
+        old.insert(low, &refused);
+        assert!(qemu::replay(&steps, &FAIL_ON, &old).is_err());
+        let mut slow = all.clone();
+        slow.insert(low + 1, &refused);
+        assert_eq!(qemu::replay(&steps, &FAIL_ON, &slow), Ok(true));
         // A slow `windowd` now and then is in the log, and no more. Never at the first try is a fault.
         let times = times_in_front();
         let blind = |n| {
@@ -862,6 +970,8 @@ mod tests {
             LOOKED,
             LOOK,
             SAW,
+            FIND,
+            FOUND,
         ] = typed[..]
         else {
             panic!("{typed:?}")
@@ -879,9 +989,9 @@ mod tests {
         assert!(OPENED[1].contains("asked/shown") && AGAIN[1].contains("/tmp/asked/shown"));
         assert!(before.contains("test ! -e /tmp/asked/1 && /sys/share/test/signal"));
         assert!(ASKED.starts_with("test ! -e /tmp/asked/1 && ask hello && test -e /tmp/asked/1 "));
-        // One Return is for the menu of Kokoro, and three ask.
+        // One Return is for the menu of Kokoro, and four ask.
         let returns = |act: &Act| matches!(act, Do(Step::Monitor("sendkey ret")));
-        assert_eq!(walk().iter().filter(|act| returns(act)).count(), 4);
+        assert_eq!(walk().iter().filter(|act| returns(act)).count(), 5);
     }
 
     /// The first request has no window in it, and the second one has their names and nothing else. What must

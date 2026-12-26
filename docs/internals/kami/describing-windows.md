@@ -5,7 +5,7 @@ audience: internals
 subsystem: kami
 topic: describing-windows
 status: current
-verified_at: "b6dcf4fc6dd4e3b9fba0e2bad595c80c05777a2f"
+verified_at: "260aaf9d0e56ac8a97ef0d41ebf8839582363fa6"
 order: 20
 sources:
   - user-std/kami/src/describe.rs
@@ -19,6 +19,7 @@ sources:
   - user-std/kami/src/runtime/describing/tests.rs
   - user-std/kami/src/runtime/finding.rs
   - user-std/kami/src/runtime/finding/tests.rs
+  - user-std/sumi-exchange/src/find/tests.rs
   - user-std/kami/src/runtime/draw.rs
   - user-std/kami/src/runtime/reading.rs
   - user-std/kami/src/runtime/strip.rs
@@ -519,6 +520,9 @@ person waits for a letter that they typed. So a search is done in slices:
 there. `Searched` holds that `Rc`, so it cannot meet a row twice after the person sorted. But if the
 [version](#the-revision) is another one, the rows say something else now, and an answer would be about rows that are
 gone. Then the search ends with `Changed`, and the reader can ask again.
+
+A condition with an amount says what the column counted when it was made. If the column counts something else now, such
+as yen, the answer is `Changed` before the first row is looked at.
 
 **There is one search at a time.** A new one ends the old one, which gets `NoAnswer`. Each question has exactly one
 answer, as `appd` counts those that an app owes. When the window leaves the desktop, the search ends with `NotNow`, and

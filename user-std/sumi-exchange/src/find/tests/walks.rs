@@ -176,7 +176,7 @@ fn above_is_not_at_least() {
         (Test::AtMost, &["1", "2"]),
         (Test::Is, &["2"]),
     ] {
-        let f = ask(&t, &filter(TOTAL, test, Value::Amount(20_000))).unwrap();
+        let f = ask(&t, &filter(TOTAL, test, Value::Amount(20_000, euros()))).unwrap();
         assert_eq!(texts(&f, ORDER), orders, "{test:?}");
     }
 }
@@ -208,7 +208,7 @@ fn all_filters_must_hold() {
     q.filters.push(Filter {
         column: id(TOTAL),
         test: Test::AtLeast,
-        value: Value::Amount(131_000),
+        value: Value::Amount(131_000, euros()),
     });
     let f = ask(&t, &q).unwrap();
     let right =
@@ -348,7 +348,7 @@ fn letters_are_refused_for_numbers() {
 fn what_the_app_does_not_say_is_refused() {
     let mut t = shop();
     t.columns[TOTAL].worth = None;
-    let amount = Value::Amount(1);
+    let amount = Value::Amount(1, euros());
     let refused = Err(Refused::NoWorth(id(TOTAL)));
     for test in [
         Test::Is,
@@ -447,7 +447,7 @@ fn an_unknown_value_is_told() {
         );
     }
     // It is in no filter by amount, and not 0.
-    let f = ask(&t, &filter(TOTAL, Test::Below, Value::Amount(1))).unwrap();
+    let f = ask(&t, &filter(TOTAL, Test::Below, Value::Amount(1, euros()))).unwrap();
     assert_eq!(texts(&f, ORDER), ["4"]);
     assert_eq!(f.unknown, 2);
     // A group with one has no sum that is right.
@@ -819,7 +819,7 @@ fn what_an_unknown_amount_leaves_out_is_counted() {
         (3, "West Print", None),
         (4, "Ink & Co", Some(5)),
     ]);
-    let above = filter(TOTAL, Test::Above, Value::Amount(100));
+    let above = filter(TOTAL, Test::Above, Value::Amount(100, euros()));
     let ink = filter(CUSTOMER, Test::Is, text("ink & co"));
     let f = ask(&t, &above).unwrap();
     assert_eq!((f.matching, f.unknown), (1, 2));
@@ -850,7 +850,7 @@ fn what_an_unknown_amount_leaves_out_is_counted() {
     t.rows[0][ORDER].amount = None;
     let mut q = above.clone();
     q.filters
-        .extend(filter(ORDER, Test::AtLeast, Value::Amount(1)).filters);
+        .extend(filter(ORDER, Test::AtLeast, Value::Amount(1, Worth::default())).filters);
     assert_eq!(ask(&t, &q).unwrap().unknown, 2);
     // Nothing is left out by a text, by a sort or by a group.
     assert_eq!(ask(&t, &ink).unwrap().unknown, 0);
@@ -871,8 +871,8 @@ fn simple(t: &Table, q: &Query) -> Answer {
         q.filters.iter().all(|f| {
             let cell = &r[at(f.column)];
             match (&f.value, cell.amount) {
-                (Value::Amount(_), None) => true,
-                (Value::Amount(v), Some(a)) => match f.test {
+                (Value::Amount(..), None) => true,
+                (Value::Amount(v, _), Some(a)) => match f.test {
                     Test::Is => a == *v,
                     Test::Above => a > *v,
                     Test::AtLeast => a >= *v,
@@ -889,11 +889,16 @@ fn simple(t: &Table, q: &Query) -> Answer {
         let column = at(f.column);
         let worth = t.columns[column].worth.is_some();
         match (&f.value, f.test) {
+            (Value::Amount(_, read), _)
+                if worth && t.columns[column].worth.as_ref() != Some(read) =>
+            {
+                return Err(Refused::Changed);
+            }
             (Value::Text(v), Test::Is) => rows.retain(|r| lower(&r[column].text) == lower(v)),
             (Value::Text(v), Test::Contains) => {
                 rows.retain(|r| lower(&r[column].text).contains(&lower(v)))
             }
-            (Value::Amount(v), test) if worth => rows.retain(|r| {
+            (Value::Amount(v, _), test) if worth => rows.retain(|r| {
                 let Some(a) = r[column].amount else {
                     return false;
                 };
@@ -1085,13 +1090,16 @@ fn the_engine_agrees_with_a_simple_one() {
         let filters = (0..dice.roll(6).saturating_sub(3)).map(|_| {
             let test = Test::ALL[dice.roll(6) as usize];
             let texts = test == Test::Contains || test == Test::Is && dice.chance(2);
+            let column = any(&mut dice);
+            let worth = t.columns[column as usize - 7].worth.clone();
+            let worth = worth.filter(|_| !dice.chance(20)).unwrap_or_default();
             Filter {
-                column: any(&mut dice),
+                column,
                 test,
                 value: if texts {
                     text(["i", "INK", "x", ""][dice.roll(4) as usize])
                 } else {
-                    Value::Amount(dice.roll(7) as i64 - 3)
+                    Value::Amount(dice.roll(7) as i64 - 3, worth)
                 },
             }
         });
@@ -1159,4 +1167,21 @@ fn a_sum_that_no_amount_can_hold_is_told_as_text() {
     let f = ask(&t, &q).unwrap();
     assert_eq!(f.rows[0][2], cell("184,467,440,737,095,516.14 EUR", None));
     assert_eq!(f.totals[0].sum, Some(i128::from(i64::MAX) * 2 + 1));
+}
+/// What a number counts can change between the description and the search. It would be compared as another one.
+#[test]
+fn an_amount_that_was_read_with_another_worth_is_refused() {
+    let t = shop();
+    for (digits, unit) in [(0, "EUR"), (3, "EUR"), (2, "JPY"), (2, "")] {
+        let worth = Worth {
+            digits,
+            unit: unit.into(),
+        };
+        let mut q = filter(TOTAL, Test::Above, Value::Amount(200, worth));
+        assert_eq!(ask(&t, &q), Err(Refused::Changed));
+        // Where the cells of the column are in no answer it is the same.
+        q.group = Some((id(CUSTOMER), None));
+        assert_eq!(ask(&t, &q), Err(Refused::Changed));
+    }
+    assert!(ask(&t, &filter(TOTAL, Test::Above, Value::Amount(200, euros()))).is_ok());
 }

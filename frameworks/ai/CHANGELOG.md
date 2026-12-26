@@ -22,6 +22,9 @@ The first version, for asking a model:
 - `with_input` and `RULES_FOR_INPUT`, for a text from a pipe or a file, and `visible`, which leaves out of a text
   what a person cannot see.
 - `Conversation::user` and `assistant` write the `<` of signs that a server can read as its own as `\u{3c}`.
+  With tools offered, these signs and those in tool results use `‹`. This makes a model less likely to
+  write a tool call when quoting text. `Looking` restores the `<` in the answer and refuses calls whose
+  name and argument values appear together in a tool call quoted in a result for this question.
 - `Code`, in the lines around a text from outside and before the words of the person, so that no text can hold
   such a line. `Code::draw` with `random`, `Hiding`, which takes it out of an answer, and `Rules`, which
   `RULES` and the others are now: `Rules::with` writes the code into them.
@@ -45,3 +48,7 @@ The first version, for asking a model:
 - `look`, which writes what is in a window for the model, and `why`, for a window that cannot be read.
 - `Names::begin`, `name`, `target` and `could_hold`, for names that are given one by one, and `Target::window` and `is_window`. The
   `Debug` of `Names` now only tells how many there are.
+- `Tables`, which makes the question for an app from a `find` of the model, and writes the answer for it. `look` says
+  what the cells of each column are worth.
+- `unfounded`, the numbers in an answer that the model has from nowhere.
+- `find` has no arguments `keep` and `with` yet, and its words do not name them.

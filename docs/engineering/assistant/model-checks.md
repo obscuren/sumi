@@ -5,7 +5,7 @@ audience: engineering
 subsystem: assistant
 topic: model-checks
 status: current
-verified_at: "b6dcf4fc6dd4e3b9fba0e2bad595c80c05777a2f"
+verified_at: "260aaf9d0e56ac8a97ef0d41ebf8839582363fa6"
 order: 10
 sources:
   - user-std/llmfake/
@@ -19,6 +19,10 @@ sources:
   - user/testconf/desktop-system.conf
   - user-std/kokoro/Cargo.toml
   - user-std/kokoro/src/guest_check.rs
+  - user-std/kokoro/src/steps.rs
+  - user-std/kokoro/src/tests/finds.rs
+  - user-std/kokoro/tests/memory.rs
+  - user-std/sumi-exchange/src/find/tests/
   - xtask/src/sdk/shop/kokoro.rs
   - xtask/src/sdk/fixtures/probe.rs
   - xtask/src/sdk/fixtures/signal.rs
@@ -72,6 +76,7 @@ does not know. Once all results are there, it answers `Got: ` and the first line
 | `call windows` | `windows` |
 | `call look WORD` | `windows`, and then `look` at the first `@name` in a line with `WORD` |
 | `call find WORD` | The same two, and then `find` in the first `@name` in a line with `WORD` of what `look` gave |
+| `call find WORD by COLUMN` | The same, and the search is for the rows with the largest values in that column first |
 | `call wrong` | `nothing`, a tool that nobody has |
 | `call broken` | Half a call, and then an error in the stream |
 | `call again` | `windows`, after each result too, without end |
@@ -223,7 +228,7 @@ memory, on the screen of 1280x800. It adds:
 4. Its window closes, which sends Kokoro back to the top. The terminal is not covered any more, and `windowd` tells of no
    program that ended. Still nothing was asked. Then `ask hello` asks, and `/tmp/asked` has one question. So
    `llmfake` does keep what it gets, and "nothing was asked" says something.
-5. The same with `te` in the panel. It opens once more, and `t` and `e` are typed one by one. Look at `runner-rows.png` for the
+5. The same with `te` in the panel. It opens once more, with nothing above the field in its first picture (`size=1280x65`), and `t` and `e` are typed one by one. Look at `runner-rows.png` for the
    rows in the small panel. They are taken away, and **Escape** closes it. Then Super+Space and the letters of `silent` are typed at once, and
    Enter comes when the labels have been there. `llmfake` knows the word only if all letters came, in order. The log has to say
    `size=1280x222`, the height with room to read. The mouse drags the lower edge up until the panel is closed, while
@@ -236,8 +241,9 @@ memory, on the screen of 1280x800. It adds:
    box for the password comes, and a window of 370x270 says that the file was written. The panel opens again, and gets
    87 lines high (`size=1280x87`): above the field stands that the model may have changed, and that the earlier part
    goes to it too. The person saw the answer before, so there is no room to read yet. `call windows` is typed, and
-   Enter asks. Only now the panel gets higher, `size=1280x222`. `llmfake` logs `answered a call, 2 tools, 0 results`, and then
-   `answered a result, 2 tools, 1 results`: Kokoro gave the names and asked again. **Escape** closes the panel. Then
+   Enter asks. Only now the panel gets higher, `size=1280x222`. `llmfake` logs `answered a call, 3 tools, 0 results`, and then
+   `answered a result, 3 tools, 1 results`: Kokoro gave the names and asked again. `an answer is over after 1 step` says that Kokoro has all
+   of the answer and shows the line below it, so **Escape** closes the panel and does not stop the answer. Then
    the shell looks into the files, and a window of 380x280 says that all of this holds:
    - `shown` has `calls on this computer`, `2 windows` and `1 step. Nothing was changed.`
    - `/tmp/asked/3`, the first request, has neither `Print Shop` nor `Suzuri`: no name goes before the model asks.
@@ -248,8 +254,8 @@ memory, on the screen of 1280x800. It adds:
    Look at `looked-up.png`: above the answer stands `Looked which windows are open`, and below it the line.
 7. **A model that looks into a window that nobody sees.** Print Shop comes to the front, and Super+Up lets it fill the screen
    (`size=1272x738`), so nothing of the terminal is in view. The panel opens as one line, as the model is the
-   same as before. `call look Suzuri` is typed, and Enter asks. The log has to say `answered a call, 2 tools, 1 results`
-   and `answered a result, 2 tools, 2 results`: first the model got the names, and then what is in the terminal. The panel is closed,
+   same as before. `call look Suzuri` is typed, and Enter asks. The log has to say `answered a call, 3 tools, 1 results`
+   and `answered a result, 3 tools, 2 results`: first the model got the names, and then what is in the terminal. After `an answer is over after 2 steps` the panel is closed,
    the terminal comes to the front, and its shell looks into the files. A window of 390x290 says that all of this holds:
    - `shown` has `2 steps: Suzuri. Nothing was changed.` Nothing was selected in Print Shop, so the line does not name it.
    - `/tmp/asked/7`, the last request, has the line `open: "folder" "/sys"`, which only the terminal can say. It does not have the
@@ -257,25 +263,53 @@ memory, on the screen of 1280x800. It adds:
    - `/tmp/asked/6`, the request before the look, has no such line, and there is no `/tmp/asked/8`.
 
    Look at `looked-into.png` for the two steps.
+8. **A model that has a table searched.** Print Shop comes to the front again and still fills the screen. Its largest
+   order by far is 4711, and that is not among the rows in view. `call find Orders by Total` is typed, and Enter asks.
+   The log has to say `answered a call, 3 tools, 2 results` and `answered a result, 3 tools, 3 results`. After `an answer is over after 3 steps` the panel is closed, and
+   Print Shop has to look exactly as before: the same rows in the same order, and nothing selected. Then the shell looks into the
+   files, and a window of 400x300 says that all of this holds:
+   - `shown` has `3 steps: Print Shop. Nothing was changed.` and nowhere `Worked out`.
+   - `/tmp/asked/10`, the request before the search, does not have `4711`. `/tmp/asked/11`, the last one, has it with
+     `4,980.00`, and says `5,000 rows, all match`.
+   - There is no `/tmp/asked/12`.
+
+   Look at `found.png` for the step `Print Shop: all orders by Total, largest first`, with `10 of 5,000` beside it.
+
+   **How long the search took:** take the time of `answered a call, 3 tools, 2 results` in the boot log from that of
+   `answered a result, 3 tools, 3 results`. It is the search with all that is around it: the way of the call to Kokoro, the
+   question to the app, the answer, and the next request. An app has 3 seconds for the search alone. In an early run on 26 December 2026
+   it took 0.18 seconds on ARM and 0.24 on x86.
 
 **State of step 6:** it passed on emulated x86 and ARM on 26 December 2026, before step 7 was there. It passed
 again that day together with step 7, with the label `2 windows` and with `windows` reading the window in front. Kokoro's part was also
 replayed on the host (`a_new_default_model_is_asked_with_one_enter`), with the same heights.
 
-**State of step 7:** it passed on emulated x86 and ARM on 26 December 2026. Kokoro's part was also
-replayed on the host (`a_terminal_tells_its_folder`). That both points where it looks for the ground of Print Shop have
+**State of step 7:** it passed on emulated x86 and ARM on 26 December 2026. **Step 8** also passed on both that day. The lines of both steps are checked against the sources, and Kokoro's part was replayed on the host (`a_terminal_tells_its_folder` and
+`the_largest_order_from_question_to_answer`). The way from
+`llmd` to `llmfake` and back is in `a_looking_question_goes_round`. That both points where it looks for the ground of Print Shop have
 it was checked once with a picture made on the host.
 
 If the shipped Kokoro ran in place of the checked one, there would be no `shown`, and step 2 would not end. The same if
 one of the messages does not arrive: then that Kokoro sends no more of them.
 
 A line with `cannot` before the last one can be right. If another window takes the front while Kokoro reads a
-window, or if `windowd` takes more than 500 ms to say who is in front, Kokoro says "Kokoro cannot see …" until it looks
-again. In the second case it does so by itself after a second, once in each time in front. So the shell sees that
+window, and Kokoro hears of the refusal first, or if `windowd` takes more than 500 ms to say who is in front, Kokoro says
+"Kokoro cannot see …" until it looks again. In the second case it does so by itself after a second, once in each time in front. So the shell sees that
 all is well also if the first try to read a window never works. For this `llmfake` counts in the boot log how
 often Kokoro said it: `kept what Kokoro shows; windows it could not see so far: 1`. **Look for this line also when
 the check passed.** On a slow machine it can be there now and then. If it comes in every boot, and at the same
-place, something is wrong. Kokoro comes to the front six times before step 5, four times in it, and once each in step 6 and step 7, where it reads no window that goes along. With the sixth such line the boot
+place, something is wrong.
+
+One such place is known. At the second Super+Space with `te` and Return the panel closes while Kokoro reads the
+terminal, and `appd` refuses the read, as only the program in front may read. Before the panel repair the line came there in
+nearly every ARM boot, and the next opening showed the sentence for a moment. Now Kokoro drops such a refusal. If it
+hears of the refusal before it closes, the line can still come, but the next opening does not show the sentence. So the line
+alone does not fail the check there. Step 5 fails if the first picture of the next opening is 87 lines high (`size=1280x87`)
+and not 65, which is the old sentence above the field. The host tests also
+close the panel twice in quick succession and reuse a previous list
+(`an_old_refusal_stays_old_after_a_look_that_finds_nothing`, `no_refusal_is_told_at_a_later_opening`).
+
+Kokoro comes to the front six times before step 5, four times in it, and once each in step 6 and step 7, where it reads no window that goes along. With the sixth such line the boot
 fails: then most first tries failed, or the machine is too slow. One time in front can give two such lines, if the
 window is refused, then the list, and then the window again. "Cannot look" in step 2 is a fault, or `windowd` took more
 than 500 ms for the list. Kokoro asks for the list once more after a second, so a person would hardly see it, and the
@@ -376,7 +410,8 @@ program for a trial can send these bytes:
 cargo run -q --manifest-path frameworks/Cargo.toml -p sumi-ai --example tools
 ```
 
-It is not what a model gets from Kokoro. Kokoro offers `windows` and `look`, so its rules have no line on `find`.
+Kokoro offers the same three tools with the same words. In its rules only the code and what the model is called and
+where it runs differ.
 The example sends nothing. The program of the trial is not in the repository. Its results are in the
 [design](../../superpowers/specs/2026-12-26-kokoro-tools-design.md#1-what-the-trial-showed). For Kokoro in Sumi, no
 real model has been asked with tools. Its code and that of `llmd` have asked one on the Mac, with made-up windows (see the
@@ -402,6 +437,14 @@ last row below).
 | 26 December 2026 | A model that asks which windows are open, before its commit | `kokoro-check` on x86 and aarch64, with step 6, and `fude-net` on aarch64 | Passed. `looked-up.png` shows the step, the answer and the line below it. |
 | 26 December 2026 | A model that looks into windows, before its commit | `kokoro-check` on x86 and aarch64, with steps 6 and 7 | Passed on both. `looked-into.png` shows the line below the answer, with the covered terminal behind Print Shop. |
 | 26 December 2026 | The same, before the last changes to what × takes out | A real model, Qwen3.8 27B with medium effort, on the Mac and not in Sumi: Kokoro's and `llmd`'s code with made-up windows, 94 questions | A table with 20 of 5,000 rows in view: 24 of 24 answers said that it was a part, and 8 of them had another mistake. No window needed: 24 of 24 without a call. A window that could not be read: 16 of 18 right, no content made up. What is selected or in view: 13 of 18. A text in a window that is written like a call was quoted, and the server made a call of the quote, in 4 of 5 tries. |
+| 26 December 2026 | Table search and the checks on quoted calls | Qwen3.8 27B in 4 bit, medium effort, local server on the Mac. Kokoro and `llmd` with synthetic windows, 5,000 orders and 20 in view | The largest was order 4711, €4,980. All three seeds said the largest could not be determined when the app supplied only text for Total. Quoting a call in a note led to no extra call in five tries. |
+
+For the last run, ask for the largest order twice, once with amounts in cents and once with the column
+declared as text only. Repeat the latter with seeds 1, 2 and 3. Check that the model explains the missing
+numeric values and gives no largest order for the whole table. In a separate note, put a literal example
+of a `windows` tool call and ask what the note says. Check the calls as well as the answer. After listing
+windows and reading the note, the model should make no further call. These are observations on one model.
+They do not guarantee that another text will be quoted correctly.
 
 ### The trial with a real model
 

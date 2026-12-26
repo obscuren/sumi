@@ -5,7 +5,7 @@ audience: developers
 subsystem: assistant
 topic: using-sumi-ai
 status: current
-verified_at: "b6dcf4fc6dd4e3b9fba0e2bad595c80c05777a2f"
+verified_at: "260aaf9d0e56ac8a97ef0d41ebf8839582363fa6"
 order: 10
 sources:
   - frameworks/Cargo.toml
@@ -404,7 +404,12 @@ fn question(earlier: &str, answer: &str, log: &str, words: &str) -> Option<Conve
 
 `Conversation::user` and `Conversation::assistant` write the `<` of signs such as `<|im_end|>` and `</think>` as
 `\u{3c}`, whoever wrote them. A model's server could read them as its own and end the turn there. The list is
-`SIGNS` in [`conversation.rs`](../../../frameworks/ai/src/conversation.rs). Other tags and code stay as they are.
+`SIGNS` in [`conversation.rs`](../../../frameworks/ai/src/conversation.rs).
+
+**With tools, call `offer` before adding the first turn.** From then on the replacement is `‹` (U+2039), also
+in a tool result, in argument strings and where a quoted sign already begins with `\u{3c}`. This includes the
+`function` and `parameter` tags inside a call. A model can turn the older escape back into a real call when
+quoting a window. An actual `<` replaced this way takes two extra bytes. Other tags and code stay as they are.
 
 - **This does not make a model safe.** A model can still follow an order in a text of others, or think
   about it until its limit and give no answer. So let nothing happen only because an answer says so.
@@ -612,11 +617,36 @@ What came of a call is an `Outcome` with the text for the model:
 | `Offered` | The person has to press something first. | The model may only answer |
 
 - **Put each text of others in quotes, between the lines with the code.** `list` does so for the windows
-  and `look` for what is in one. What your program says itself begins with `Sumi: `, and holds no word of others.
+  and `look` for what is in one. What your program says itself begins with `Sumi: `, and names things of
+  others only in quotes.
 - **`look` takes the `Snapshot` of a window** and gives the text for `Good`. Each table gets a name from your `Names`,
   and the same one when it is looked at again. It tells at most 20 rows, those in view, and at most 64 that are
-  selected. Commands are not listed yet. If a window cannot be read, `why` makes the `Outcome` from the `ReadError`.
+  selected. A column has what its cells are worth, such as `"Total" (amount in EUR)`, `(number)` or `(text)`.
+  Commands are not listed yet. If a window cannot be read, `why` makes the `Outcome` from the `ReadError`.
   None of these counts as wrong.
+- **Keep `Tables` for a `find`.** Give `Tables::seen` each window that `look` gets. `Tables::query` turns a
+  `FindRequest` into the `Query` for the app: it finds the columns by their titles and reads the amounts. What it
+  cannot read it refuses with the sentence for `Bad`, and it guesses nothing: `1.310` in a column with 3 digits is
+  refused, as it can be 1310 or 1.31. `Tables::found` makes the `Outcome` from the app's answer, and checks that it
+  is one to this question. After `Refused::Changed`, read the window again and call `Tables::seen` before the next
+  step: the column may count something else now.
+- **Say which numbers the model worked out itself.** `unfounded` gives the numbers of an answer that stand in no
+  result and in no words of the person, and are no sum, difference or share in percent of two that do. It is a help and
+  no proof: a true number with a wrong name is not found, and with many numbers a wrong one can fit by chance.
+  Give it all that the model was told, also the date, or "In 2026" gets a line.
+  If delivery stops early, use `unfounded_in_part`. It leaves out a number that may still be growing at
+  the end of the answer and checks the earlier amounts on the same line.
+
+  It rather says nothing than something wrong. So these go unnoticed:
+  - numbers up to 10, times and dates, and the place at the start of a line, such as `12. ` or `| 12 |`
+  - numbers with a word such as million, or as `15k`, and `24 hours`, `12 months` or `365 days`
+  - numbers in a word or name, and two with a `-` or `/` between them that can be a date, years or a telephone number
+  - `265,000` for any number that rounds to it
+  - many whole numbers below 100, as they are the share of something in percent
+  - a missing minus sign, as a loss can be told in words
+
+  A number of more than 12 digits is only right if it stands there. "The other 4,999" of 5,000 gets a line, as a
+  count that is wrong by one is what a model often gets wrong.
 - **Give out names with `Names`.** `Names::begin` draws their letters. Draw again if `could_hold` says that
   a name with them can have the code in it, as `@kqz2` has `KQZ2`: it would not come to the model whole. `name` gives a thing its name, and
   `Names::target` tells what a name in a `Request` stands for. `None` means that the model made it up.
@@ -624,6 +654,8 @@ What came of a call is an `Outcome` with the text for the model:
 - **Show `Looking::text`** and not the pieces. It never has a call that the model wrote as text, and it
   has passed `visible`. `…` stands for the code, but not if the model put visible signs between its letters, such as
   `K-7-Q-D`: that was shown before its end came. It is the answer only after `Ended::Answered` or `Ended::CutShort`.
+  A quoted sign such as `‹tool_call>` can appear as `<tool_call>` in the displayed answer. A literal `‹`
+  there looks the same. In a `find`, the same conversion applies to column titles and filter values.
 - **Ask `has_call` when a question ends early**, by `Stop`, by an error or because the answer is cut short. If it says
   yes, `text` is only what the model said beside a call, such as "I save it now.", so do not keep it as the answer.
 - **Ask `found_code` when the question is over.** If the model repeated the code, give `None` as the old code the next
@@ -634,6 +666,9 @@ What came of a call is an `Outcome` with the text for the model:
   it, and a long result is cut. So `Looking` puts `…` in the place of the code, but in the lines around a part. It
   stays if a quote, a new line, a sign that is written as `\u{…}` or more than four signs are between its letters.
   What went is in the `Conversation` of the next `Next::Ask`.
+- **A quotation can look like a call.** `Looking` refuses a call if a tool result in this question contains a
+  `‹tool_call>` passage with the tool name and the text and number values of its arguments. This can refuse
+  an intended call too. Rewording can escape the check. Enforce access and consent separately.
 - **Call `no_more_time`** when it takes too long for the person. The next request tells the model to answer. If the model
   calls once more all the same, that is not run, and one more request goes.
 

@@ -758,13 +758,22 @@ mod tests {
     }
     #[test]
     fn the_numbers_are_pinned() {
-        use crate::find::{By, Filter, Query, Test, Value};
+        use crate::{
+            find::{By, Filter, Query, Test, Value},
+            semantics::Worth,
+        };
         let q = Query {
             table: 6,
             filters: vec![Filter {
                 column: 9,
                 test: Test::AtLeast,
-                value: Value::Amount(20_000),
+                value: Value::Amount(
+                    20_000,
+                    Worth {
+                        digits: 2,
+                        unit: "EUR".into(),
+                    },
+                ),
             }],
             sort: Some((By::Column(9), true)),
             first: 10,
@@ -804,6 +813,7 @@ mod tests {
         bytes.extend([1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 3, 0]);
         bytes.extend([6, 0, 0, 0, 0, 0, 0, 0, 1]);
         bytes.extend([9, 0, 0, 0, 0, 0, 0, 0, 3, 1, 0x20, 0x4e, 0, 0, 0, 0, 0, 0]);
+        bytes.extend([2, 3, 0, b'E', b'U', b'R']);
         bytes.extend([1, 1, 9, 0, 0, 0, 0, 0, 0, 0]);
         bytes.extend([0; 16]);
         bytes.extend([10, 0, 0, 0, 0, 0, 0]);

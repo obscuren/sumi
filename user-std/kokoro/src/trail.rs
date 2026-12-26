@@ -12,11 +12,18 @@ pub(crate) const STEPS: u64 = 1 << 35;
 const EACH: u64 = 1 << 8;
 /// The line of what was done.
 const DID: u64 = EACH - 1;
+/// The line of the numbers from nowhere.
+const NUMBERS: u64 = EACH - 2;
 /// From the key of a **Show** to that of the text that it opens.
 const TEXT: u64 = 1 << 34;
 
 fn key(turn: u64, step: u64) -> u64 {
     STEPS + turn * EACH + step.min(DID)
+}
+
+/// The key of the line of the numbers in this answer that the model has from nowhere.
+pub(crate) fn numbers_key(turn: u64) -> u64 {
+    key(turn, NUMBERS)
 }
 
 /// The key of the line of what was done for this question, the first one being 0.
@@ -48,10 +55,7 @@ fn in_view<'a>(window: &Window, turn: u64, said: &'a Said) -> Vec<(u64, &'a Step
 }
 
 fn folds(said: &Said) -> bool {
-    let done = said
-        .steps
-        .iter()
-        .filter(|step| step.state == StepState::Done);
+    let done = said.steps.iter().filter(|step| step.is_done());
     said.did.is_some() && done.count() > 1
 }
 
@@ -89,13 +93,20 @@ fn one(window: &Window, at: u64, step: &Step) -> Vec<View> {
     all
 }
 
-/// The line of what was done, below the answer.
-pub(crate) fn did(window: &Window, turn: u64, said: &Said) -> Option<View> {
-    let did = said.did.as_ref()?;
-    Some(match folds(said) {
+/// What Sumi says of the answer, below it: the numbers from nowhere, and then what was done.
+pub(crate) fn below(window: &Window, turn: u64, said: &Said) -> Vec<View> {
+    let numbers = said.numbers.as_deref();
+    let numbers = numbers.map(|line| paragraph(line, window).dim().key(numbers_key(turn)));
+    let did = said.did.as_ref();
+    let did = did.map(|line| did_line(window, turn, said, line));
+    numbers.into_iter().chain(did).collect()
+}
+
+fn did_line(window: &Window, turn: u64, said: &Said, did: &str) -> View {
+    match folds(said) {
         true => with_show(window, did, did_key(turn), "Show the steps"),
-        false => paragraph(did.as_str(), window).dim().key(did_key(turn)),
-    })
+        false => paragraph(did, window).dim().key(did_key(turn)),
+    }
 }
 
 const STEP: &str = "Show";

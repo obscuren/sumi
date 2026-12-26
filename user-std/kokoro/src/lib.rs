@@ -24,7 +24,8 @@
 //! **A model that has tools gets no window with the question**, and none is read before Enter. The label says
 //! how many names of windows it can ask for. After Enter it gets what it asks for of those, and nothing of
 //! a window that opened later. Each such [`Step`] shows the very text that went. The [`did`] line under the
-//! answer comes from the steps that ran, and never from what the model says. The answer goes along with later
+//! answer comes from the steps that ran, and never from what the model says. Numbers in the answer that the model has
+//! from nowhere stand in a line of their own ([`worked_out`]). The answer goes along with later
 //! questions, and the steps do not.
 //!
 //! So on the first look the windows wait until the models are known. Without a model, or with one that has no
@@ -40,7 +41,7 @@
 //! | [`Act::ListWindows`] | [`Kokoro::windows`] |
 //! | [`Act::Read`] | [`Kokoro::read`] |
 //! | [`Act::ListModels`] | [`Kokoro::models`] |
-//! | [`Act::Run`] | [`Kokoro::windows`] or [`Kokoro::read`], as [`Wants`] says |
+//! | [`Act::Run`] | [`Kokoro::windows`], [`Kokoro::read`] or [`Kokoro::found`], as [`Wants`] says |
 //! | [`Act::Ask`] | [`Kokoro::taken`] if the service took it, and [`Kokoro::piece`] until [`Piece::End`](sumi_ai::Piece::End) or an error |
 //!
 //! **Give every act its answer, or an error.** Without one Kokoro waits. When a thread cannot start,
@@ -98,6 +99,7 @@
 //! answer.
 
 mod apps;
+mod finding;
 mod panel;
 mod shown;
 mod state;
@@ -113,7 +115,7 @@ mod work;
 pub use panel::commands;
 pub use shown::{Goes, Identity, Part};
 pub use state::{Act, Doing, Kokoro, Other, Ticket, Turn};
-pub use steps::{Did, Step, StepState, Wants, did};
+pub use steps::{Did, Step, StepState, Wants, did, worked_out};
 pub use view::view;
 pub use window::Window;
 pub use work::{Heard, Job};

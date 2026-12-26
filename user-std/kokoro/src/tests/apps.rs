@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use kami::At::{self, Closed, Conversation, Runner};
 use kami::keys::{BACKSPACE, DOWN, ESCAPE, F2, LEFT, RETURN, SPACE, TAB, UP};
+use sumi::lifecycle::Event;
 use sumi_exchange::program::{INVALIDATED, Menu, Message, Program};
 use sumi_proto::app::control::{Answer, ResultCode};
 
@@ -1467,4 +1468,131 @@ fn an_app_opens_before_the_models_are_known() {
     assert!(!shelf.rows().is_empty());
     shelf.enter_at_once();
     assert!(shelf.opened().is_some());
+}
+
+/// Kokoro was open before. Now it opens for an app and closes at once, while it reads the window in front.
+/// `appd` lets only the program in front read, so that is refused.
+fn opens_an_app(refused_before_it_closes: bool) -> Shelf {
+    let mut shelf = Shelf::runner();
+    shelf.rig.moves(Closed);
+    shelf.rig.moves(Runner(shelf.rig.high()));
+    begins_to_look(&mut shelf);
+    shelf.types_at_once("te");
+    shelf.enter_at_once();
+    assert!(shelf.opened().is_some());
+    let shop = std::mem::replace(&mut shelf.rig.desk.inside[0].1, Err(ReadError::NotNow));
+    if refused_before_it_closes {
+        shelf.rig.run();
+        assert!(shelf.notice().contains("cannot see Print Shop"));
+    }
+    assert_eq!(shelf.rig.follows(), Some(Closed));
+    shelf.rig.window.event(&Event::DidResignActive);
+    shelf.rig.run();
+    shelf.rig.desk.inside[0].1 = shop;
+    shelf.rig.moves(Runner(shelf.rig.high()));
+    shelf
+}
+
+/// It has the list, and waits for what is in the first window.
+fn begins_to_look(shelf: &mut Shelf) {
+    shelf.rig.window.event(&Event::DidBecomeActive);
+    assert!(shelf.rig.look());
+    shelf.lists();
+    shelf.rig.draw();
+}
+
+/// That Kokoro had gone is no news of the window.
+#[test]
+fn an_app_that_opens_during_the_look_leaves_no_notice() {
+    for before in [false, true] {
+        let mut shelf = opens_an_app(before);
+        shelf.rig.window.event(&Event::DidBecomeActive);
+        shelf.rig.draw();
+        // This is what the person sees before the new look is over.
+        assert_eq!((&*shelf.notice(), shelf.rig.high()), ("", 65), "{before}");
+        shelf.rig.run();
+        assert_eq!((&*shelf.notice(), shelf.rig.high()), ("", 65), "{before}");
+        let label = shelf.rig.window.face().labels[0].text.clone();
+        assert_eq!(label, "Print Shop – Orders, 2 selected ×", "{before}");
+    }
+}
+
+#[test]
+fn a_question_goes_after_an_app_that_opened_during_the_look() {
+    let mut shelf = opens_an_app(false);
+    begins_to_look(&mut shelf);
+    shelf.rig.types("How many?");
+    shelf.rig.after(1_000);
+    shelf.rig.key(RETURN);
+    shelf.rig.run();
+    assert_eq!((shelf.rig.asked(), &*shelf.notice()), (1, ""));
+}
+
+/// Then it had never shown a window, so it cannot say that one has changed.
+#[test]
+fn the_first_look_of_all_can_be_refused_too() {
+    let mut desk = Desk::new();
+    let acts = desk.kokoro.front();
+    desk.kokoro.put_away(false);
+    desk.set(1, Err(ReadError::NotNow));
+    desk.run(acts);
+    assert_eq!(desk.kokoro.notice(), "");
+    desk.set(1, Ok(Inside::orders(&[1042, 1043])));
+    let acts = desk.kokoro.front();
+    drop(acts);
+    desk.ask("How many?");
+    assert_eq!(desk.asked(), 0);
+    let notice = "This is what goes along. Press Enter again to ask.";
+    assert_eq!(desk.kokoro.notice(), notice);
+}
+
+/// Kokoro hears that it may not read the window, and closes before it hears which models there are.
+#[test]
+fn a_look_that_ends_after_the_close_tells_no_refusal() {
+    let mut desk = Desk::opened();
+    desk.set(1, Err(ReadError::NotNow));
+    let mut acts = VecDeque::from(desk.kokoro.front());
+    let list = acts.pop_front().unwrap();
+    for act in desk.answer(list) {
+        assert!(desk.answer(act).is_empty());
+    }
+    desk.kokoro.put_away(false);
+    desk.run(acts.into());
+    assert_eq!(desk.kokoro.doing(), Doing::Nothing);
+    let _ = desk.kokoro.front();
+    assert_eq!(desk.kokoro.notice(), "");
+}
+
+/// The look of the next opening finds nothing either, so what is shown stays, and with it that the refusal is old.
+#[test]
+fn an_old_refusal_stays_old_after_a_look_that_finds_nothing() {
+    // It closes again before the look is over, or it gets no list.
+    for closes in [true, false] {
+        let mut shelf = opens_an_app(true);
+        shelf.rig.window.event(&Event::DidBecomeActive);
+        let rows = std::mem::replace(&mut shelf.rig.desk.rows, Err(ReadError::NotNow));
+        if closes {
+            shelf.rig.moves(Closed);
+            shelf.rig.window.event(&Event::DidResignActive);
+        }
+        shelf.rig.run();
+        let says = if closes {
+            ""
+        } else {
+            "Kokoro cannot look at the windows now."
+        };
+        assert_eq!(shelf.notice(), says);
+        shelf.rig.desk.rows = rows;
+        if closes {
+            shelf.rig.moves(Runner(shelf.rig.high()));
+            shelf.rig.window.event(&Event::DidBecomeActive);
+            shelf.rig.draw();
+            assert_eq!((&*shelf.notice(), shelf.rig.high()), ("", 65));
+        }
+        shelf.rig.run();
+        shelf.rig.window.event(&Event::DidBecomeActive);
+        shelf.rig.run();
+        let label = shelf.rig.window.face().labels[0].text.clone();
+        assert_eq!(label, "Print Shop – Orders, 2 selected ×");
+    }
 }

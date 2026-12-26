@@ -82,6 +82,9 @@ fn look(reader: &Reader, window: &Window, act: Act) {
         Act::Run { ticket, what } => match what {
             Wants::Windows => look(reader, &window, Act::ListWindows(ticket)),
             Wants::Inside(row) => look(reader, &window, Act::Read(ticket, row)),
+            Wants::Found(row, query) => {
+                reader.find(&row, query, move |found| window.searched(ticket, found));
+            }
         },
         // Those two are a `Job`.
         Act::ListModels(_) | Act::Ask { .. } => {}

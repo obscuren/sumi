@@ -375,7 +375,7 @@ fn answer(window: &Window, turn: Option<(u64, &Said)>, newest: bool) -> View {
         if said.answer.cut {
             all.push(Text::new("Only the first 256 KiB of this text are shown.").dim());
         }
-        all.extend(trail::did(window, at - 1, said));
+        all.extend(trail::below(window, at - 1, said));
     }
     let waits = window.waiting();
     if newest && !waits.is_empty() && !(answers && window.answers()) {

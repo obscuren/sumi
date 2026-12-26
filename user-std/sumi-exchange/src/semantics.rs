@@ -15,7 +15,7 @@ mod tests;
 mod text;
 use parts::Packing;
 pub use parts::{Assembler, PART, PARTS, TOTAL};
-pub use text::{COLUMNS_MISSING, NameOf, Text, named_text, text};
+pub use text::{NameOf, Text, named_text, text};
 /// How many nodes a snapshot has at most.
 pub const NODES: usize = 4096;
 /// How long the open thing and the subject may be together, counted as they are printed.

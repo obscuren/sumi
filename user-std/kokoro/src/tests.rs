@@ -3,6 +3,7 @@
 
 use std::collections::VecDeque;
 
+use kami::find::{Found, Query, Refused};
 use kami::semantics::{Item, Node, Role, Snapshot, Subject, Surface, Thing};
 use kami::{ReadError, WindowRow};
 use sumi_ai::fake::{Fake, another_server};
@@ -16,6 +17,7 @@ use crate::{Act, Doing, Goes, Kokoro, Part, Ticket, Wants};
 
 mod any_order;
 mod apps;
+mod finds;
 mod late;
 mod left_out;
 mod looking;
@@ -27,6 +29,9 @@ mod talking;
 mod tools;
 mod window;
 mod words;
+
+/// What came of a search that an app has done.
+type Answer = Result<Found, Refused>;
 
 const AGAIN: &str = "Press Enter again to ask.";
 /// The code `K7QD`, in every test that does not ask for another. The last letters of a piece that can be the
@@ -42,6 +47,8 @@ struct Inside {
     subject: Subject,
     clock: String,
     long: usize,
+    /// It has the order book of Print Shop, and its totals count this.
+    book: Option<finds::Counts>,
 }
 
 impl Inside {
@@ -51,6 +58,7 @@ impl Inside {
             subject: Subject::Nothing,
             clock: "10:00".into(),
             long: 0,
+            book: None,
         }
     }
 
@@ -94,6 +102,9 @@ impl Inside {
             let mut node = Node::new(10 + n, Some(1), Role::Text);
             node.label = "x".repeat(1000);
             s.nodes.push(node);
+        }
+        if let Some(counts) = self.book {
+            s.nodes.extend(finds::described(counts));
         }
         s.fit();
         s.check().unwrap();
@@ -228,6 +239,10 @@ impl Desk {
             Act::Run { ticket, what } => match what {
                 Wants::Windows => self.kokoro.windows(ticket, self.rows.clone()),
                 Wants::Inside(row) => self.answer_read(ticket, &row),
+                Wants::Found(row, query) => {
+                    let found = self.finds(&row, &query);
+                    self.kokoro.found(ticket, found)
+                }
             },
             Act::ListWindows(ticket) => self.kokoro.windows(ticket, self.rows.clone()),
             Act::Read(ticket, row) => self.answer_read(ticket, &row),
@@ -262,6 +277,15 @@ impl Desk {
         // It can have closed since it was listed.
         let inside = its.next().map_or(Err(ReadError::Gone), |its| its.1.clone());
         self.kokoro.read(ticket, inside.map(|i| i.snapshot(row)))
+    }
+
+    /// What an app with an order book finds in it. No other one can search.
+    fn finds(&self, row: &WindowRow, query: &Query) -> Result<Answer, ReadError> {
+        let mut all = self.inside.iter();
+        let its = all.find(|(window, _)| *window == row.window);
+        let (_, inside) = its.ok_or(ReadError::Gone)?;
+        let counts = inside.clone()?.book.ok_or(ReadError::NotDescribed)?;
+        Ok(finds::answer(counts, query))
     }
 
     fn run(&mut self, acts: Vec<Act>) {

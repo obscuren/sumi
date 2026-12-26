@@ -13,7 +13,7 @@ use crate::{Step, StepState, did};
 
 const WINDOWS: &str = "windows";
 
-fn call(name: &str, window: &str) -> sumi_ai::Result<Piece> {
+pub(super) fn call(name: &str, window: &str) -> sumi_ai::Result<Piece> {
     let arguments = match window {
         "" => "{}".into(),
         window => format!("{{\"window\": \"{window}\"}}"),
@@ -26,13 +26,13 @@ fn call(name: &str, window: &str) -> sumi_ai::Result<Piece> {
 }
 
 /// The model says this and is done. What Kokoro does next.
-fn says(desk: &mut Desk, ticket: Ticket, piece: sumi_ai::Result<Piece>) -> Vec<Act> {
+pub(super) fn says(desk: &mut Desk, ticket: Ticket, piece: sumi_ai::Result<Piece>) -> Vec<Act> {
     assert!(desk.kokoro.piece(ticket, piece).is_empty());
     desk.kokoro.piece(ticket, END)
 }
 
 /// The next request, and the text of its last result.
-fn asked(desk: &mut Desk, acts: Vec<Act>) -> (Ticket, String) {
+pub(super) fn asked(desk: &mut Desk, acts: Vec<Act>) -> (Ticket, String) {
     match until(desk, acts, "Ask") {
         Act::Ask {
             ticket,
@@ -50,19 +50,19 @@ fn asked(desk: &mut Desk, acts: Vec<Act>) -> (Ticket, String) {
 }
 
 /// The name in the first line with this word.
-fn name(result: &str, word: &str) -> String {
+pub(super) fn name(result: &str, word: &str) -> String {
     let line = result.lines().find(|line| line.contains(word)).unwrap();
     let name = line.split(' ').find(|word| word.starts_with('@'));
     name.unwrap().trim_end_matches([':', '.']).to_owned()
 }
 
 /// The person asks, and the model has the list of the windows.
-fn knows(desk: &mut Desk) -> (Ticket, String) {
+pub(super) fn knows(desk: &mut Desk) -> (Ticket, String) {
     desk.front();
     lists(desk)
 }
 
-fn lists(desk: &mut Desk) -> (Ticket, String) {
+pub(super) fn lists(desk: &mut Desk) -> (Ticket, String) {
     let first = desk.ask_only("What is in it?");
     let acts = says(desk, first.ticket, call(WINDOWS, ""));
     asked(desk, acts)
@@ -80,7 +80,7 @@ fn looks(desk: &mut Desk, word: &str) -> Ticket {
 }
 
 /// The desktop answers with what is there.
-fn is_read(desk: &mut Desk, ticket: Ticket, window: u64) -> Vec<Act> {
+pub(super) fn is_read(desk: &mut Desk, ticket: Ticket, window: u64) -> Vec<Act> {
     let row = desk.rows().iter().find(|row| row.window == window).cloned();
     desk.answer(Act::Run {
         ticket,
@@ -88,7 +88,7 @@ fn is_read(desk: &mut Desk, ticket: Ticket, window: u64) -> Vec<Act> {
     })
 }
 
-fn step(desk: &Desk) -> &Step {
+pub(super) fn step(desk: &Desk) -> &Step {
     last(desk).steps.last().unwrap()
 }
 
@@ -989,6 +989,7 @@ fn a_refused_look_is_one_line() {
         goes: true,
         steps: vec![step(&desk).clone()],
         did: None,
+        numbers: None,
     };
     assert_eq!(crate::trail::steps(&rig.window, 0, &said).len(), 1);
 }

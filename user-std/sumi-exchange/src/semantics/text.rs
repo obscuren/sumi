@@ -19,8 +19,7 @@ mod tests;
 
 /// The line under a table that has more cells in a row than columns. A cell can then be of another column than
 /// the one at its place.
-pub const COLUMNS_MISSING: &str =
-    "(not all columns are given, so nobody knows which cell is in which)";
+const COLUMNS_MISSING: &str = "(not all columns are given, so nobody knows which cell is in which)";
 /// What [`text`] makes of a window. `Display` prints both.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Text {

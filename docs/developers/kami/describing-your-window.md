@@ -5,7 +5,7 @@ audience: developers
 subsystem: kami
 topic: describing-your-window
 status: current
-verified_at: "b6dcf4fc6dd4e3b9fba0e2bad595c80c05777a2f"
+verified_at: "260aaf9d0e56ac8a97ef0d41ebf8839582363fa6"
 order: 20
 sources:
   - user-std/kami/src/describe.rs
@@ -162,8 +162,7 @@ or belong to one customer, and gets those rows [without anything moving in the
 window](table.md#let-an-assistant-search-all-rows). So a row is not kept back by being out of view. If nobody
 but the person may have it, make its column or the table private.
 
-The rows of a list are not searched. Only a table can be. Sumi answers such questions already, but Kokoro does not ask
-them yet.
+Kokoro can ask for a search in a table after the model has looked into its window. Lists have no such search.
 
 ### When your app is asked
 

@@ -155,6 +155,9 @@ pub(crate) struct Windows {
     /// Why there is no list.
     pub no_list: Option<ReadError>,
     inside: BTreeMap<Identity, StdResult<Rc<Snapshot>, ReadError>>,
+    /// Kokoro has closed after this look or in it, so what could not be seen just then is no news any
+    /// more. It is kept here, as these windows can be shown again after a later look that finds nothing.
+    pub closed_since: bool,
     pub choice: Choice,
 }
 
@@ -392,6 +395,13 @@ impl Shown {
         shown
     }
 
+    /// Kokoro closes, and that a window could not be seen just then is no news at the next opening, which looks
+    /// again. Its label still says that only the name goes.
+    pub fn forget_refusals(&mut self) {
+        self.windows.closed_since = true;
+        self.tell();
+    }
+
     pub fn part(&self, label: usize) -> Option<Part> {
         self.parts.get(label).copied()
     }
@@ -522,7 +532,9 @@ impl Shown {
                 }
                 Ok(inside) => selected(&inside.subject),
                 Err(why) => {
-                    remarks.push(not_read(row, why));
+                    if why != ReadError::NotNow || !windows.closed_since {
+                        remarks.push(not_read(row, why));
+                    }
                     "only its name".into()
                 }
             };

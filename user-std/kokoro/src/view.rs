@@ -311,7 +311,7 @@ fn talk(window: &Window, face: &Face) -> View {
         if !said.answer.text.is_empty() {
             all.push(text("Kokoro", &said.answer, TEXTS + 2 * at + 1));
         }
-        all.extend(trail::did(window, at, said));
+        all.extend(trail::below(window, at, said));
     }
     Column::new(all).grow(0).key(PARTS + 7)
 }

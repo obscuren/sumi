@@ -41,7 +41,9 @@ const WORDS: usize = "smallest ".len();
 pub enum Value {
     /// At most [`VALUE`] bytes.
     Text(String),
-    Amount(i64),
+    /// With what the column counted when the number was read. If that has changed, [`Refused::Changed`] is the
+    /// answer: 200 euros are not 200 cents.
+    Amount(i64, Worth),
 }
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -109,7 +111,8 @@ impl Query {
         for f in &self.filters {
             match &f.value {
                 Value::Text(text) if text.len() > VALUE => return Err(Error::TooLarge),
-                Value::Amount(_) if f.test == Test::Contains => return Err(Error::Invalid),
+                Value::Amount(..) if f.test == Test::Contains => return Err(Error::Invalid),
+                Value::Amount(_, worth) => worth.check()?,
                 _ => {}
             }
         }
@@ -310,7 +313,7 @@ impl Found {
             }
         };
         let ordered = q.sort.is_some() || q.group.is_some();
-        let amounts = |f: &Filter| matches!(f.value, Value::Amount(_));
+        let amounts = |f: &Filter| matches!(f.value, Value::Amount(..));
         if wrong
             || !self.agrees(q)
             || q.group.is_none() && self.kept && self.rows.len() as u64 != self.matching
@@ -339,7 +342,8 @@ pub enum Refused {
     TooManyGroups,
     /// It is in a private part.
     Private,
-    /// The app changed the table while it was searched. Asked again, it can have an answer.
+    /// The app changed the table while it was searched, or since the question was made: a column of a filter counts
+    /// something else than the filter says. With a new description of the window it can have an answer.
     Changed,
 }
 impl Refused {
@@ -378,7 +382,7 @@ impl fmt::Debug for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Text(_) => "Text",
-            Self::Amount(_) => "Amount",
+            Self::Amount(..) => "Amount",
         })
     }
 }

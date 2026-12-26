@@ -8,7 +8,7 @@
 
 **Tech stack:** Rust, `sumi-proto`, `sumi-exchange`, Kami; `serde_json` as in `llmd`, now also in `sumi-ai`.
 
-**Status:** K1 (Tasks 1 to 6) is built and tested on the host, and in `kokoro-check` and `fude-net` in a guest (26 December 2026). K2 (Tasks 7 to 9) is built and tested on the host, and in `kokoro-check` in a guest (26 December 2026). Of K3 the question, the engine, Kami's part and `appd`'s (Tasks 10 to 12) are built and tested on the host, and Kokoro does not use them yet. The boxes are not kept up to date. Where the code decided something else, the spec says **[as built]**, and the code counts before the sketches of types below.
+**Status:** K1 (Tasks 1 to 6) is built and tested on the host, and in `kokoro-check` and `fude-net` in a guest (26 December 2026). K2 (Tasks 7 to 9) is built and tested on the host, and in `kokoro-check` in a guest (26 December 2026). K3 (Tasks 10 to 14) adds table search. Step 8 of `kokoro-check` passed on x86 and ARM in the first guest trials (26 December 2026). The boxes are not kept up to date. Where the code decided something else, the spec says **[as built]**, and the code counts before the sketches of types below.
 
 **Spec:** [Kokoro looks things up itself](../specs/2026-12-26-kokoro-tools-design.md) (§ below is its section). Planned against `53b9b313`; line numbers move, names count.
 

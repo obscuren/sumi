@@ -388,7 +388,7 @@ fn leaving_often_does_not_end_the_step() {
 /// So much room is kept for the results that more of the old part stays behind than without tools.
 #[test]
 fn an_old_part_makes_room_for_the_steps() {
-    let long = "a".repeat(Conversation::MAX_BYTES / 2 - 3000);
+    let long = "a".repeat(Conversation::MAX_BYTES / 2 - 8000);
     let ask = |mut desk: Desk| {
         desk = (0..3).fold(desk, |desk, _| desk.answers(vec![text("Yes."), END]));
         desk.front();
@@ -570,6 +570,7 @@ fn the_line_of_what_was_done_does_not_come_from_the_answer() {
             goes: true,
             steps: vec![step; steps],
             did: Some(its),
+            numbers: Vec::new(),
         })
         .unwrap()
     };
@@ -1009,6 +1010,7 @@ fn many_steps_fold() {
         goes: true,
         steps: vec![done.clone(), refused, done],
         did: Some("2 steps. Nothing was changed.".into()),
+        numbers: None,
     };
     let rig = Rig::new(Desk::new());
     let many = |rig: &Rig| crate::trail::steps(&rig.window, 0, &said).len();

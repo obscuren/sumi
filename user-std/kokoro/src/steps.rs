@@ -8,21 +8,24 @@ use std::fmt;
 use std::rc::Rc;
 use std::result::Result as StdResult;
 
+use kami::find::{Found, Query, Refused};
 use kami::semantics::{Snapshot, Subject};
 use kami::{ReadError, WindowRow};
 use sumi_ai::{
-    About, Code, Conversation, Entry, Listed, Looking, Model, NAME, Name, Names, Next, Outcome,
-    Piece, Reader, Reply, Request, Tools, What, list, look, why,
+    About, Code, Conversation, Entry, FindRequest, Listed, Looking, Model, NAME, Name, Names, Next,
+    Outcome, Piece, Reader, Reply, Request, Tables, Tools, What, list, look, unfounded,
+    unfounded_in_part, why,
 };
 
 use crate::Turn;
+use crate::finding::{Page, Titles, how_much};
 use crate::shown::{Windows, both_names, identity, no_list};
 use crate::state::Source;
 use crate::text::name;
 
 /// The tools that Kokoro can run. It offers no other.
 pub(crate) fn tools() -> Tools {
-    Tools::WINDOWS | Tools::LOOK
+    Tools::WINDOWS | Tools::LOOK | Tools::FIND
 }
 
 /// So often the desktop may say "not now" while Kokoro is in front.
@@ -38,6 +41,10 @@ const NO_STEP: &str = "Did not do a step";
 const NO_LOOK: &str = "Did not look into a window";
 const LOOKED_FOR: &str = "Looked for a window";
 const NO_WINDOW: &str = "There is no such window here.";
+const NO_FIND: &str = "Did not search a table";
+const LOOKED_FOR_TABLE: &str = "Looked for a table";
+const NO_TABLE: &str = "There is no such table here.";
+const NOT_SO: &str = "The model asked for something that this table does not have or cannot do.";
 const COME_BACK: &str = "Come back to the front to go on";
 const ALL_OUT: &str = "You took the windows away.";
 const UNKNOWN: &str = "There is no such step.";
@@ -46,6 +53,10 @@ const UNKNOWN: &str = "There is no such step.";
 const NO_WINDOWS_WANTED: &str = "Sumi: The user lets you see no window for this question.";
 const NOT_READ: &str = "Sumi: The open windows could not be read. Tell the user so.";
 const NO_TOOL: &str = "Sumi: There is no such tool here.";
+/// [`why`] would say that the app does not tell what is in its window, and the model has just read that.
+const CANNOT_SEARCH: &str = "Sumi: This app cannot search this table, and asking again does not help. You only know the \
+                             rows in view. So you cannot tell the largest, the sum or the number for all rows, and \
+                             must not guess them. Tell the user that.";
 
 /// What a step asks of the desktop.
 #[derive(Clone)]
@@ -54,6 +65,8 @@ pub enum Wants {
     Windows,
     /// What is in this one. Tell [`Kokoro::read`](crate::Kokoro::read).
     Inside(WindowRow),
+    /// Which rows of a table in this window are these. Tell [`Kokoro::found`](crate::Kokoro::found).
+    Found(WindowRow, Query),
 }
 
 /// One thing that a model looked up.
@@ -72,6 +85,8 @@ pub struct Step {
     /// answer to that.
     pub taken: bool,
     pub state: StepState,
+    /// Waiting for the final size of this result in the next request.
+    page: Option<Page>,
     /// The app whose window it told of what is in it.
     app: Option<String>,
 }
@@ -80,6 +95,8 @@ pub struct Step {
 pub enum StepState {
     Runs,
     Done,
+    /// It was done, but not for all rows. This stays in view.
+    Part,
     /// It was not done, and why. That is empty if [`Step::says`] tells it.
     Refused(String),
 }
@@ -105,11 +122,19 @@ impl fmt::Debug for Step {
     }
 }
 
+impl Step {
+    /// Something came of it for the model.
+    pub(crate) fn is_done(&self) -> bool {
+        matches!(self.state, StepState::Done | StepState::Part)
+    }
+}
+
 impl fmt::Debug for StepState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             StepState::Runs => "Runs",
             StepState::Done => "Done",
+            StepState::Part => "Part",
             StepState::Refused(_) => "Refused",
         })
     }
@@ -137,7 +162,7 @@ pub(crate) fn taken(steps: &mut [Step]) {
 
 /// What these steps come to. One that was refused has done nothing.
 pub(crate) fn sum(steps: &[Step]) -> Did {
-    let done = steps.iter().filter(|step| step.state == StepState::Done);
+    let done = steps.iter().filter(|step| step.is_done());
     if done.clone().count() == 0 {
         return Did::Nothing;
     }
@@ -160,16 +185,20 @@ pub fn did(turn: &Turn) -> Option<String> {
         Did::NotSaved => return Some("Nothing was saved.".into()),
         Did::Looked(apps) => apps.join(", "),
     };
-    let done = turn
-        .steps
-        .iter()
-        .filter(|step| step.state == StepState::Done);
+    let done = turn.steps.iter().filter(|step| step.is_done());
     let steps = match done.count() {
         1 => "1 step".into(),
         many => format!("{many} steps"),
     };
     let colon = if apps.is_empty() { "" } else { ": " };
     Some(format!("{steps}{colon}{apps}. Nothing was changed."))
+}
+
+/// The line under an answer that has numbers from nowhere. `None` if there are none, or if nothing was looked up.
+#[must_use]
+pub fn worked_out(turn: &Turn) -> Option<String> {
+    let all = turn.numbers.join("; ");
+    (!all.is_empty()).then(|| format!("Worked out by the model, in no result: {all}."))
 }
 
 /// What the person reads if the model did not come to an answer.
@@ -249,6 +278,11 @@ pub(crate) struct Search {
     /// Those of the label at Enter, and no window that opens later. The place here is the number of the
     /// window in `names`.
     known: Vec<WindowRow>,
+    /// The tables that the model has looked at, for the framework, and what they are called for the person.
+    tables: Tables,
+    titles: Titles,
+    /// All that the model was told before the first step: the rules, the turns before, and the question.
+    before: Vec<String>,
     /// Why the model hears of no window: the person took them away, or nobody knew them at Enter.
     /// What it is told, and the two texts of the step.
     none: Option<(&'static str, &'static str, String)>,
@@ -257,7 +291,7 @@ pub(crate) struct Search {
     read: usize,
     runs: Option<Runs>,
     /// The number of the call behind each step of the turn.
-    numbers: Vec<u16>,
+    calls: Vec<u16>,
     requests: usize,
 }
 
@@ -282,6 +316,21 @@ enum At {
     Front(Vec<WindowRow>, WindowRow),
     /// What is in this window. It is a place in [`Search::known`].
     Inside(usize, WindowRow),
+    /// These rows of a table.
+    Found(Rc<Sought>),
+    /// What is in the window of that search now, as the table has changed. The model hears this then.
+    Again(Rc<Sought>, Outcome),
+}
+
+/// A search in a table.
+struct Sought {
+    /// A place in [`Search::known`], with its window.
+    place: usize,
+    row: WindowRow,
+    asked: FindRequest,
+    query: Query,
+    /// What it is called for the person.
+    says: String,
 }
 
 impl At {
@@ -289,6 +338,8 @@ impl At {
         match self {
             At::List => Wants::Windows,
             At::Front(_, row) | At::Inside(_, row) => Wants::Inside(row.clone()),
+            At::Found(its) => Wants::Found(its.row.clone(), its.query.clone()),
+            At::Again(its, _) => Wants::Inside(its.row.clone()),
         }
     }
 }
@@ -334,6 +385,7 @@ impl Search {
         let mut drawn = (0..DRAWS).map_while(|_| Names::begin(&others, &mut draw));
         let names = drawn.find(|names| !names.could_hold(&code));
         let names = names.filter(|_| is_random)?;
+        let before = base.turns().map(|(_, text)| text.to_owned()).collect();
         let (looking, next) = Looking::begin(base, tools(), &code);
         let search = Search {
             looking,
@@ -342,10 +394,13 @@ impl Search {
             answer: Reader::new(names.clone()),
             names,
             known,
+            tables: Tables::default(),
+            titles: Titles::default(),
+            before,
             none,
             read: 0,
             runs: None,
-            numbers: Vec::new(),
+            calls: Vec::new(),
             requests: 0,
         };
         Some((search, next))
@@ -401,9 +456,12 @@ impl Search {
             let Entry::Result(number, text) = entry else {
                 continue;
             };
-            let at = self.numbers.iter().position(|its| *its == number);
+            let at = self.calls.iter().position(|its| *its == number);
             let step = at.and_then(|at| steps.get_mut(at));
             if let Some(step) = step {
+                if let Some(page) = step.page.take() {
+                    step.beside = page.count(text);
+                }
                 step.went = without_code(text, &self.code).into();
             }
         }
@@ -422,7 +480,7 @@ impl Search {
         wrote: &str,
         steps: &mut Vec<Step>,
     ) -> Then {
-        self.numbers.push(number);
+        self.calls.push(number);
         steps.push(Step {
             says: LOOKS.into(),
             beside: String::new(),
@@ -430,6 +488,7 @@ impl Search {
             went: "".into(),
             taken: false,
             state: StepState::Runs,
+            page: None,
             app: None,
         });
         self.runs = Some(Runs {
@@ -444,11 +503,15 @@ impl Search {
         match (what, self.none.clone()) {
             (Request::Windows, None) => Then::Asks(Wants::Windows),
             (Request::Look { window }, None) => self.looks(window, steps),
+            (Request::Find(asked), None) => self.finds(asked, steps),
             (Request::Windows, Some((told, says, why))) => {
                 self.refused(silent(told), says, why, steps)
             }
             (Request::Look { .. }, Some((told, _, why))) => {
                 self.refused(silent(told), NO_LOOK, why, steps)
+            }
+            (Request::Find(_), Some((told, _, why))) => {
+                self.refused(silent(told), NO_FIND, why, steps)
             }
             _ => self.refused(silent(NO_TOOL), NO_STEP, UNKNOWN.into(), steps),
         }
@@ -474,6 +537,39 @@ impl Search {
             step.says = look_at(&row, "looking");
         }
         self.asks_for(At::Inside(place, row))
+    }
+
+    /// Only a table that the model has looked at can be searched, so its window is one of the label too.
+    fn finds(&mut self, asked: &FindRequest, steps: &mut [Step]) -> Then {
+        let (target, query) = match self.tables.query(asked, &self.names) {
+            Ok(both) => both,
+            Err(told) => {
+                let target = self.names.target(asked.table.as_str());
+                let table = target.filter(|its| self.titles.has(its.window, its.spot.node));
+                let row = table.and_then(|its| self.known.get(its.window));
+                let (says, why) = match row {
+                    Some(row) => (format!("{}: nothing was searched", app_of(row)), NOT_SO),
+                    None => (LOOKED_FOR_TABLE.into(), NO_TABLE),
+                };
+                return self.refused(Outcome::Bad(told), &says, why.into(), steps);
+            }
+        };
+        let place = target.window;
+        let Some(row) = self.known.get(place).cloned() else {
+            let told = Outcome::Silent(NO_TOOL.into());
+            return self.refused(told, LOOKED_FOR_TABLE, NO_TABLE.into(), steps);
+        };
+        let says = self.titles.search(place, &query);
+        if let Some(step) = steps.last_mut() {
+            step.says = format!("{}: searching {says}", app_of(&row));
+        }
+        self.asks_for(At::Found(Rc::new(Sought {
+            place,
+            row,
+            asked: asked.clone(),
+            query,
+            says,
+        })))
     }
 
     fn asks_for(&mut self, at: At) -> Then {
@@ -520,7 +616,7 @@ impl Search {
         steps: &mut [Step],
     ) -> Then {
         let at = self.runs.as_ref().map(|runs| runs.at.clone());
-        if let None | Some(At::List) = at {
+        if let None | Some(At::List | At::Found(_)) = at {
             return Then::Waits;
         }
         let inside = inside.and_then(|its| its.check().map(|()| its).or(Err(ReadError::Bad)));
@@ -539,6 +635,7 @@ impl Search {
                 self.lists(&rows, inside.ok().map(|its| its.subject), steps)
             }
             (Some(At::Inside(place, row)), Ok(inside)) => {
+                self.knows(place, &inside);
                 let (names, code) = (&mut self.names, &self.code);
                 let text = look(&row.app, &row.title, place, &inside, names, code);
                 let says = look_at(&row, "looked");
@@ -547,7 +644,87 @@ impl Search {
                 self.ran(Outcome::Good(text))
             }
             (Some(At::Inside(_, row)), Err(why)) => self.cannot_look(&row, why, steps),
+            (Some(At::Again(its, told)), Ok(inside)) => {
+                let why = self.titles.refused(its.place, Refused::Changed, &its.query);
+                self.knows(its.place, &inside);
+                self.not_found(&its, told, &why, steps)
+            }
+            (Some(At::Again(its, _)), Err(why)) => self.cannot_look(&its.row, why, steps),
             _ => Then::Waits,
+        }
+    }
+
+    /// This is in the window now, so the next search goes by it.
+    fn knows(&mut self, place: usize, inside: &Snapshot) {
+        self.tables.seen(place, inside);
+        self.titles.seen(place, inside);
+    }
+
+    /// What came of the search that the step has asked for.
+    pub fn found(
+        &mut self,
+        answer: StdResult<StdResult<Found, Refused>, ReadError>,
+        in_front: bool,
+        steps: &mut [Step],
+    ) -> Then {
+        let Some(At::Found(its)) = self.runs.as_ref().map(|runs| runs.at.clone()) else {
+            return Then::Waits;
+        };
+        let answer = match answer {
+            Ok(answer) => answer,
+            Err(why) if self.has_to_wait(why, in_front) => {
+                self.shows_wait(in_front, steps);
+                return Then::Waits;
+            }
+            Err(ReadError::NotDescribed) => {
+                let told = Outcome::Good(CANNOT_SEARCH.into());
+                return self.not_found(&its, told, "it cannot search this table", steps);
+            }
+            Err(why) => return self.cannot_look(&its.row, why, steps),
+        };
+        let (names, code) = (&self.names, &self.code);
+        let told = self.tables.found(&its.asked, answer.as_ref(), names, code);
+        match answer {
+            Ok(found) if let Outcome::Good(_) = &told => {
+                let (says, state) = match found.complete {
+                    true => (its.says.clone(), StepState::Done),
+                    false => (self.titles.part(its.place, &its.query), StepState::Part),
+                };
+                let says = format!("{}: {says}", app_of(&its.row));
+                let (beside, page) = how_much(&its.query, &found);
+                self.is_over(steps, &says, state, beside);
+                if let Some(step) = steps.last_mut() {
+                    step.page = page;
+                }
+                self.ran(told)
+            }
+            // The next search goes by what the window has now, or the same one would be refused each time.
+            Err(Refused::Changed) => self.asks_for(At::Again(its, told)),
+            Err(why) if why.answers(&its.query).is_ok() => {
+                let why = self.titles.refused(its.place, why, &its.query);
+                self.not_found(&its, told, &why, steps)
+            }
+            // It is no answer to this question.
+            _ => self.cannot_look(&its.row, ReadError::Bad, steps),
+        }
+    }
+
+    fn not_found(&mut self, its: &Sought, told: Outcome, why: &str, steps: &mut [Step]) -> Then {
+        let says = format!("{}: {why}", app_of(&its.row));
+        self.refused(told, &says, String::new(), steps)
+    }
+
+    /// The numbers of the answer that the model has from nowhere. If the answer is not `whole`, it can end in the
+    /// middle of one.
+    pub fn made_up(&self, answer: &str, whole: bool, steps: &[Step]) -> Vec<String> {
+        if !steps.iter().any(Step::is_done) {
+            return Vec::new();
+        }
+        let before = self.before.iter().map(String::as_str);
+        let told: Vec<_> = before.chain(steps.iter().map(|step| &*step.went)).collect();
+        match whole {
+            true => unfounded(answer, &told),
+            false => unfounded_in_part(answer, &told),
         }
     }
 
@@ -637,6 +814,9 @@ impl Search {
             let says = match &runs.at {
                 At::List | At::Front(..) => STOPPED_LOOKING.into(),
                 At::Inside(_, row) => format!("{}: it was stopped", app_of(row)),
+                At::Found(its) | At::Again(its, _) => {
+                    format!("{}: it was stopped", app_of(&its.row))
+                }
             };
             let refused = StepState::Refused(String::new());
             self.is_over(steps, &says, refused, String::new());

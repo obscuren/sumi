@@ -7,6 +7,7 @@
 use std::fmt;
 use std::result::Result as StdResult;
 
+use kami::find::{Found, Refused};
 use kami::semantics::Snapshot;
 use kami::{ReadError, WindowRow};
 use sumi_ai::{
@@ -120,6 +121,9 @@ pub struct Turn {
     pub steps: Vec<steps::Step>,
     /// What came of them. `None` while the question runs, and for a model without tools.
     pub did: Option<Did>,
+    /// The numbers of the answer that the model has from nowhere, if something was looked up. See
+    /// [`worked_out`](crate::worked_out).
+    pub numbers: Vec<String>,
 }
 
 /// A window with a box: one that is not in front, or for a model with tools any.
@@ -391,7 +395,12 @@ impl Kokoro {
     pub(crate) fn put_away(&mut self, unseen: bool) {
         self.unseen = match self.step {
             Step::Asked(_) => Some(Vec::new()),
-            _ if unseen => self.unseen.take().or_else(|| Some(self.said.clone())),
+            _ if unseen => self.unseen.take().or_else(|| {
+                // That there was no list for a moment is no part of why it failed.
+                let no_list = shown::no_list(ReadError::NotNow);
+                let said = self.said.iter().filter(|its| **its != no_list);
+                Some(said.cloned().collect())
+            }),
             _ => None,
         };
         self.away = true;
@@ -404,9 +413,13 @@ impl Kokoro {
             .take_if(|place| matches!(place, NewPlace::There));
         self.earlier = None;
         self.open = false;
+        if let Some(shown) = &mut self.shown {
+            shown.forget_refusals();
+        }
         if let Step::Look(look) = &mut self.step {
-            // What it finds is for the next opening.
+            // What it finds is for the next opening, but for a refusal that it has heard already.
             look.opening = true;
+            look.windows.closed_since = true;
         }
     }
 
@@ -513,6 +526,7 @@ impl Kokoro {
         }
         look.list = None;
         match rows {
+            Err(ReadError::NotNow) if !self.in_front => self.refused_behind(),
             Err(why @ (ReadError::NotNow | ReadError::Busy)) => {
                 // Every other look began after something that the person has to know, or can tell news of
                 // the windows. Another one in its place would lose that.
@@ -545,6 +559,7 @@ impl Kokoro {
                 let said = said.map(|row| shown::not_read(row, ReadError::Busy));
                 self.not_now(said.unwrap_or_default());
             }
+            Err(ReadError::NotNow) if !self.in_front => self.refused_behind(),
             inside => {
                 // `appd` says this too if `windowd` was slow, and then the window is in view.
                 if matches!(inside, Err(ReadError::NotNow)) {
@@ -554,6 +569,20 @@ impl Kokoro {
             }
         }
         self.go_on()
+    }
+
+    /// What an app found, for a step of a model with tools.
+    pub fn found(
+        &mut self,
+        ticket: Ticket,
+        answer: StdResult<StdResult<Found, Refused>, ReadError>,
+    ) -> Vec<Act> {
+        match &self.step {
+            Step::Asked(asked) if asked.ticket == ticket => {
+                self.ran(|search, front, steps| search.found(answer, front, steps))
+            }
+            _ => Vec::new(),
+        }
     }
 
     pub fn models(&mut self, ticket: Ticket, models: sumi_ai::Result<Listing>) -> Vec<Act> {
@@ -631,7 +660,7 @@ impl Kokoro {
                 self.over(["The answer is cut short: it was too long.".into()]);
             }
             // The notice stays, as it can say that the oldest part did not go.
-            Ended::Answered => self.is_over(),
+            Ended::Answered => self.is_over(true),
             Ended::Failed(why) => {
                 if let Error::PlaceChanged = why {
                     self.news.place = Some(NewPlace::Changed);
@@ -1064,6 +1093,8 @@ impl Kokoro {
             }
         }
         self.earlier = new_model.filter(|_| asked || self.news.place.is_some());
+        // Then there is still nothing to show, and nothing that can have changed.
+        let never_looked = look.kept && self.shown.is_none() && !self.in_front;
         let windows = if look.kept {
             let old = self.shown.take();
             old.map_or_else(Windows::default, |old| old.windows)
@@ -1072,6 +1103,9 @@ impl Kokoro {
         };
         if let Ok(model) = &model {
             self.stood = Some(model.clone());
+        }
+        if never_looked {
+            return Vec::new();
         }
         self.shown = Some(Shown::new(windows, model, asks_with.as_ref()));
         Vec::new()
@@ -1130,6 +1164,7 @@ impl Kokoro {
             goes: true,
             steps: Vec::new(),
             did: None,
+            numbers: Vec::new(),
         });
         self.last = Some(to.clone());
         let (ticket, stop) = (self.ticket(), Stop::new());
@@ -1200,10 +1235,11 @@ impl Kokoro {
         }
     }
 
-    /// The question is over. What was done for it is told by the steps that ran.
-    fn is_over(&mut self) {
+    /// The question is over, and its answer `whole` or not. What was done for it is told by the steps that ran.
+    fn is_over(&mut self, whole: bool) {
         if let Some((search, turn)) = self.search() {
             turn.did = Some(steps::sum(&turn.steps));
+            turn.numbers = search.made_up(&turn.answer, whole, &turn.steps);
             if search.found_code() {
                 self.code = None;
             }
@@ -1213,7 +1249,7 @@ impl Kokoro {
 
     /// The question is over, but not as it should be. `said` tells why.
     fn over(&mut self, said: impl IntoIterator<Item = String>) {
-        self.is_over();
+        self.is_over(false);
         self.say(said);
         if let Some(unseen) = &mut self.unseen {
             unseen.clone_from(&self.said);
@@ -1249,6 +1285,15 @@ impl Kokoro {
             self.say([AGAIN.into()]);
         }
         asked
+    }
+
+    /// Only the program in front may look, and Kokoro had left it by then. That says nothing about the windows, so
+    /// what is shown of them stays, and nobody hears of it. The next time in front it looks again.
+    fn refused_behind(&mut self) {
+        self.call_off();
+        if let Step::Look(look) = &mut self.step {
+            look.kept = true;
+        }
     }
 
     /// The windows cannot be looked at for now, so what is shown of them stays, and nothing is sent.

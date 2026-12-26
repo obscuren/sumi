@@ -26,8 +26,8 @@ model runs on a server, and an administrator says which servers may be asked.
   only in test images and on test disks.
 - **Kokoro's window** (`user-std/kokoro`) sends a question with what the person sees in the
   window, and only when they press Enter or **Ask**. A model with `tools = true` gets no window with the
-  question. It can ask which windows are open and look into those that the person left in the label, and Kokoro shows
-  each such step. That part is new. The question for the windows and the look into one have run in a guest with `llmfake`
+  question. It can list the windows the person left in the label, look inside one and search its tables,
+  including rows outside the view. Kokoro shows each step. All three have run in a guest with `llmfake`
   only (`kokoro-check` on x86 and aarch64, 26 December 2026). The list of models on a new disk has
   such a line, and an older disk needs it added. The page for
   users says [how it works](../../users/assistant/asking-a-model.md#the-window-of-kokoro).

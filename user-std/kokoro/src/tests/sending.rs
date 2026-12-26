@@ -518,3 +518,84 @@ fn another_window_in_front_waits_also_without_labels() {
     assert_eq!(desk.kokoro.notice(), format!("{WINDOW} {AGAIN}"));
     assert_eq!(desk.kokoro.labels().len(), 2);
 }
+
+/// Only the program in front may look, so a refusal from behind another window says nothing about the windows.
+#[test]
+fn what_is_refused_behind_another_window_is_never_said() {
+    let refuses: [Change; 2] = [
+        ("list", |d| d.rows = Err(ReadError::NotNow), ""),
+        ("window", |d| d.set(1, Err(ReadError::NotNow)), ""),
+    ];
+    for (what, change, _) in refuses {
+        for asks in [false, true] {
+            let mut desk = Desk::opened().answers(vec![text("Two."), END]);
+            let before = seen(&desk);
+            let (rows, inside) = (desk.rows.clone(), desk.inside.clone());
+            desk.kokoro.typed("What is selected?");
+            let acts = match asks {
+                true => desk.kokoro.enter(),
+                false => desk.kokoro.front(),
+            };
+            desk.kokoro.behind();
+            change(&mut desk);
+            desk.run(acts);
+            let said = if asks { AGAIN } else { "" };
+            assert_eq!(desk.kokoro.notice(), said, "{what}");
+            assert_eq!((desk.asked(), seen(&desk)), (0, before.clone()), "{what}");
+            (desk.rows, desk.inside) = (rows, inside);
+            desk.front();
+            desk.enter();
+            assert_eq!(desk.last(), alone(&before.1, "What is selected?"), "{what}");
+        }
+    }
+}
+
+/// Why the answer failed is kept for the next opening. That there was no list then is not.
+#[test]
+fn a_list_that_was_refused_is_not_kept_with_a_failure() {
+    let mut desk = Desk::opened().answers(vec![Err(Error::PlaceChanged)]);
+    desk.kokoro.typed("Which?");
+    let acts = desk.kokoro.enter();
+    let mut acts = VecDeque::from(acts);
+    while desk.asked() == 0 {
+        let act = acts.pop_front().unwrap();
+        acts.extend(desk.answer(act));
+    }
+    desk.rows = Err(ReadError::NotNow);
+    desk.run(acts.into());
+    assert!(desk.kokoro.notice().contains("cannot look"));
+    desk.kokoro.put_away(true);
+    let _ = desk.kokoro.front();
+    let notice = desk.kokoro.notice();
+    assert!(
+        !notice.contains("cannot look") && notice.contains(AGAIN),
+        "{notice}"
+    );
+}
+
+/// These hold wherever Kokoro is, so they stay when it closes, and until the next look is over.
+#[test]
+fn a_refusal_that_still_holds_stays() {
+    for why in [
+        ReadError::Denied,
+        ReadError::NotDescribed,
+        ReadError::NoAnswer,
+        ReadError::Bad,
+        ReadError::Busy,
+    ] {
+        for before in [false, true] {
+            let mut desk = Desk::opened();
+            desk.set(1, Err(why));
+            let acts = desk.kokoro.front();
+            if before {
+                desk.run(acts);
+                desk.kokoro.put_away(false);
+            } else {
+                desk.kokoro.put_away(false);
+                desk.run(acts);
+            }
+            let _ = desk.kokoro.front();
+            assert_ne!(desk.kokoro.notice(), "", "{why:?}");
+        }
+    }
+}

@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use kami::find::{self, Refused};
 use kami::semantics::Snapshot;
 use kami::{At, ReadError, Sheet, State, Unasked, WindowRow};
 use sumi::lifecycle::Event;
@@ -16,7 +17,7 @@ use sumi_ai::{Context, Error, Listing, Model, Piece};
 
 use crate::apps::{Apps, Did, NO_LIST, Row, What as Means};
 use crate::state::{AGAIN, Missing};
-use crate::steps::{Step, did};
+use crate::steps::{Step, did, worked_out};
 use crate::text::is_blank;
 use crate::view::ASK;
 use crate::work::{Heard, Job, What, Work};
@@ -64,8 +65,10 @@ pub(crate) struct Said {
     pub answer: Text,
     pub goes: bool,
     pub steps: Vec<Step>,
-    /// What Sumi says of the answer.
+    /// What Sumi says was done for it.
     pub did: Option<String>,
+    /// And of the numbers in it.
+    pub numbers: Option<String>,
 }
 
 pub(crate) struct Label {
@@ -485,17 +488,19 @@ impl Window {
     }
 
     /// The model, the labels and the notice as they are on the screen, in one line. If the last answer has
-    /// steps, the line of what was done stands at the end.
+    /// steps, the lines below it stand at the end.
     #[cfg(any(test, feature = "guest-check"))]
     #[must_use]
     pub fn shown(&self) -> String {
         let face = self.0.face.get();
         let labels = face.labels.iter().map(|label| &*label.text);
+        let last = face.turns.last();
+        let below = last.map(|turn| [&turn.numbers, &turn.did]);
         [&*face.to]
             .into_iter()
             .chain(labels)
             .chain([&*face.notice])
-            .chain(face.turns.last().and_then(|turn| turn.did.as_deref()))
+            .chain(below.into_iter().flatten().flatten().map(String::as_str))
             .collect::<Vec<_>>()
             .join(" | ")
     }
@@ -514,6 +519,15 @@ impl Window {
     /// The answer to [`Act::Read`].
     pub fn read(&self, ticket: Ticket, inside: Result<Snapshot, ReadError>) {
         self.call(|kokoro| kokoro.read(ticket, inside));
+    }
+
+    /// The answer to a search of an [`Act::Run`].
+    pub fn searched(
+        &self,
+        ticket: Ticket,
+        answer: Result<Result<find::Found, Refused>, ReadError>,
+    ) {
+        self.call(|kokoro| kokoro.found(ticket, answer));
     }
 
     /// What is to be asked of the model service next. Give all that is [`heard`](Window::heard) of
@@ -1223,6 +1237,7 @@ impl Face {
                 goes: turn.goes,
                 steps: turn.steps.clone(),
                 did: did(turn),
+                numbers: worked_out(turn),
             }
         });
         let names = kokoro.nameable();

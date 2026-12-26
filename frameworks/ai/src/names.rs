@@ -134,6 +134,15 @@ impl Names {
         format!("{}{number}", self.sign)
     }
 
+    /// The name of this thing, if it has one.
+    pub(crate) fn of(&self, target: Target) -> Option<String> {
+        let (number, _) = self
+            .things
+            .iter()
+            .find(|(_, thing)| thing.target == target)?;
+        Some(format!("{}{number}", self.sign))
+    }
+
     /// The thing with this name. `None` if it is no name of this question, whoever wrote it.
     #[must_use]
     pub fn target(&self, name: &str) -> Option<Target> {

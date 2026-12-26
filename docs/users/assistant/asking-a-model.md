@@ -5,7 +5,7 @@ audience: users
 subsystem: assistant
 topic: asking-a-model
 status: current
-verified_at: "b6dcf4fc6dd4e3b9fba0e2bad595c80c05777a2f"
+verified_at: "260aaf9d0e56ac8a97ef0d41ebf8839582363fa6"
 order: 10
 sources:
   - user-std/tools/src/ask.rs
@@ -357,8 +357,8 @@ and why:
 
 ### A model that looks things up
 
-Some models can ask Sumi for what they need while they answer. Such a model can ask which windows are open, and look
-into them. It cannot search your files, change anything or save anything.
+Some models can ask Sumi for what they need while they answer. Such a model can ask which windows are open, look
+into them, and have an app search a table in its window. It cannot search your files, change anything or save anything.
 
 **You see that you have such a model by the label.** There is only one, such as `5 windows ×`. It means that the model
 can look into five windows if your question needs it. If you see labels such as `Print Shop – Orders, 2 selected`
@@ -379,7 +379,11 @@ What to know before you ask:
   them as long as they are there.
 - **A terminal counts too.** The model gets the folder that it is in, and of what stands there only what you have selected and
   what is in view of that.
-- **Not everything in a window goes.** Of a table the model gets the rows in view, at most 20, and what you have
+- **The model can have a whole table searched, also the rows that are out of view.** It gets at most 50 rows of
+  a search, or as many groups, and sums over all that match. It can only do so in a window that the label counts,
+  after it has looked into it, and if the app can search. The window stays as it is: nothing in it moves, and what you
+  have selected stays selected.
+- **Not everything in a window goes.** When the model looks, it gets of a table the rows in view, at most 20, and what you have
   selected, at most 64 rows. What stands in a password field is never told, and neither is a part that an app has marked as private. **A password
   that is ordinary text in a window is told**, as when you have selected one in a terminal.
 - **A window that you open after Enter** is not told of. If you take one out while an answer runs, that counts from your
@@ -388,13 +392,20 @@ What to know before you ask:
   choose **New conversation**, close the window that was in front, or come to Kokoro from another window. After that all
   windows are in the label again, so look at it before you ask.
 
-Ask, for example, "What do I have open?", or select some orders and ask "Which of these is paid?". Above the answer you
+Ask, for example, "What do I have open?", or select some orders and ask "Which of these is paid?". Or ask "What is my largest order?". Above the answer you
 see each step:
 
 | The step | What the model got |
 | --- | --- |
 | "Looked which windows are open", "5 names" | The names of the windows, and which one was in front before Kokoro. Of that one also what is selected. |
 | "Print Shop: looked in “Orders”" | What is in that window at that moment. |
+| "Print Shop: all orders by Total, largest first", "3 of 5,000" | The first three rows. The app looked at all 5,000 orders. This text says what the app was asked, and does not come from the model. |
+| "Print Shop: orders by Customer, with the sum of Total", "6 groups" | One line for each customer. |
+| "Print Shop: all orders", "10 of 5,000" | The first ten rows. A model gets 10 rows or groups at a time if it does not ask for another number, and 50 at most. If their texts are long, fewer have room, and the step says how many went. |
+| "Print Shop: orders", "only the first 1,200 of 5,000 were searched" | The rows found so far. If the model asked for an order or for groups, it gets no rows, as nothing was sorted or added up. The app had no more time, and the model is told so. Asking for less does not help. This step stays in view above the answer. |
+| "Print Shop: nothing was searched" | Nothing. The model asked for something that the table does not have or cannot do. It is told what there is, and can try again. |
+| "Print Shop: the table changed during the search" | Nothing. The model can ask once more. |
+| "Print Shop: it cannot search this table" | Nothing. The app does not know how. |
 | "Print Shop: the window is closed" | Nothing. The same if the app "did not answer", if it "does not say what is in its window", or if the window "cannot be seen now", as when it is minimised. |
 | "Print Shop: too much was being read just then" | Nothing. Kokoro tried twice, a second apart. Ask again in a moment. |
 | "Looked for a window", "There is no such window here." | Nothing. The model made up a name. |
@@ -410,12 +421,21 @@ the text says how far it came:
   ended before that, for example by **Stop**, nobody can say whether the text went. If the service refused it, it did not
   go, and a notice says why.
 
-Below the answer is a grey line. It comes from Sumi and not from the model, so go by it if the two do not agree:
+Below the answer there can be a line such as "Worked out by the model, in no result: €257,142.00." These numbers stand
+in the answer, but in nothing that the model was given. It may have added them up itself, and models make mistakes
+in that. So check them. The line is only a help: a wrong number that does stand in a result gets no such line. There is none either
+if the model has seen too many numbers in your question or earlier in the conversation, as in a long pasted list.
+
+When you ask about the text of a tool call, Kokoro can show it in the answer. In **Show** you may see
+`‹tool_call>` where the original had `<tool_call>`. This helps the model quote the text without making a call.
+Check the steps to see what actually ran.
+
+Under that is a grey line. It comes from Sumi and not from the model, so go by it if the two do not agree:
 
 | The line | What it means |
 | --- | --- |
 | "Nothing was looked up or changed." | No step was done. If the answer says something else, do not believe it. |
-| "2 steps: Print Shop. Nothing was changed." | The model looked something up, and was told what is in a window of Print Shop, or what is selected there. With more than one step, **Show the steps** opens them. |
+| "2 steps: Print Shop. Nothing was changed." | The model looked something up, and was told what is in a window of Print Shop, or what is selected there. With more than one step, **Show the steps** opens them. A step that found out nothing or only a part is in view without it. |
 | "1 step. Nothing was changed." | It looked something up, such as the names of the windows, and was told nothing of what is in them. |
 
 **If you go to another window while a step runs,** the step waits and says "Come back to the front to go on". It goes on
@@ -430,8 +450,11 @@ Your next question goes with your earlier questions and the answers, and without
 | "Did not look which windows are open" or "Did not look into a window", and "You took the windows away." | You took all windows out before you asked, so the model got nothing of them. |
 
 **This is new.** In Sumi it was tried with a stand-in for a model. A real model was asked on the computer of Sumi's
-developers only, with made-up windows. It said each time when it saw only a part of a table. It also miscounted some rows, and
-offered to sort, which it cannot do. So check what matters.
+developers only, with made-up windows. It said each time when it saw only a part of a table. It also miscounted some rows. So
+check what matters. It can list your orders by amount in its answer, but it cannot sort them in their window. A search in a table
+was tried there in the same way. The sums and counts that the app found were right in the answers, but a remark of the model
+beside them was not always. When a search could not reach all rows, the model said so, and sometimes offered a narrower search,
+which would not reach them either.
 
 **Stop** or **Escape** ends an answer. If none had come yet, your words are in the field again. If you have
 typed something new there by then, your question stays in the conversation instead. What was already sent

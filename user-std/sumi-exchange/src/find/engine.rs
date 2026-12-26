@@ -20,11 +20,16 @@ enum Sieve {
     Amount(Test, i64),
 }
 impl Sieve {
-    fn new(f: Filter, worth: bool) -> result::Result<Self, Refused> {
+    fn new(f: Filter, worth: Option<&Worth>) -> result::Result<Self, Refused> {
         Ok(match (f.test, f.value) {
             (Test::Is, Value::Text(text)) => Self::Is(lower(&text)),
             (Test::Contains, Value::Text(text)) => Self::Contains(lower(&text)),
-            (test, Value::Amount(amount)) if worth => Self::Amount(test, amount),
+            (test, Value::Amount(amount, read)) if worth.is_some() => {
+                if worth != Some(&read) {
+                    return Err(Refused::Changed);
+                }
+                Self::Amount(test, amount)
+            }
             _ => return Err(Refused::NoWorth(f.column)),
         })
     }
@@ -339,7 +344,7 @@ impl Engine {
         let mut filters = Vec::new();
         for f in q.filters {
             let at = place(f.column)?;
-            filters.push((at, Sieve::new(f, worth(at))?))
+            filters.push((at, Sieve::new(f, columns[at].worth.as_ref())?))
         }
         let mut groups = None;
         if let Some((id, of)) = q.group {

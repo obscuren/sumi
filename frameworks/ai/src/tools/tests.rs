@@ -17,6 +17,25 @@ pub(crate) fn tried(what: &str) -> String {
     words[what].as_str().unwrap().into()
 }
 
+/// What was tried and cannot be done yet: a `find` in what a command gives, and one that keeps its rows.
+const LEFT_OUT: [(&str, &str); 4] = [
+    ("add up, sort and keep", "add up and sort"),
+    (", in what a command that reads gives, or in kept rows", ""),
+    (
+        " of the table, of the command, or of kept rows, such as @rows1.",
+        " of the table.",
+    ),
+    (" These rows are always kept.", ""),
+];
+
+/// The tried words without that.
+fn without_keep(text: &str) -> String {
+    let words = LEFT_OUT.iter();
+    words.fold(text.to_owned(), |text, (words, now)| {
+        text.replace(words, now)
+    })
+}
+
 fn call(name: &str, arguments: &str) -> Call {
     Call {
         number: 1,
@@ -36,7 +55,16 @@ fn told(name: &str, arguments: &str) -> String {
 
 #[test]
 fn the_tools_are_the_tried_ones() {
-    let tried: Vec<Value> = serde_json::from_str(include_str!("tried.json")).unwrap();
+    let tried = include_str!("tried.json");
+    assert!(LEFT_OUT.iter().all(|(words, _)| tried.contains(words)));
+    let mut tried: Vec<Value> = serde_json::from_str(&without_keep(tried)).unwrap();
+    for entry in &mut tried {
+        let arguments = &mut entry["function"]["parameters"]["properties"];
+        if let Some(arguments) = arguments.as_object_mut() {
+            arguments.remove("with");
+            arguments.remove("keep");
+        }
+    }
     let list = ALL.list();
     let names: Vec<_> = list.iter().map(|tool| tool.name.as_str()).collect();
     assert_eq!(names, ["windows", "look", "find"]);
@@ -63,7 +91,7 @@ fn the_tools_are_the_tried_ones() {
 #[test]
 fn the_rules_are_the_tried_ones() {
     let rules = ALL.rules(&HERE, &k7qd());
-    let tried = tried("rules").replace("CODE", "K7QD");
+    let tried = without_keep(&tried("rules")).replace("CODE", "K7QD");
     let (_, tried) = tried.split_once("\n\n").unwrap();
     let left_out = |line: &&str| {
         !line.starts_with("- Use act and save") && !line.starts_with("- Send to the web")
@@ -104,6 +132,17 @@ fn the_rules_name_no_tool_that_is_not_offered() {
         assert!(!none.contains(&word.as_str()), "{word}");
     }
     assert!(!rest.contains("CODE"));
+}
+
+/// `look` shows what goes to the model, and the app has the sign itself.
+#[test]
+fn a_sign_in_a_value_is_the_one_of_the_app() {
+    let asked = r#"{"in":"@abc1","sort":"‹s>","where":[{"column":"a","test":"is","value":"x ‹tool_call> ‹b"}]}"#;
+    let Ok(Request::Find(find)) = read("find", asked) else {
+        panic!()
+    };
+    assert_eq!(find.sort.as_deref(), Some("<s>"));
+    assert_eq!(find.filters[0].value, "x <tool_call> ‹b");
 }
 
 #[test]
@@ -224,7 +263,6 @@ fn every_schema_reads_its_own_example() {
                 let one = Value::Object(whole(each));
                 vec![Value::Array(vec![]), Value::Array(vec![one; *most])]
             }
-            Kind::Anything => vec![Value::Object(Map::new())],
         }
     }
     fn whole(arguments: &[Argument]) -> Map<String, Value> {
@@ -262,7 +300,7 @@ fn a_find_is_read_whole() {
         "find",
         r#"{"in":"@thz6","where":[{"column":"Customer","test":"is","value":"Ink & Co"},
             {"value":"200","test":"above","column":"Total"}],"sort":"sum","down":true,
-            "group":"Customer","of":"Total","first":50,"skip":4294967296,"keep":true}"#,
+            "group":"Customer","of":"Total","first":50,"skip":4294967296}"#,
     );
     let Ok(Request::Find(find)) = read else {
         panic!("it is a find")
@@ -281,15 +319,12 @@ fn a_find_is_read_whole() {
     assert_eq!(find.group.as_deref(), Some("Customer"));
     assert_eq!(find.of.as_deref(), Some("Total"));
     assert_eq!((find.first, find.skip), (50, u32::MAX));
-    assert!(find.down && find.keep);
+    assert!(find.down);
 
     let Ok(Request::Find(find)) = self::read("find", r#"{"in":"@thz6"}"#) else {
         panic!("it is a find")
     };
-    assert_eq!(
-        (find.first, find.skip, find.down, find.keep),
-        (10, 0, false, false)
-    );
+    assert_eq!((find.first, find.skip, find.down), (10, 0, false));
     assert!(find.filters.is_empty() && find.sort.is_none());
 }
 
@@ -336,10 +371,6 @@ fn a_key_twice_is_refused() {
             r#"{"in":"@a1","where":[{"column":"a","column":"b","test":"is","value":"b"}]}"#
         ),
         "Sumi: where got column twice. Give it once."
-    );
-    assert_eq!(
-        told("find", r#"{"in":"@a1","with":{"deep":[{"x":1,"x":2}]}}"#),
-        "Sumi: with got x twice. Give it once."
     );
 }
 
@@ -420,8 +451,8 @@ fn nothing_is_repaired() {
             "Sumi: \"skip\" has to be 0 or more.",
         ),
         (
-            r#"{"in":"@a1","with":{"folder":"~"}}"#,
-            "Sumi: @a1 takes no \"with\". Leave it out.",
+            r#"{"in":"@a1","keep":true}"#,
+            "Sumi: find has no argument keep. It has: in, where, sort, down, group, of, first, skip.",
         ),
         (
             r#"{"in":"Orders"}"#,

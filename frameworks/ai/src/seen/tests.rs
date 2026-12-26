@@ -1,5 +1,5 @@
 use sumi_exchange::semantics::{
-    Bounds, CommandNote, Effect, Position, Spot, Surface, Thing, VALUE,
+    Bounds, CommandNote, Effect, Position, Spot, Surface, Thing, VALUE, Worth,
 };
 
 use super::*;
@@ -21,7 +21,7 @@ fn node(id: u64, role: Role, label: &str) -> Node {
     }
 }
 
-fn window(inside: impl IntoIterator<Item = Node>) -> Snapshot {
+pub(crate) fn window(inside: impl IntoIterator<Item = Node>) -> Snapshot {
     let surface = Surface {
         session: 1,
         generation: 1,
@@ -42,10 +42,10 @@ fn checked(mut s: Snapshot) -> Snapshot {
     s
 }
 
-const TABLE: u64 = 9;
+pub(crate) const TABLE: u64 = 9;
 
 /// The table of an order book, as `sumi_ui` tells it: `shown` of its rows are in view.
-fn table(shown: &[[&str; 3]], rows: u64) -> Vec<Node> {
+pub(crate) fn table(shown: &[[&str; 3]], rows: u64) -> Vec<Node> {
     let table = Node {
         rows: Some(rows),
         ..node(TABLE, Role::Table, "Orders")
@@ -53,6 +53,7 @@ fn table(shown: &[[&str; 3]], rows: u64) -> Vec<Node> {
     let headers = ["Order", "Customer", "Total"].into_iter();
     let headers = (TABLE << 32 | 1..).zip(headers).map(|(id, title)| Node {
         parent: Some(TABLE),
+        worth: WORTH.iter().find(|(name, ..)| *name == title).map(worth),
         ..node(id, Role::Header, title)
     });
     let rows = (1..).zip(shown).map(|(at, cells)| Node {
@@ -68,6 +69,16 @@ fn table(shown: &[[&str; 3]], rows: u64) -> Vec<Node> {
         ..node(TABLE << 32 | 0x100 | at, Role::Row, "")
     });
     std::iter::once(table).chain(headers).chain(rows).collect()
+}
+
+/// What the columns of [`table`] are worth. A customer has only a name.
+const WORTH: [(&str, u8, &str); 2] = [("Order", 0, ""), ("Total", 2, "EUR")];
+
+fn worth((_, digits, unit): &(&str, u8, &str)) -> Worth {
+    Worth {
+        digits: *digits,
+        unit: (*unit).into(),
+    }
 }
 
 const THREE: [[&str; 3]; 3] = [
@@ -124,7 +135,7 @@ window "Orders" of app "Print Shop"
 selected: 2 rows of the table
   "1040" "Ink & Co" "€ 64.50"
   "1041" "West Print" "€ 310.00"
-table {tag}1 "Orders": 5,000 rows, columns "Order", "Customer", "Total". In view:
+table {tag}1 "Orders": 5,000 rows, columns "Order" (number), "Customer" (text), "Total" (amount in EUR). In view:
   "1040" "Ink & Co" "€ 64.50"
   "1041" "West Print" "€ 310.00"
   "1042" "North Paper" "€ 120.00"
@@ -150,7 +161,7 @@ End of this part K7QD."#
     let told = seen(&checked(s));
     assert!(told.contains("selected: nothing\n"));
     assert!(
-        told.contains("\"Customer\", \"Total\" (sorted down). In view:\n"),
+        told.contains("\"Customer\" (text), \"Total\" (amount in EUR, sorted down). In view:\n"),
         "{told}"
     );
     assert!(told.contains("\"€ 310.00\", selected\n"), "{told}");
@@ -178,7 +189,7 @@ fn only_rows_in_view_are_told_and_at_most_twenty() {
     let none = seen(&checked(window(table(&[], 0))));
     assert!(
         none.contains(
-            "\"Orders\": 0 rows, columns \"Order\", \"Customer\", \"Total\". No row is in view.\n"
+            "\"Orders\": 0 rows, columns \"Order\" (number), \"Customer\" (text), \"Total\" (amount in EUR). No row is in view.\n"
         ),
         "{none}"
     );
@@ -509,7 +520,7 @@ fn a_table_tells_its_order_its_description_and_what_is_selected() {
     let told = seen(&checked(s.clone()));
     let tag = tag();
     let table = format!(
-        r#"table {tag}1 "Orders": 5,000 rows, columns "Order" (sorted up), "Customer", "Total". "Newest first". In view:
+        r#"table {tag}1 "Orders": 5,000 rows, columns "Order" (number, sorted up), "Customer" (text), "Total" (amount in EUR). "Newest first". In view:
   "1040" "Ink & Co" "€ 64.50", 1,200 bytes more, selected
   "1041"
   "Sum"
@@ -566,7 +577,7 @@ fn a_shorter_window_keeps_what_belongs_to_what_is_in_view() {
     let s = checked(s);
     let told = seen(&s);
     assert!(
-        told.contains("columns \"Order\", \"Customer\", \"Total\". In view:\n  \"1040\""),
+        told.contains("columns \"Order\" (number), \"Customer\" (text), \"Total\" (amount in EUR). In view:\n  \"1040\""),
         "{told}"
     );
     assert!(!told.contains("gone") && !told.contains("Pane"), "{told}");
@@ -701,7 +712,7 @@ fn a_table_tells_its_own_state() {
         let line = told.lines().find(|l| l.starts_with("table ")).unwrap();
         line.split_once(" \"Orders\": ").unwrap().1.to_owned()
     };
-    let rest = "0 rows, columns \"Order\", \"Customer\", \"Total\". No row is in view.";
+    let rest = "0 rows, columns \"Order\" (number), \"Customer\" (text), \"Total\" (amount in EUR). No row is in view.";
     s.nodes[1].states = state::BUSY;
     assert_eq!(line(&s), format!("busy, {rest}"));
     s.nodes[1].states |= state::REQUIRED | state::READ_ONLY;
@@ -741,7 +752,7 @@ fn no_row_is_in_view_only_if_none_is_told() {
     s.nodes.extend([row, button]);
     let told = seen(&checked(s));
     assert!(
-        told.contains("\"Total\".\n  row \"Draft\"\n    button \"Send\"\n"),
+        told.contains("\"Total\" (amount in EUR).\n  row \"Draft\"\n    button \"Send\"\n"),
         "{told}"
     );
 }
@@ -755,7 +766,7 @@ fn a_private_row_or_column_leaves_its_sign() {
     }
     s.nodes[6] = Node::private(s.nodes[6].id, Some(TABLE), Role::Row);
     let told = seen(&checked(s));
-    let table = r#"columns "Order", (private part), "Total". In view:
+    let table = r#"columns "Order" (number), (private part), "Total" (amount in EUR). In view:
   "1040" (private part) "€ 64.50"
   "1042" (private part) "€ 120.00"
   (private part)
@@ -903,7 +914,8 @@ fn a_title_out_of_sight_keeps_its_place() {
     let s = checked(s);
     assert_eq!(s.nodes.last().unwrap().label, "Order");
     let told = seen(&s);
-    let columns = r#"columns "Order", "Customer", "Total". In view:"#;
+    let columns =
+        r#"columns "Order" (number), "Customer" (text), "Total" (amount in EUR). In view:"#;
     assert!(told.contains(columns), "{told}");
     // So the short form of a selected row is still right.
     let picked = "the table\n  \"1040\" \"Ink & Co\" \"€ 64.50\"\n";
@@ -914,7 +926,7 @@ fn a_title_out_of_sight_keeps_its_place() {
     s.nodes[2].bounds = None;
     s.nodes[3] = Node::private(s.nodes[3].id, Some(TABLE), Role::Header);
     let told = seen(&checked(s));
-    assert!(told.contains(r#"columns "Order", (private part), "Total"."#));
+    assert!(told.contains(r#"columns "Order" (number), (private part), "Total" (amount in EUR)."#));
     assert!(
         told.contains("\n  \"1040\" (private part) \"€ 64.50\""),
         "{told}"
@@ -930,7 +942,7 @@ fn titles_that_are_missing_are_told() {
     s.nodes[3] = Node::private(s.nodes[3].id, Some(TABLE), Role::Header);
     s.cut_short = true;
     let told = seen(&checked(s));
-    let line = format!("columns \"Customer\", (private part). {says} In view:\n");
+    let line = format!("columns \"Customer\" (text), (private part). {says} In view:\n");
     assert!(told.contains(&line), "{told}");
     assert!(
         told.contains("\n  \"1040\" \"Ink & Co\" \"€ 64.50\""),
@@ -996,7 +1008,10 @@ fn rows_in_a_part_of_a_table_are_in_view_too() {
     let mut s = window(table(&[], 1));
     s.nodes.extend([group, row]);
     let told = seen(&checked(s.clone()));
-    assert!(told.contains("\"Total\".\n  row \"Draft\"\n"), "{told}");
+    assert!(
+        told.contains("\"Total\" (amount in EUR).\n  row \"Draft\"\n"),
+        "{told}"
+    );
     // One that is out of sight is in no view.
     s.nodes.last_mut().unwrap().bounds = None;
     let told = seen(&checked(s.clone()));
@@ -1008,7 +1023,10 @@ fn rows_in_a_part_of_a_table_are_in_view_too() {
     s.nodes.truncate(5);
     s.nodes.push(Node::private(31, Some(TABLE), Role::Row));
     let told = seen(&checked(s.clone()));
-    assert!(told.contains("\"Total\".\n  (private part)\n"), "{told}");
+    assert!(
+        told.contains("\"Total\" (amount in EUR).\n  (private part)\n"),
+        "{told}"
+    );
     // And those of a table in this one are not its own.
     s.nodes.truncate(5);
     let inner = Node {
@@ -1023,7 +1041,71 @@ fn rows_in_a_part_of_a_table_are_in_view_too() {
     s.nodes.extend([inner, row]);
     let told = seen(&checked(s));
     assert!(
-        told.contains("\"Total\". No row is in view.\n  table "),
+        told.contains("\"Total\" (amount in EUR). No row is in view.\n  table "),
         "{told}"
     );
+}
+
+/// Whether a table tells that not all of its columns are there. `change` is what is different about [`orders`]
+/// without its first title.
+fn lacks(change: impl FnOnce(&mut Snapshot)) -> bool {
+    let mut s = orders();
+    s.nodes.remove(2);
+    s.cut_short = true;
+    change(&mut s);
+    seen(&checked(s)).contains("Not all columns are given")
+}
+
+#[test]
+fn titles_are_missing_only_if_there_are_more_cells_in_view() {
+    assert!(lacks(|_| {}));
+    // In a window that is whole, the app has no more titles.
+    assert!(!lacks(|s| s.cut_short = false));
+    // Without any title, no cell seems to be of a wrong one.
+    assert!(!lacks(|s| s.nodes.retain(|n| n.role != Role::Header)));
+    // The row with the most cells counts, wherever it stands.
+    let rows = |s: &mut Snapshot, long: usize| {
+        let rows = s.nodes.iter_mut().filter(|n| n.role == Role::Row);
+        let others = rows.enumerate().filter(|(at, _)| *at != long);
+        others.for_each(|(_, n)| n.cells.truncate(2));
+    };
+    assert!(lacks(|s| rows(s, 0)));
+    assert!(lacks(|s| rows(s, 1)));
+    assert!(!lacks(|s| rows(s, usize::MAX)));
+    // One out of sight is not told, so nothing is said of it.
+    assert!(!lacks(|s| {
+        rows(s, 1);
+        let mut rows = s.nodes.iter_mut().filter(|n| n.role == Role::Row);
+        rows.nth(1).unwrap().bounds = None;
+    }));
+}
+
+/// There the titles and the rows stay in the list, so its own line has to stay too.
+#[test]
+fn titles_that_are_missing_are_told_without_names() {
+    let mut s = orders();
+    s.nodes.remove(2);
+    s.cut_short = true;
+    let s = checked(s);
+    let told = look("a", "b", 0, &s, &mut Names::default(), &k7qd());
+    assert!(told.contains("(not all columns are given"), "{told}");
+}
+
+/// Such a title stays in the list, and so does a row with something in it.
+#[test]
+fn a_title_with_something_in_it_does_not_hide_that_others_are_missing() {
+    let mut s = orders();
+    s.nodes
+        .retain(|n| n.role != Role::Header || n.label == "Total");
+    s.nodes.truncate(4);
+    for (at, id) in [(2, 60), (3, 61)] {
+        let parent = Some(s.nodes[at].id);
+        s.nodes.push(Node {
+            parent,
+            ..node(id, Role::Button, "Pay")
+        });
+    }
+    s.cut_short = true;
+    let told = seen(&checked(s)).to_lowercase();
+    assert!(told.contains("not all columns are given"), "{told}");
 }

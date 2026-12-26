@@ -615,11 +615,16 @@ fn a_call_and_its_result_go_round() {
     );
 }
 
+/// Those that Kokoro offers.
+fn tools() -> Tools {
+    Tools::WINDOWS | Tools::LOOK | Tools::FIND
+}
+
 /// Sends `conversation` as `llmd` has it from the service, with the tools offered, and gives each piece of
 /// the answer to `looking`. What it wants after the last one.
 fn hears(list: &List, conversation: &Conversation, looking: &mut Looking) -> Next {
     let mut work = work(list, "", "");
-    work.asked.tools = (Tools::WINDOWS | Tools::LOOK).list();
+    work.asked.tools = tools().list();
     let entries = conversation.entries().map(|entry| match entry {
         Kept::Said(role, text) => Entry::Said(role, text.into()),
         Kept::Calls(calls) => Entry::Calls(calls.to_vec()),
@@ -643,7 +648,7 @@ fn hears(list: &List, conversation: &Conversation, looking: &mut Looking) -> Nex
 }
 
 /// The question of `kokoro-check` to a model with tools, from the loop that Kokoro runs to the server and
-/// back. What the server keeps is what the walk looks for in the files (`LOOKED` in
+/// back. What the server keeps is what the walk looks for in the files (`LOOKED`, `SAW` and `FOUND` in
 /// `xtask/src/sdk/shop/kokoro.rs`).
 #[test]
 fn a_looking_question_goes_round() {
@@ -656,7 +661,7 @@ fn a_looking_question_goes_round() {
     let list = List::parse(&listed).unwrap();
     let (log, line) = channel();
     thread::spawn(move || {
-        for client in listener.incoming().take(5) {
+        for client in listener.incoming().take(9) {
             log.send(llmfake::serve(client.unwrap(), Some(&keep)))
                 .unwrap();
         }
@@ -669,7 +674,7 @@ fn a_looking_question_goes_round() {
         called: None,
     };
     let mut conversation = Conversation::default();
-    let tools = Tools::WINDOWS | Tools::LOOK;
+    let tools = tools();
     conversation.system(tools.rules(&about, &code));
     conversation.user(Context::default().question(&code, "call windows"));
     let (mut looking, next) = Looking::begin(conversation.clone(), tools, &code);
@@ -693,7 +698,7 @@ fn a_looking_question_goes_round() {
     };
     let windows = [
         window(0, "Suzuri", "Suzuri — /sys"),
-        window(1, "Print Shop", "Print Shop"),
+        window(1, "Print Shop", "Orders"),
     ];
     let text = sumi_ai::list(&windows, &mut names, &code);
     let next = looking.ran(number, Outcome::Good(text));
@@ -708,8 +713,8 @@ fn a_looking_question_goes_round() {
     assert_eq!(
         logged,
         [
-            "answered a call, 2 tools, 0 results",
-            "answered a result, 2 tools, 1 results",
+            "answered a call, 3 tools, 0 results",
+            "answered a result, 3 tools, 1 results",
         ]
     );
     let kept = |n: &str| fs::read_to_string(dir.join(n)).unwrap();
@@ -726,7 +731,7 @@ fn a_looking_question_goes_round() {
 
     // The next question (`SAW`): the model asks for the windows again, and then for what is in the terminal.
     conversation.user(Context::default().question(&code, "call look Suzuri"));
-    let (mut looking, next) = Looking::begin(conversation, tools, &code);
+    let (mut looking, next) = Looking::begin(conversation.clone(), tools, &code);
     let mut next = match next {
         Next::Ask(first) => hears(&list, &first, &mut looking),
         next => panic!("{next:?}"),
@@ -750,13 +755,47 @@ fn a_looking_question_goes_round() {
     assert_eq!(
         logged,
         [
-            "answered a call, 2 tools, 0 results",
-            "answered a call, 2 tools, 1 results",
-            "answered a result, 2 tools, 2 results",
+            "answered a call, 3 tools, 0 results",
+            "answered a call, 3 tools, 1 results",
+            "answered a result, 3 tools, 2 results",
         ]
     );
     let folder = "open: \"folder\" \"/sys\"";
     assert!(kept("5").lines().any(|line| line.contains(folder)) && !kept("4").contains("open: "));
+
+    // The one after that (`FOUND`): it looks into Print Shop, and has its table searched.
+    conversation.user(Context::default().question(&code, "call find Orders by Total"));
+    let (mut looking, next) = Looking::begin(conversation, tools, &code);
+    let mut next = match next {
+        Next::Ask(first) => hears(&list, &first, &mut looking),
+        next => panic!("{next:?}"),
+    };
+    let text = sumi_ai::list(&windows, &mut names, &code);
+    let inside = "window \"Orders\" of app \"Print Shop\"\nopen: \"folder\" \"Orders 2026\"\n\
+                  contents:\n  tab \"Orders\", selected\n  @orders3 table \"Orders\", 5,000 rows\n";
+    for said in [text, inside.into(), "5,000 rows, all match\n".into()] {
+        let Next::Run { number, what } = next else {
+            panic!("{next:?}")
+        };
+        match what {
+            Request::Look { window } => {
+                assert_eq!(names.target(window.as_str()).unwrap().window, 1);
+            }
+            Request::Find(asked) => {
+                assert_eq!(asked.table.as_str(), "@orders3");
+                assert_eq!((asked.sort.as_deref(), asked.down), (Some("Total"), true));
+            }
+            _ => {}
+        }
+        next = match looking.ran(number, Outcome::Good(said)) {
+            Next::Ask(again) => hears(&list, &again, &mut looking),
+            next => panic!("{next:?}"),
+        };
+    }
+    assert!(matches!(next, Next::Over(Ended::Answered)), "{next:?}");
+    let logged: Vec<_> = (0..4).map(|_| line.recv_timeout(LONG).unwrap()).collect();
+    assert_eq!(logged[2], "answered a call, 3 tools, 2 results");
+    assert_eq!(logged[3], "answered a result, 3 tools, 3 results");
     fs::remove_dir_all(&dir).unwrap();
 }
 

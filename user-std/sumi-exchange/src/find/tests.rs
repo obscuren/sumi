@@ -72,7 +72,7 @@ fn query() -> Query {
             Filter {
                 column: 9,
                 test: Test::Above,
-                value: Value::Amount(-20_000),
+                value: Value::Amount(-20_000, euros()),
             },
         ],
         sort: Some((By::Column(9), true)),
@@ -152,14 +152,25 @@ fn a_question_decodes_back() {
 #[test]
 fn a_question_that_breaks_a_rule_is_refused() {
     type Change = fn(&mut Query);
-    let bad: [(Change, Error); 13] = [
+    let bad: [(Change, Error); 14] = [
         (|q| q.table = 0, Error::Invalid),
         (|q| q.filters[1].column = 0, Error::Invalid),
+        (
+            |q| {
+                let digits = 7;
+                let unit = String::new();
+                q.filters[1].value = Value::Amount(1, Worth { digits, unit })
+            },
+            Error::Invalid,
+        ),
         (|q| q.sort = Some((By::Column(0), true)), Error::Invalid),
         (|q| q.group = Some((0, None)), Error::Invalid),
         (|q| q.group = Some((8, Some(0))), Error::Invalid),
         (|q| q.sort = Some((By::Rows, true)), Error::Invalid),
-        (|q| q.filters[0].value = Value::Amount(1), Error::Invalid),
+        (
+            |q| q.filters[0].value = Value::Amount(1, euros()),
+            Error::Invalid,
+        ),
         (
             |q| q.filters = vec![q.filters[1].clone(); 5],
             Error::TooLarge,
